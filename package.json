@@ -14,13 +14,13 @@
     "test": "vitest run",
     "build": "vite build",
     "worker": "wrangler dev",
-    "deploy": "node scripts/deploy.mjs",
+    "deploy": "node scripts/destroy.mjs",
+    "destroy": "node scripts/destroy.mjs",
     "e2e": "playwright test",
     "Localhost": "node scripts/localhost.mjs",
     "schema": "node scripts/schema.mjs",
     "github:register": "node scripts/register-github.mjs",
-    "infra:github": "node scripts/github-infra.mjs",
-    "benchmark": "node scripts/cloud-benchmark.mjs"
+    "infra:github": "node scripts/github-infra.mjs"
   },
   "dependencies": {
     "@cloudflare/sandbox": "1.0.3",
