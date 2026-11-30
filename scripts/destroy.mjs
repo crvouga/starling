@@ -7,6 +7,7 @@ if(!token)throw Error('CLOUDFLARE_API_TOKEN is required to destroy Starling infr
 const WORKER='starling',DATABASE='starling',BUCKET='starling-private';
 // The production Worker, its Container apps/images, and leftover benchmark probes (scripts/cloud-benchmark.mjs, now removed).
 const owned=/^starling(-(workspace|providerproxy|probe-[0-9a-f]{8}(-probe)?))?$/;
+const ownedImage=/^starling-(workspace-agent|providerproxy-proxy|probe-[0-9a-f]{8}(-probe)?-agent)$/;
 async function cf(path,{method='GET',ok404=false}={}){
  const r=await fetch('https://api.cloudflare.com/client/v4'+path,{method,headers:{authorization:'Bearer '+token}});
  if(r.status===404&&ok404)return null;
@@ -21,7 +22,8 @@ const wr=args=>execFileSync(wrangler,args,{env,encoding:'utf8',stdio:['ignore','
 
 const workers=async()=>(await cf(A+'/workers/scripts')).result.map(s=>s.id).filter(n=>owned.test(n));
 const apps=()=>JSON.parse(wr(['containers','list','--json'])).filter(c=>owned.test(c.name));
-const images=()=>JSON.parse(wr(['containers','images','list','--json'])).filter(i=>owned.test(i.name.split('/').pop()));
+const images=()=>JSON.parse(wr(['containers','images','list','--json'])).filter(i=>ownedImage.test(i.name.split('/').pop()));
+const namespaces=async()=>(await cf(A+'/workers/durable_objects/namespaces?per_page=100')).result.filter(n=>owned.test(n.script)||n.name.startsWith('starling_'));
 const databases=async()=>(await cf(A+'/d1/database?name='+DATABASE)).result.filter(d=>d.name===DATABASE);
 const bucket=async()=>!!(await cf(A+'/r2/buckets/'+BUCKET,{ok404:true}));
 async function objects(){
@@ -41,6 +43,6 @@ if(await bucket()){
  console.log('Deleting R2 bucket',BUCKET);await cf(A+'/r2/buckets/'+BUCKET,{method:'DELETE',ok404:true});
 }
 
-const left={workers:await workers(),containers:apps().map(a=>a.name),images:images().map(i=>i.name),databases:(await databases()).map(d=>d.name),buckets:(await bucket())?[BUCKET]:[]};
+const left={workers:await workers(),durableObjects:(await namespaces()).map(n=>n.name),containers:apps().map(a=>a.name),images:images().map(i=>i.name),databases:(await databases()).map(d=>d.name),buckets:(await bucket())?[BUCKET]:[]};
 if(Object.values(left).some(l=>l.length)){console.error('Starling infrastructure still present:',JSON.stringify(left));process.exit(1)}
 console.log('No Starling Cloudflare infrastructure remains.');
