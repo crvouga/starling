@@ -1,0 +1,64 @@
+import { createContext, useContext } from "react";
+import type { ActionId } from "./catalog.ts";
+import { detectPlatform, formatShortcut, primaryShortcut, shortcutKeycaps, type Platform } from "./keymap.ts";
+
+export interface ActionHandler {
+  readonly run: () => void;
+  /** Defaults to true. A disabled handler is skipped by the key dispatcher and hidden from the palette. */
+  readonly enabled?: boolean;
+}
+
+export type ActionHandlers = Partial<Record<ActionId, ActionHandler>>;
+
+export interface KeyboardApi {
+  readonly platform: Platform;
+  /** True while the user holds the command modifier (or hints are pinned). */
+  readonly hintsVisible: boolean;
+  readonly hintsPinned: boolean;
+  readonly setHintsPinned: (pinned: boolean) => void;
+  readonly sheetOpen: boolean;
+  readonly setSheetOpen: (open: boolean) => void;
+  /** Chords typed so far in an in-progress sequence such as `g …` (empty when idle). */
+  readonly pendingSequence: readonly string[];
+  /** Registers the live action handlers. Called by the workspace on every render. */
+  readonly registerHandlers: (handlers: ActionHandlers) => void;
+}
+
+const FALLBACK_API: KeyboardApi = {
+  platform: "other",
+  hintsVisible: false,
+  hintsPinned: false,
+  setHintsPinned: () => {},
+  sheetOpen: false,
+  setSheetOpen: () => {},
+  pendingSequence: [],
+  registerHandlers: () => {},
+};
+
+export const KeyboardContext = createContext<KeyboardApi>(FALLBACK_API);
+
+export function useKeyboard(): KeyboardApi {
+  return useContext(KeyboardContext);
+}
+
+export function usePlatform(): Platform {
+  return useContext(KeyboardContext).platform;
+}
+
+export function currentPlatform(): Platform {
+  if (typeof navigator === "undefined") return "other";
+  return detectPlatform(navigator);
+}
+
+/** Human label of an action's primary shortcut, e.g. "⌘⇧N" / "Ctrl+Shift+N" ("" when unbound). */
+export function useActionShortcut(id: ActionId): string {
+  const platform = usePlatform();
+  const shortcut = primaryShortcut(id);
+  return shortcut ? formatShortcut(shortcut, platform) : "";
+}
+
+export function useActionKeycaps(id: ActionId): string[] {
+  const platform = usePlatform();
+  const shortcut = primaryShortcut(id);
+  return shortcut ? shortcutKeycaps(shortcut, platform) : [];
+}
