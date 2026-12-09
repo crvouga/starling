@@ -22,6 +22,7 @@ import {
   Layers,
   ListPlus,
   Loader2,
+  PanelLeft,
   RotateCcw,
   Send,
   Server,
@@ -55,6 +56,8 @@ interface ThreadPaneProps {
   readonly onSettle: (acknowledgedObligations: readonly string[]) => void;
   readonly onReactivate: () => void;
   readonly onOpenResource: (resourceId?: string) => void;
+  readonly threadsPaneOpen: boolean;
+  readonly onToggleThreadsPane: () => void;
   readonly resourcesPaneOpen: boolean;
   readonly settleRequestSeq?: number;
 }
@@ -211,9 +214,19 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   return (
     <main aria-label="Thread" className="flex h-full min-w-0 flex-1 flex-col bg-background">
-      {/* Minimal Thread Sub-Header (h-10) */}
-      <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background px-3.5">
+      {/* Minimal Thread Sub-Header (h-10, aligned with Threads & Resources pane headers) */}
+      <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background px-3">
         <div className="flex min-w-0 items-center gap-2">
+          <Button
+            size="sm"
+            variant={props.threadsPaneOpen ? "secondary" : "ghost"}
+            onPress={props.onToggleThreadsPane}
+            aria-label="Toggle threads sidebar"
+            className="h-7 shrink-0 rounded-lg px-2 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <PanelLeft className="size-3.5 shrink-0" />
+            <span className="hidden sm:inline">Threads</span>
+          </Button>
           <h1 className="truncate text-[13px] font-semibold tracking-tight text-foreground">
             {thread ? thread.title : "New thread"}
           </h1>

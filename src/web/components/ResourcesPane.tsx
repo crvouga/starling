@@ -27,7 +27,7 @@ import { api, type SimulateWebhookParams } from "../api.ts";
 import { ResourceTypeIcon } from "./ThreadPane.tsx";
 
 interface ResourcesPaneProps {
-  readonly thread: ThreadSnapshot;
+  readonly thread: ThreadSnapshot | null;
   readonly selectedResourceId: string | null;
   readonly onSelectResource: (resourceId: string | null) => void;
   readonly onClose: () => void;
@@ -49,8 +49,9 @@ const INTENT_SHORTCUTS: readonly { id: IntentShortcutId; label: string }[] = [
 
 export function ResourcesPane(props: ResourcesPaneProps) {
   const { thread, selectedResourceId } = props;
+  const resources = thread?.resources ?? [];
   const selectedResource =
-    thread.resources.find((r) => r.id === selectedResourceId) ?? null;
+    resources.find((r) => r.id === selectedResourceId) ?? null;
 
   const [viewerData, setViewerData] = useState<InspectionPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -61,7 +62,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
   const surface = selectedResource?.inspection.surface ?? "overview";
 
   const loadViewer = async () => {
-    if (!selectedResource) {
+    if (!thread || !selectedResource) {
       setViewerData(null);
       return;
     }
@@ -78,12 +79,13 @@ export function ResourcesPane(props: ResourcesPaneProps) {
 
   useEffect(() => {
     void loadViewer();
-  }, [thread.id, selectedResource?.id, surface]);
+  }, [thread?.id, selectedResource?.id, surface]);
 
   const runMockingbirdAction = async (
     payload: Parameters<typeof api.controlMockingbird>[1],
     label: string,
   ) => {
+    if (!thread) return;
     setActionBusy(true);
     setActionNotice(null);
     try {
@@ -155,7 +157,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
           </span>
           {!selectedResource && (
             <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-default px-1.5 text-[10px] font-semibold tabular-nums text-muted">
-              {thread.resources.length}
+              {resources.length}
             </span>
           )}
         </div>
@@ -204,17 +206,17 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
         {!selectedResource ? (
           <div className="space-y-4">
-            {thread.resources.length === 0 ? (
+            {resources.length === 0 ? (
               <EmptyState className="py-8 text-center">
                 <p className="text-xs font-semibold text-foreground">No attached resources</p>
                 <p className="mt-1 text-xs leading-relaxed text-muted">
-                  Use an agent action below or send a message — repositories, services, previews,
-                  and pull requests appear here automatically.
+                  Reference <code>@agent:</code>, <code>@repo:</code>, or <code>@file:</code> in
+                  chat, or use an action below — resources appear here automatically.
                 </p>
               </EmptyState>
             ) : (
               <div className="divide-y divide-border/60 rounded-xl border border-border/80 bg-background/60 overflow-hidden">
-                {thread.resources.map((resource) => (
+                {resources.map((resource) => (
                   <div
                     key={resource.id}
                     className="group px-3 py-2.5 transition-colors hover:bg-default/40"

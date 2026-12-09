@@ -8,6 +8,7 @@ import {
   Clock,
   Loader2,
   Plus,
+  X,
 } from "lucide-react";
 import type { ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSummary } from "../../domain/thread.ts";
@@ -18,6 +19,7 @@ interface ThreadsPaneProps {
   readonly selectedThreadId: string | null;
   readonly onSelectThread: (threadId: string) => void;
   readonly onCreateThread: () => void;
+  readonly onClose: () => void;
 }
 
 const SECTIONS: readonly {
@@ -56,20 +58,60 @@ export function ThreadsPane(props: ThreadsPaneProps) {
       aria-label="Threads"
       className="flex h-full w-full flex-col bg-surface text-foreground select-none"
     >
+      {/* Aligned Sub-Header (h-10, exact same level as Thread & Resources headers) */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+            Threads
+          </span>
+          <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-default px-1.5 text-[10px] font-semibold tabular-nums text-muted">
+            {props.threads.total}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <Tooltip>
+            <Button
+              size="sm"
+              variant="ghost"
+              isIconOnly
+              aria-label="New thread"
+              onPress={props.onCreateThread}
+              className="size-7 rounded-md text-muted hover:text-foreground"
+            >
+              <Plus className="size-3.5" />
+            </Button>
+            <Tooltip.Content>New thread (⌘⇧N)</Tooltip.Content>
+          </Tooltip>
+          <Button
+            size="sm"
+            variant="ghost"
+            isIconOnly
+            aria-label="Close threads pane"
+            onPress={props.onClose}
+            className="size-7 rounded-md text-muted hover:text-foreground"
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
+      </div>
+
       {/* Pure Threads Navigation: Attention (only colored section — blue) on top, Working/Snoozed/Settled neutral & collapsed at bottom */}
       <nav aria-label="Thread sections" className="flex min-h-0 flex-1 flex-col">
         {/* Upper scrollable area: Attention only */}
         <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
           <section aria-label={ATTENTION_SECTION.label} className="space-y-0.5">
-            <div className="flex items-center justify-between gap-1 px-1">
-              <button
-                type="button"
-                onClick={() => toggleSection("attention")}
-                aria-expanded={!attentionCollapsed}
-                className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] font-medium text-foreground/90 transition-colors hover:bg-default/50"
-              >
+            <button
+              type="button"
+              onClick={() => toggleSection("attention")}
+              aria-expanded={!attentionCollapsed}
+              className="flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-foreground/90 transition-colors hover:bg-default/50"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5">
                 <CircleDot className="size-3.5 shrink-0 text-accent" />
                 <span className="truncate">{ATTENTION_SECTION.label}</span>
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-1">
                 <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-accent-soft px-1.5 py-0.25 text-[10px] font-semibold tabular-nums text-accent-soft-foreground">
                   {attentionItems.length}
                 </span>
@@ -78,22 +120,8 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                 ) : (
                   <ChevronDown className="size-3 shrink-0 text-muted" />
                 )}
-              </button>
-
-              <Tooltip>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  isIconOnly
-                  aria-label="New thread"
-                  onPress={props.onCreateThread}
-                  className="size-6.5 shrink-0 rounded-md text-muted hover:text-foreground"
-                >
-                  <Plus className="size-3.5" />
-                </Button>
-                <Tooltip.Content>New thread (⌘⇧N)</Tooltip.Content>
-              </Tooltip>
-            </div>
+              </span>
+            </button>
 
             {!attentionCollapsed && (
               <div className="space-y-0.5 pt-0.5">

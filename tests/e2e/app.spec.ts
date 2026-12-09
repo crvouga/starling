@@ -12,13 +12,38 @@ test.describe("Starling Thread-First IDE (Full Mockingbird Localhost Emulator â€
     await expect(loginBtn).toBeVisible();
     await loginBtn.click();
 
-    // Verify composer is immediately visible without a permanent third pane
+    // Verify composer is immediately visible and global top bar stays pure (no sidebar toggle)
     const composer = page.getByLabel("Message composer");
     await expect(composer).toBeVisible();
+    const topBar = page.locator('header[aria-label="Workspace"]');
+    await expect(topBar.getByRole("button", { name: /threads/i })).toHaveCount(0);
+
+    // Verify symmetric desktop 3-pane default: Threads left + Resources right BOTH open & aligned on same header level
+    if (!isMobile) {
+      const threadsAside = page.getByRole("complementary", { name: "Threads" });
+      const resourcesAside = page.getByRole("complementary", { name: "Resources" });
+      await expect(threadsAside).toBeVisible();
+      await expect(resourcesAside).toBeVisible();
+      await expect(threadsAside.getByText("Threads", { exact: true }).first()).toBeVisible();
+      await expect(resourcesAside.getByText("Resources", { exact: true }).first()).toBeVisible();
+
+      const threadsBox = (await threadsAside.boundingBox())!;
+      const resourcesBox = (await resourcesAside.boundingBox())!;
+      expect(Math.abs(threadsBox.y - resourcesBox.y)).toBeLessThanOrEqual(2);
+
+      // Collapse & expand Threads sidebar via the center Thread header toggle (mirroring Resources)
+      const mainHeaderToggle = page
+        .getByRole("main", { name: "Thread" })
+        .getByRole("button", { name: "Toggle threads sidebar" });
+      await mainHeaderToggle.click();
+      await expect(threadsAside).toBeHidden();
+      await mainHeaderToggle.click();
+      await expect(threadsAside).toBeVisible();
+    }
 
     // Verify flat 4-section Threads sidebar: Attention (blue) expanded at top; Working, Snoozed & Settled neutral & collapsed at bottom
     if (isMobile) {
-      await page.getByRole("button", { name: "Open threads" }).click();
+      await page.getByRole("button", { name: "Toggle threads sidebar" }).click();
     }
     const nav = page.getByRole("navigation", { name: "Thread sections" });
     const attentionRegion = nav.getByRole("region", { name: "Attention" });
@@ -208,7 +233,7 @@ test.describe("Starling Thread-First IDE (Full Mockingbird Localhost Emulator â€
     await expect(composer).toBeVisible();
 
     if (isMobile) {
-      await page.getByRole("button", { name: "Open threads" }).click();
+      await page.getByRole("button", { name: "Toggle threads sidebar" }).click();
     }
     await page.getByRole("button", { name: "New thread" }).click();
 
@@ -250,7 +275,7 @@ test.describe("Starling Thread-First IDE (Full Mockingbird Localhost Emulator â€
 
     // Verify thread appears under the bottom-docked Settled section when expanded
     if (isMobile) {
-      await page.getByRole("button", { name: "Open threads" }).click();
+      await page.getByRole("button", { name: "Toggle threads sidebar" }).click();
     }
     const nav = page.getByRole("navigation", { name: "Thread sections" });
     const settledRegion = nav.getByRole("region", { name: "Settled" });

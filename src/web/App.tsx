@@ -2,10 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Card, Drawer, Spinner, Tooltip } from "@heroui/react";
 import {
   GitBranch,
-  Menu,
   Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
   Search,
   Settings,
   Sparkles,
@@ -40,6 +37,7 @@ const LEFT_OPEN_STORAGE_KEY = "starling:left-sidebar-open";
 const RIGHT_DEFAULT_WIDTH = 480;
 const RIGHT_MIN_WIDTH = 320;
 const RIGHT_STORAGE_KEY = "starling:right-sidebar-width";
+const RIGHT_OPEN_STORAGE_KEY = "starling:right-sidebar-open";
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
@@ -207,7 +205,11 @@ export function App() {
     null,
   );
 
-  const [resourcesOpen, setResourcesOpen] = useState(false);
+  const [resourcesOpen, setResourcesOpen] = useState<boolean>(() => {
+    const desktop =
+      typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : true;
+    return desktop ? readStoredBool(RIGHT_OPEN_STORAGE_KEY, true) : false;
+  });
   const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -236,6 +238,13 @@ export function App() {
       localStorage.setItem(RIGHT_STORAGE_KEY, String(rightWidth));
     } catch {}
   }, [rightWidth]);
+
+  useEffect(() => {
+    if (!isDesktopResources) return;
+    try {
+      localStorage.setItem(RIGHT_OPEN_STORAGE_KEY, String(resourcesOpen));
+    } catch {}
+  }, [resourcesOpen, isDesktopResources]);
 
   // Smoothly clamp right sidebar max width on window resize
   useEffect(() => {
@@ -388,9 +397,9 @@ export function App() {
   const handleNewThread = useCallback(() => {
     setSelectedThreadId(null);
     setSelectedResourceId(null);
-    setResourcesOpen(false);
+    if (!isDesktopResources) setResourcesOpen(false);
     setMobileThreadsOpen(false);
-  }, []);
+  }, [isDesktopResources]);
 
   const handleToggleThreadsSidebar = useCallback(() => {
     if (isDesktopThreads) {
@@ -428,9 +437,7 @@ export function App() {
         handleToggleThreadsSidebar();
       } else if (e.key === "." && !e.shiftKey) {
         e.preventDefault();
-        if (selectedThreadId) {
-          setResourcesOpen((prev) => !prev);
-        }
+        setResourcesOpen((prev) => !prev);
       } else if (key === "n" && e.shiftKey) {
         e.preventDefault();
         handleNewThread();
@@ -572,49 +579,12 @@ export function App() {
         aria-label="Workspace"
         className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3 select-none"
       >
-        {/* Left: Sidebar toggle + Starling brand mark */}
-        <div className="flex min-w-0 items-center gap-2">
-          {!isDesktopThreads ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              isIconOnly
-              aria-label="Open threads"
-              onPress={() => setMobileThreadsOpen(true)}
-              className="size-7 rounded-md text-muted hover:text-foreground"
-            >
-              <Menu className="size-4" />
-            </Button>
-          ) : (
-            <Tooltip>
-              <Button
-                size="sm"
-                variant="ghost"
-                isIconOnly
-                aria-label={
-                  leftSidebarOpen ? "Collapse threads sidebar" : "Expand threads sidebar"
-                }
-                onPress={() => setLeftSidebarOpen((prev) => !prev)}
-                className="size-7 rounded-md text-muted hover:text-foreground"
-              >
-                {leftSidebarOpen ? (
-                  <PanelLeftClose className="size-4" />
-                ) : (
-                  <PanelLeftOpen className="size-4" />
-                )}
-              </Button>
-              <Tooltip.Content>
-                {leftSidebarOpen ? "Collapse threads (⌘B)" : "Expand threads (⌘B)"}
-              </Tooltip.Content>
-            </Tooltip>
-          )}
-
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Sparkles className="size-4 shrink-0 text-foreground" />
-            <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
-              Starling
-            </span>
-          </div>
+        {/* Left: Starling brand mark (sidebar toggles live inside the center Thread header) */}
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Sparkles className="size-4 shrink-0 text-foreground" />
+          <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+            Starling
+          </span>
         </div>
 
         {/* Center/Right: Command Palette trigger pill + Theme toggle + Settings */}
@@ -692,6 +662,7 @@ export function App() {
                 selectedThreadId={selectedThreadId}
                 onSelectThread={handleSelectThread}
                 onCreateThread={handleNewThread}
+                onClose={() => setLeftSidebarOpen(false)}
               />
             </div>
             <ResizeHandle
@@ -721,6 +692,7 @@ export function App() {
                     selectedThreadId={selectedThreadId}
                     onSelectThread={handleSelectThread}
                     onCreateThread={handleNewThread}
+                    onClose={() => setMobileThreadsOpen(false)}
                   />
                 </Drawer.Dialog>
               </Drawer.Content>
@@ -770,12 +742,14 @@ export function App() {
               setResourcesOpen((prev) => !prev);
             }
           }}
+          threadsPaneOpen={isDesktopThreads ? leftSidebarOpen : mobileThreadsOpen}
+          onToggleThreadsPane={handleToggleThreadsSidebar}
           resourcesPaneOpen={resourcesOpen}
           settleRequestSeq={settleRequestSeq}
         />
 
-        {/* Pane 3: Resources & Viewer (Resizable split pane on >=1024px, Drawer on <1024px) */}
-        {resourcesOpen && activeThread && isDesktopResources && (
+        {/* Pane 3: Resources & Viewer (Open by default on >=1024px, Drawer on <1024px) */}
+        {resourcesOpen && isDesktopResources && (
           <>
             <ResizeHandle
               label="Resize resources sidebar"
@@ -802,6 +776,7 @@ export function App() {
                 onSelectResource={setSelectedResourceId}
                 onClose={() => setResourcesOpen(false)}
                 onToggleRole={(resourceId: string, role: ResourceRole) => {
+                  if (!activeThread) return;
                   void api
                     .setResourceRole(activeThread.id, resourceId, role)
                     .then((r) => handleThreadUpdate(r.thread));
@@ -810,6 +785,7 @@ export function App() {
                   void handleSendMessage("send", text);
                 }}
                 onRefreshThread={() => {
+                  if (!activeThread) return;
                   void loadThread(activeThread.id);
                   void refreshThreads();
                 }}
@@ -820,7 +796,7 @@ export function App() {
           </>
         )}
 
-        {activeThread && !isDesktopResources && (
+        {!isDesktopResources && (
           <Drawer isOpen={resourcesOpen} onOpenChange={setResourcesOpen}>
             <Drawer.Backdrop>
               <Drawer.Content placement="right" className="w-[95vw] max-w-lg p-0">
@@ -831,6 +807,7 @@ export function App() {
                     onSelectResource={setSelectedResourceId}
                     onClose={() => setResourcesOpen(false)}
                     onToggleRole={(resourceId: string, role: ResourceRole) => {
+                      if (!activeThread) return;
                       void api
                         .setResourceRole(activeThread.id, resourceId, role)
                         .then((r) => handleThreadUpdate(r.thread));
@@ -840,6 +817,7 @@ export function App() {
                       void handleSendMessage("send", text);
                     }}
                     onRefreshThread={() => {
+                      if (!activeThread) return;
                       void loadThread(activeThread.id);
                       void refreshThreads();
                     }}
@@ -870,7 +848,7 @@ export function App() {
         }}
         onToggleThreadsSidebar={handleToggleThreadsSidebar}
         onToggleResourcesPane={() => {
-          if (selectedThreadId) setResourcesOpen((prev) => !prev);
+          setResourcesOpen((prev) => !prev);
         }}
         onToggleTheme={handleToggleTheme}
         onOpenSettings={() => setSettingsOpen(true)}
