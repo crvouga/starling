@@ -1,21 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
+  Avatar,
   Button,
+  Card,
   Checkbox,
+  Chip,
   Dropdown,
   EmptyState,
   Modal,
+  ScrollShadow,
   Separator,
+  Spinner,
+  Surface,
+  TextArea,
 } from "@heroui/react";
 import {
   AlertTriangle,
   ArrowUp,
+  Bird,
   CheckCheck,
   CircleDot,
   Clock,
   Cpu,
   ExternalLink,
+  FileCode2,
   FileText,
   FolderGit2,
   GitPullRequest,
@@ -23,11 +32,11 @@ import {
   Layers,
   Link2,
   ListPlus,
-  Loader2,
   PanelLeft,
   RotateCcw,
   Send,
   Server,
+  Sparkles,
   Square,
   Terminal,
   Zap,
@@ -73,6 +82,65 @@ interface MentionSuggestion {
   readonly label: string;
   readonly detail: string;
 }
+
+interface StarterCardSpec {
+  readonly id: string;
+  readonly title: string;
+  readonly description: string;
+  readonly tag: string;
+  readonly tagTone: "accent" | "default" | "success";
+  readonly prompt: string;
+  readonly icon: "checkout" | "pr" | "file" | "emulator";
+}
+
+const STARTER_CARDS: readonly StarterCardSpec[] = [
+  {
+    id: "verify-checkout",
+    title: "Verify checkout end-to-end",
+    description: "Run the Lark Goods demo against Postgres, S3, Stripe, and email emulator.",
+    tag: "@effort:high",
+    tagTone: "accent",
+    prompt:
+      "@model:deepseek-v4-flash @effort:high Run the Lark Goods demo and verify checkout against the Postgres, S3, Stripe, and email emulator",
+    icon: "checkout",
+  },
+  {
+    id: "review-prs",
+    title: "Review open pull requests",
+    description: "Inspect open PRs across connected repos and diagnose any failing CI checks.",
+    tag: "@repo:",
+    tagTone: "default",
+    prompt: "Review open PRs and check CI failures across my repositories",
+    icon: "pr",
+  },
+  {
+    id: "fix-tax",
+    title: "Fix checkout tax rounding",
+    description: "Patch multi-item rounding logic in commerce-demo and open a verified PR.",
+    tag: "@file:",
+    tagTone: "default",
+    prompt: "@file:examples/commerce-demo/src/app.ts Fix checkout tax calculation and open a PR",
+    icon: "file",
+  },
+  {
+    id: "add-emulator",
+    title: "Add an emulated service",
+    description: "Configure a new local/cloud emulator exposing a stable URL for app code.",
+    tag: "@emulator:",
+    tagTone: "success",
+    prompt:
+      "@emulator:redis Add a Redis cache emulator with a stable URL, integrate it into the app, and verify with tests",
+    icon: "emulator",
+  },
+];
+
+const QUICK_MENTION_HINTS: readonly { readonly token: string; readonly kind: MentionKind }[] = [
+  { token: "@model:deepseek-v4-flash", kind: "model" },
+  { token: "@effort:high", kind: "effort" },
+  { token: "@repo:", kind: "repo" },
+  { token: "@file:", kind: "file" },
+  { token: "@emulator:", kind: "emulator" },
+];
 
 const STATIC_FILE_SUGGESTIONS: readonly string[] = [
   "examples/commerce-demo/src/app.ts",
@@ -186,6 +254,17 @@ export function ThreadPane(props: ThreadPaneProps) {
     setMentionIndex(0);
   }, [activeMention?.query]);
 
+  const focusComposerAtEnd = (nextText?: string) => {
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      ta.focus();
+      const end = (nextText ?? ta.value).length;
+      ta.setSelectionRange(end, end);
+      setCursorPos(end);
+    });
+  };
+
   const applyMentionSuggestion = (suggestion: MentionSuggestion) => {
     if (!activeMention) return;
     const before = props.draft.slice(0, activeMention.startIndex);
@@ -206,6 +285,16 @@ export function ThreadPane(props: ThreadPaneProps) {
     });
   };
 
+  const insertQuickMention = (token: string) => {
+    const current = props.draft;
+    const spacer = current.length > 0 && !/\s$/.test(current) ? " " : "";
+    const trailing = token.endsWith(":") ? "" : " ";
+    const next = `${current}${spacer}${token}${trailing}`;
+    props.onDraftChange(next);
+    setMentionDismissed(false);
+    focusComposerAtEnd(next);
+  };
+
   const handleOpenSettle = () => {
     if (!thread) return;
     if (unresolved.length === 0) {
@@ -224,14 +313,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   useEffect(() => {
     if (!props.composerFocusSeq) return;
     setMentionDismissed(false);
-    requestAnimationFrame(() => {
-      const ta = textareaRef.current;
-      if (!ta) return;
-      ta.focus();
-      const end = ta.value.length;
-      ta.setSelectionRange(end, end);
-      setCursorPos(end);
-    });
+    focusComposerAtEnd();
   }, [props.composerFocusSeq]);
 
   return (
@@ -351,58 +433,93 @@ export function ThreadPane(props: ThreadPaneProps) {
             <Layers className="size-3.5 shrink-0" />
             <span className="hidden sm:inline">Resources</span>
             {thread && thread.resources.length > 0 && (
-              <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-default px-1 text-[10px] font-semibold tabular-nums text-foreground">
+              <Chip size="sm" variant="soft" className="h-4 min-w-4 px-1 text-[10px] font-semibold tabular-nums">
                 {thread.resources.length}
-              </span>
+              </Chip>
             )}
           </Button>
         </div>
       </header>
 
-      {/* Conversation Timeline */}
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+      {/* Conversation Timeline (HeroUI ScrollShadow) */}
+      <ScrollShadow ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
+        <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
-            <div className="py-14">
-              <EmptyState className="text-center">
-                <p className="text-base font-semibold tracking-tight text-foreground">
-                  Start a thread with a message
+            <div className="flex flex-1 flex-col items-center justify-center py-8">
+              <EmptyState className="w-full max-w-2xl items-center text-center">
+                <Avatar size="lg" color="accent" variant="soft" className="mb-3 size-11">
+                  <Avatar.Fallback>
+                    <Bird className="size-5 text-accent" />
+                  </Avatar.Fallback>
+                </Avatar>
+
+                <h2 className="text-lg font-semibold tracking-tight text-foreground">
+                  What are we building?
+                </h2>
+                <p className="mt-1 max-w-md text-xs leading-relaxed text-muted">
+                  Describe a task and Starling will discover repositories, start emulators, verify
+                  changes, and open pull requests.
                 </p>
-                <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-muted">
-                  Use{" "}
-                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    @model:
-                  </code>{" "}
-                  and{" "}
-                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    @effort:
-                  </code>{" "}
-                  for execution settings, or{" "}
-                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    @repo:
-                  </code>{" "}
-                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    @file:
-                  </code>{" "}
-                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    @emulator:
-                  </code>{" "}
-                  to associate stateful resources.
-                </p>
-                <div className="mt-5 flex flex-wrap justify-center gap-2">
-                  {[
-                    "@model:deepseek-v4-flash @effort:high Run the Lark Goods demo and verify checkout against the Postgres, S3, Stripe, and email emulator",
-                    "Review open PRs and check CI failures",
-                    "@file:examples/commerce-demo/src/app.ts Fix checkout tax calculation and open a PR",
-                  ].map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      onClick={() => props.onDraftChange(prompt)}
-                      className="rounded-xl border border-border bg-surface px-3 py-1.5 text-left text-xs text-foreground/90 transition-colors hover:border-border-secondary hover:bg-default/50"
+
+                {/* Hyper-polished 2x2 HeroUI Card starter grid */}
+                <div className="mt-6 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
+                  {STARTER_CARDS.map((starter) => (
+                    <Card
+                      key={starter.id}
+                      variant="secondary"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        props.onDraftChange(starter.prompt);
+                        focusComposerAtEnd(starter.prompt);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          props.onDraftChange(starter.prompt);
+                          focusComposerAtEnd(starter.prompt);
+                        }
+                      }}
+                      className="group cursor-pointer border border-border/70 transition-all hover:border-accent/50 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                     >
-                      {prompt}
-                    </button>
+                      <Card.Header className="flex flex-row items-center justify-between gap-2 pb-1">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <StarterCardIcon icon={starter.icon} />
+                          <Card.Title className="truncate text-xs font-semibold text-foreground">
+                            {starter.title}
+                          </Card.Title>
+                        </div>
+                        <Chip
+                          size="sm"
+                          variant="soft"
+                          color={starter.tagTone}
+                          className="h-5 shrink-0 px-1.5 font-mono text-[10px]"
+                        >
+                          {starter.tag}
+                        </Chip>
+                      </Card.Header>
+                      <Card.Content className="pt-0">
+                        <Card.Description className="line-clamp-2 text-[11px] leading-relaxed text-muted">
+                          {starter.description}
+                        </Card.Description>
+                      </Card.Content>
+                    </Card>
+                  ))}
+                </div>
+
+                {/* Quick-insert HeroUI Chip mention directives */}
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-1.5">
+                  {QUICK_MENTION_HINTS.map((hint) => (
+                    <Button
+                      key={hint.token}
+                      size="sm"
+                      variant="ghost"
+                      onPress={() => insertQuickMention(hint.token)}
+                      className="h-6 rounded-full border border-border/60 px-2 font-mono text-[11px] font-normal text-muted hover:border-border hover:text-foreground inline-flex items-center gap-1"
+                    >
+                      <MentionKindIcon kind={hint.kind} />
+                      <span>{hint.token}</span>
+                    </Button>
                   ))}
                 </div>
               </EmptyState>
@@ -469,9 +586,9 @@ export function ThreadPane(props: ThreadPaneProps) {
                             >
                               <ResourceTypeIcon type={res.type} />
                               <span>{res.displayName}</span>
-                              <span className="rounded-full bg-default/80 px-1.5 py-0.25 text-[10px] font-medium text-muted">
+                              <Chip size="sm" variant="soft" className="h-4 px-1.5 text-[10px] font-medium">
                                 {res.state}
-                              </span>
+                              </Chip>
                               <ExternalLink className="size-2.5 text-muted" />
                             </a>
                           ))}
@@ -529,30 +646,33 @@ export function ThreadPane(props: ThreadPaneProps) {
               ))}
 
               {thread.queuedCommands.length > 0 && (
-                <div className="rounded-xl border border-border/80 bg-surface-secondary/60 px-3 py-2 text-xs text-muted">
-                  <div className="font-medium text-foreground">
-                    Queued ({thread.queuedCommands.length})
-                  </div>
-                  {thread.queuedCommands.map((cmd) => (
-                    <div key={cmd.id} className="truncate">
-                      • {cmd.text}
+                <Card variant="secondary" className="border border-border/80">
+                  <Card.Content className="px-3 py-2 text-xs text-muted space-y-0.5">
+                    <div className="font-medium text-foreground">
+                      Queued ({thread.queuedCommands.length})
                     </div>
-                  ))}
-                </div>
+                    {thread.queuedCommands.map((cmd) => (
+                      <div key={cmd.id} className="truncate">
+                        • {cmd.text}
+                      </div>
+                    ))}
+                  </Card.Content>
+                </Card>
               )}
             </>
           )}
         </div>
-      </div>
+      </ScrollShadow>
 
-      {/* Ultra-Minimal Floating Composer (no dropdowns or file pickers — use @model:, @effort:, @repo:, @file:, @emulator:) */}
+      {/* HeroUI Surface + TextArea Floating Composer (no dropdowns or file pickers — use @model:, @effort:, @repo:, @file:, @emulator:) */}
       <div className="shrink-0 bg-background px-4 pt-2 pb-[max(0.875rem,env(safe-area-inset-bottom))]">
         <div className="relative mx-auto w-full max-w-3xl">
           {mentionSuggestions.length > 0 && (
-            <div
+            <Surface
+              variant="default"
               role="listbox"
               aria-label="Resource mention suggestions"
-              className="absolute right-0 bottom-full left-0 z-30 mb-1.5 overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-lg"
+              className="absolute right-0 bottom-full left-0 z-30 mb-1.5 overflow-hidden rounded-xl border border-border p-1 shadow-lg"
             >
               {mentionSuggestions.map((item, idx) => {
                 const selected = idx === mentionIndex;
@@ -583,13 +703,18 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </button>
                 );
               })}
-            </div>
+            </Surface>
           )}
 
-          <div className="rounded-2xl border border-border bg-surface px-3.5 py-2.5 shadow-xs transition-colors focus-within:border-accent/50">
-            <textarea
+          <Surface
+            variant="default"
+            className="rounded-2xl border border-border px-3.5 py-2.5 shadow-sm transition-colors focus-within:border-accent/60"
+          >
+            <TextArea
               ref={textareaRef}
               aria-label="Message composer"
+              fullWidth
+              variant="secondary"
               placeholder={
                 activeRun
                   ? "Steer or queue — type @model:, @effort:high, @repo:, @file:, @emulator:…"
@@ -640,20 +765,23 @@ export function ThreadPane(props: ThreadPaneProps) {
                 }
               }}
               rows={2}
-              className="w-full resize-none border-0 bg-transparent p-0 text-sm leading-relaxed text-foreground placeholder:text-muted/80 outline-none focus:outline-none"
+              className="resize-none border-0 bg-transparent p-0 text-sm leading-relaxed text-foreground shadow-none placeholder:text-muted/80 outline-none focus:ring-0 focus-visible:outline-none"
             />
 
             <div className="mt-2 flex items-center justify-between gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1">
                 {parsedMentions.mentions.length > 0 ? (
                   parsedMentions.mentions.map((m, idx) => (
-                    <span
+                    <Chip
                       key={`${m.raw}-${idx}`}
-                      className="inline-flex items-center gap-1 rounded-md bg-default/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground/90"
+                      size="sm"
+                      variant="soft"
+                      color={m.kind === "model" ? "accent" : "default"}
+                      className="h-5 px-1.5 font-mono text-[10px] font-medium inline-flex items-center gap-1"
                     >
                       <MentionKindIcon kind={m.kind} />
                       <span>{m.raw}</span>
-                    </span>
+                    </Chip>
                   ))
                 ) : (
                   <span className="truncate font-mono text-[10px] text-muted/75">
@@ -711,7 +839,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                 )}
               </div>
             </div>
-          </div>
+          </Surface>
         </div>
       </div>
 
@@ -778,6 +906,19 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 }
 
+function StarterCardIcon({ icon }: { icon: StarterCardSpec["icon"] }) {
+  switch (icon) {
+    case "checkout":
+      return <Sparkles className="size-3.5 shrink-0 text-accent" />;
+    case "pr":
+      return <GitPullRequest className="size-3.5 shrink-0 text-accent" />;
+    case "file":
+      return <FileCode2 className="size-3.5 shrink-0 text-muted" />;
+    case "emulator":
+      return <Server className="size-3.5 shrink-0 text-success" />;
+  }
+}
+
 function MentionKindIcon({ kind }: { kind: MentionKind }) {
   switch (kind) {
     case "model":
@@ -810,20 +951,19 @@ function LifecycleStatusPill({ section }: { section: ThreadSection }) {
   }[section];
 
   return (
-    <span
-      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-        needsAttention
-          ? "bg-accent-soft text-accent-soft-foreground"
-          : "bg-default/60 text-muted"
-      }`}
+    <Chip
+      size="sm"
+      variant="soft"
+      color={needsAttention ? "accent" : "default"}
+      className="h-5 shrink-0 px-2 text-[11px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
     >
       {section === "working" ? (
-        <Loader2 className="size-2.5 animate-spin text-muted" />
+        <Spinner size="sm" className="size-2.5" />
       ) : (
         <span className={`size-1.5 rounded-full ${needsAttention ? "bg-accent" : "bg-muted/70"}`} />
       )}
       <span>{label}</span>
-    </span>
+    </Chip>
   );
 }
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ClerkProvider, Show, SignIn, UserButton, useAuth, useClerk } from "@clerk/react";
-import { Button, Drawer, Modal, Spinner, Tooltip } from "@heroui/react";
+import { Button, Drawer, Kbd, Modal, Spinner, Tooltip } from "@heroui/react";
 import { Bird, GitBranch, Lock, Moon, Search, Settings, ShieldAlert, Sun } from "lucide-react";
 import type { SnoozeRuleInput } from "../domain/lifecycle.ts";
 import type { ResourceRole } from "../domain/resources.ts";
@@ -806,18 +806,19 @@ function StarlingWorkspace(props: {
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
+          <Button
+            size="sm"
+            variant="secondary"
             aria-label="Open command palette"
-            onClick={() => openCommandPalette("")}
-            className="inline-flex h-7 items-center gap-2 rounded-lg border border-border/80 bg-background/80 px-2.5 text-xs text-muted transition-colors hover:border-border-secondary hover:text-foreground"
+            onPress={() => openCommandPalette("")}
+            className="inline-flex h-7 items-center gap-2 rounded-lg px-2.5 text-xs font-normal text-muted hover:text-foreground"
           >
             <Search className="size-3.5 shrink-0" />
             <span className="hidden sm:inline">Search or run command…</span>
-            <kbd className="rounded border border-border/80 bg-surface px-1 py-0.25 font-mono text-[10px] text-muted">
-              ⌘K
-            </kbd>
-          </button>
+            <Kbd className="text-[10px]">
+              <Kbd.Content>⌘K</Kbd.Content>
+            </Kbd>
+          </Button>
 
           <Tooltip>
             <Button

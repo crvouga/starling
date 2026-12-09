@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Separator, Tooltip } from "@heroui/react";
+import { Button, Chip, ScrollShadow, Separator, Spinner, Tooltip } from "@heroui/react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -64,9 +64,9 @@ export function ThreadsPane(props: ThreadsPaneProps) {
           <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
             Threads
           </span>
-          <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-default px-1.5 text-[10px] font-semibold tabular-nums text-muted">
+          <Chip size="sm" variant="soft" className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums">
             {props.threads.total}
-          </span>
+          </Chip>
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
@@ -99,7 +99,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
       {/* Pure Threads Navigation: Attention (only colored section — blue) on top, Working/Snoozed/Settled neutral & collapsed at bottom */}
       <nav aria-label="Thread sections" className="flex min-h-0 flex-1 flex-col">
         {/* Upper scrollable area: Attention only */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+        <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
           <section aria-label={ATTENTION_SECTION.label} className="space-y-0.5">
             <button
               type="button"
@@ -112,9 +112,14 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                 <span className="truncate">{ATTENTION_SECTION.label}</span>
               </span>
               <span className="inline-flex shrink-0 items-center gap-1">
-                <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-accent-soft px-1.5 py-0.25 text-[10px] font-semibold tabular-nums text-accent-soft-foreground">
+                <Chip
+                  size="sm"
+                  variant="soft"
+                  color="accent"
+                  className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums"
+                >
                   {attentionItems.length}
-                </span>
+                </Chip>
                 {attentionCollapsed ? (
                   <ChevronRight className="size-3 shrink-0 text-muted" />
                 ) : (
@@ -143,7 +148,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
               </div>
             )}
           </section>
-        </div>
+        </ScrollShadow>
 
         {/* Bottom-anchored strictly neutral dock: Working, Snoozed, Settled (all collapsed by default) */}
         <Separator />
@@ -238,11 +243,11 @@ function ThreadRow(props: {
       <div className="mt-0.5 flex items-center justify-between gap-2">
         <span className="truncate text-[11px] text-muted">{secondaryText}</span>
         {colored && thread.hasPendingApproval ? (
-          <span className="shrink-0 rounded-full bg-accent-soft px-1.5 py-0.25 text-[10px] font-medium text-accent-soft-foreground">
+          <Chip size="sm" variant="soft" color="accent" className="h-4 shrink-0 px-1.5 text-[10px] font-medium">
             Approve
-          </span>
+          </Chip>
         ) : !colored && thread.hasActiveAgent ? (
-          <Loader2 className="size-3 shrink-0 animate-spin text-muted" />
+          <Spinner size="sm" className="size-3 shrink-0" />
         ) : null}
       </div>
     </button>

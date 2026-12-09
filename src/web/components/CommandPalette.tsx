@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Modal } from "@heroui/react";
+import { Button, Chip, Kbd, Modal, ScrollShadow } from "@heroui/react";
 import {
   CheckCheck,
   CheckCircle2,
@@ -476,9 +476,9 @@ export function CommandPalette(props: CommandPaletteProps) {
                 }}
                 className="w-full min-w-0 border-0 bg-transparent text-sm text-foreground placeholder:text-muted/80 outline-none"
               />
-              <kbd className="shrink-0 rounded border border-border/80 bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                Esc
-              </kbd>
+              <Kbd className="shrink-0 text-[10px]">
+                <Kbd.Content>Esc</Kbd.Content>
+              </Kbd>
             </div>
 
             {/* Discoverable Keyword Filter Chips */}
@@ -489,24 +489,21 @@ export function CommandPalette(props: CommandPaletteProps) {
                   .toLowerCase()
                   .startsWith(chip.label.toLowerCase());
                 return (
-                  <button
+                  <Button
                     key={chip.label}
-                    type="button"
-                    onClick={() => applyFilterChip(chip.prefix)}
-                    className={`shrink-0 rounded-md px-2 py-0.5 font-mono text-[11px] transition-colors ${
-                      active
-                        ? "bg-default text-foreground font-medium"
-                        : "text-muted hover:bg-default/60 hover:text-foreground"
-                    }`}
+                    size="sm"
+                    variant={active ? "secondary" : "ghost"}
+                    onPress={() => applyFilterChip(chip.prefix)}
+                    className="h-6 shrink-0 rounded-md px-2 font-mono text-[11px]"
                   >
                     {chip.label}
-                  </button>
+                  </Button>
                 );
               })}
             </div>
 
             {/* Results List */}
-            <div
+            <ScrollShadow
               role="listbox"
               aria-label="Command palette results"
               className="max-h-80 overflow-y-auto p-1.5"
@@ -562,20 +559,19 @@ export function CommandPalette(props: CommandPaletteProps) {
 
                             <div className="flex shrink-0 items-center gap-1.5">
                               {item.badge && (
-                                <span
-                                  className={`rounded-full px-1.5 py-0.25 text-[10px] font-medium ${
-                                    item.badgeTone === "attention"
-                                      ? "bg-accent-soft text-accent-soft-foreground"
-                                      : "bg-default/80 text-muted"
-                                  }`}
+                                <Chip
+                                  size="sm"
+                                  variant="soft"
+                                  color={item.badgeTone === "attention" ? "accent" : "default"}
+                                  className="h-5 px-1.5 text-[10px] font-medium"
                                 >
                                   {item.badge}
-                                </span>
+                                </Chip>
                               )}
                               {item.shortcut && (
-                                <kbd className="rounded border border-border/80 bg-background px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                                  {item.shortcut}
-                                </kbd>
+                                <Kbd className="text-[10px]">
+                                  <Kbd.Content>{item.shortcut}</Kbd.Content>
+                                </Kbd>
                               )}
                             </div>
                           </button>
@@ -585,21 +581,21 @@ export function CommandPalette(props: CommandPaletteProps) {
                   </div>
                 ))
               )}
-            </div>
+            </ScrollShadow>
 
             {/* Minimal Keyboard Legend Footer */}
             <div className="flex items-center justify-between border-t border-border/70 bg-background/60 px-3.5 py-1.5 text-[11px] text-muted">
               <div className="flex items-center gap-3">
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded border border-border/80 bg-surface px-1 font-mono text-[10px]">
-                    ↑↓
-                  </kbd>
+                  <Kbd className="text-[10px]">
+                    <Kbd.Content>↑↓</Kbd.Content>
+                  </Kbd>
                   <span>Navigate</span>
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <kbd className="rounded border border-border/80 bg-surface px-1 font-mono text-[10px]">
-                    ↵
-                  </kbd>
+                  <Kbd className="text-[10px]">
+                    <Kbd.Content>↵</Kbd.Content>
+                  </Kbd>
                   <span>Select</span>
                 </span>
               </div>

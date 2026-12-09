@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Dropdown, EmptyState, Separator } from "@heroui/react";
+import { Button, Chip, Dropdown, EmptyState, ScrollShadow, Separator, Surface } from "@heroui/react";
 import {
   CheckCircle2,
   CircleDot,
@@ -112,9 +112,9 @@ export function ResourcesPane(props: ResourcesPaneProps) {
           <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
             Resources
           </span>
-          <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-default px-1.5 text-[10px] font-semibold tabular-nums text-muted">
+          <Chip size="sm" variant="soft" className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums">
             {resources.length}
-          </span>
+          </Chip>
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
@@ -217,21 +217,26 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       </div>
 
       {notice && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-surface-secondary/70 px-3 py-1.5 text-[11px] text-muted">
+        <Surface
+          variant="secondary"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-3 py-1.5 text-[11px] text-muted"
+        >
           <span className="truncate">{notice}</span>
-          <button
-            type="button"
+          <Button
+            size="sm"
+            variant="ghost"
+            isIconOnly
             aria-label="Dismiss notice"
-            onClick={() => setNotice(null)}
-            className="shrink-0 text-muted hover:text-foreground"
+            onPress={() => setNotice(null)}
+            className="size-5 min-w-5 shrink-0 text-muted hover:text-foreground"
           >
             <X className="size-3" />
-          </button>
-        </div>
+          </Button>
+        </Surface>
       )}
 
       {/* Compact Resource List — clicking any resource opens its destination in a new browser tab */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+      <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
         {resources.length === 0 ? (
           <EmptyState className="px-3 py-8 text-center">
             <p className="text-xs font-semibold text-foreground">No attached resources</p>
@@ -436,7 +441,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
             })}
           </ul>
         )}
-      </div>
+      </ScrollShadow>
 
       {/* Compact Agent-Native Intent Shortcuts */}
       <Separator />
@@ -464,20 +469,21 @@ export function ResourcesPane(props: ResourcesPaneProps) {
 }
 
 function StatusDotBadge({ resource }: { resource: ResourceAssociation }) {
-  const tone =
+  const color =
     resource.resolution === "failed"
-      ? "text-danger bg-danger-soft"
+      ? "danger"
       : resource.resolution === "in_progress"
-        ? "text-accent-soft-foreground bg-accent-soft"
-        : resource.resolution === "resolved"
-          ? "text-muted bg-default/70"
-          : "text-foreground/80 bg-default/80";
+        ? "accent"
+        : "default";
 
   return (
-    <span
-      className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${tone}`}
+    <Chip
+      size="sm"
+      variant="soft"
+      color={color}
+      className="h-5 shrink-0 px-1.5 text-[10px] font-medium whitespace-nowrap"
     >
       {resource.state}
-    </span>
+    </Chip>
   );
 }
