@@ -219,7 +219,7 @@ function findKey(node: unknown, re: RegExp): string | null {
   return null;
 }
 
-function configureClerk(clientId: string, clientSecret: string): void {
+function configureClerk(clientId: string, clientSecret: string): boolean {
   const schemaRes = clerk([
     "config",
     "schema",
@@ -254,13 +254,35 @@ function configureClerk(clientId: string, clientSecret: string): void {
   const applied = clerk([...args, "--json", body]);
   if (!applied.ok) fail(`Could not update Clerk:\n${applied.stderr || applied.stdout}`);
   console.log(c.green("✓ GitHub connection saved in Clerk (production)"));
-  if (!scopesKey) {
-    console.log(
-      c.red(
-        `! Could not find a scopes field in Clerk's schema — add these scopes in the Clerk dashboard: ${REQUIRED_GITHUB_OAUTH_SCOPES.join(", ")}`,
-      ),
-    );
+  return scopesKey !== null;
+}
+
+/** Clerk's config API has no scopes field, so they are added in the dashboard's "Scopes" box. */
+async function addScopesInDashboard(): Promise<void> {
+  const apps = clerk(["apps", "list", "--json"]);
+  let instanceId = "";
+  try {
+    const parsed = JSON.parse(apps.stdout) as unknown;
+    const list = (Array.isArray(parsed) ? parsed : []) as {
+      application_id?: string;
+      instances?: { instance_id?: string; environment_type?: string }[];
+    }[];
+    instanceId =
+      list
+        .find((a) => a.application_id === APP_ID)
+        ?.instances?.find((i) => i.environment_type === "production")?.instance_id ?? "";
+  } catch {
+    // Fall back to the generic dashboard page below.
   }
+  const url = instanceId
+    ? `https://dashboard.clerk.com/apps/${APP_ID}/instances/${instanceId}/user-authentication/sso-connections/builtin/oauth_github`
+    : `https://dashboard.clerk.com/apps/${APP_ID}`;
+  console.log("  Clerk's API cannot set GitHub scopes, so add them in the “Scopes” box on this page:");
+  console.log(
+    `  ${c.bold(REQUIRED_GITHUB_OAUTH_SCOPES.join("   "))}   ${c.dim("(user:email and read:user may already be there)")}`,
+  );
+  openUrl(url);
+  await pause("press Enter after you have added the scopes and saved");
 }
 
 async function main(): Promise<void> {
@@ -292,7 +314,8 @@ async function main(): Promise<void> {
   if (!clientSecret) fail("Client secret is required.");
 
   step(4, "Configure Clerk");
-  configureClerk(clientId, clientSecret);
+  const scopesSet = configureClerk(clientId, clientSecret);
+  if (!scopesSet) await addScopesInDashboard();
 
   step(5, "Save production keys to GitHub (production environment)");
   const repo = run(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]);
@@ -312,11 +335,11 @@ async function main(): Promise<void> {
 
   step(6, "Deploy (also creates the Clerk DNS records in Cloudflare)");
   const dispatch = run(
-    ["gh", "workflow", "run", "release.yml", "-R", slug, "-f", `target_environment=${ENVIRONMENT}`],
+    ["gh", "workflow", "run", "main.yml", "-R", slug, "-f", `target_environment=${ENVIRONMENT}`],
   );
   if (!dispatch.ok) fail(`Could not start the Deploy workflow:\n${dispatch.stderr}`);
   console.log(c.green("✓ Deploy started"));
-  openUrl(`https://github.com/${slug}/actions/workflows/release.yml`);
+  openUrl(`https://github.com/${slug}/actions/workflows/main.yml`);
 
   console.log(
     `\n${c.bold("Done.")} Once the deploy is green (DNS can take a few minutes to verify in Clerk), open ${HOMEPAGE} and click “Continue with GitHub”.`,
