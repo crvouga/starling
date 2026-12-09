@@ -1,31 +1,64 @@
 import type { SqlStoragePort } from "../worker/storage.ts";
 
-export const SYNC_SCHEMA_VERSION = 2;
+export const SYNC_SCHEMA_VERSION = 3;
 
 export function resourceRowId(threadId: string, resourceId: string): string {
   return `${threadId}\x1f${resourceId}`;
 }
 
 /**
- * Explicit mechanical allowlist of normalized client-visible tables replicated
- * between the authoritative User Durable Object SQLite database and each client's
- * local SQLite WASM replica.
+ * Two authoritative sources replicate into ONE local SQLite database, each with its own
+ * independent monotonic revision:
+ *  - `user`:        the User Durable Object (relational application metadata)
+ *  - `thread:<id>`: one Thread Durable Object (conversation + agent execution), loaded on demand
  */
-export const REPLICATED_TABLES = [
+export type SyncSource = "user" | `thread:${string}`;
+
+export function threadSource(threadId: string): SyncSource {
+  return `thread:${threadId}`;
+}
+
+export function isThreadSource(source: string): source is `thread:${string}` {
+  return source.startsWith("thread:") && source.length > "thread:".length;
+}
+
+export function threadIdOfSource(source: SyncSource): string | null {
+  return isThreadSource(source) ? source.slice("thread:".length) : null;
+}
+
+export const USER_SOURCE_TABLES = [
   "user_profile",
   "threads",
+  "resources",
+  "deliverables",
+  "sandboxes",
+  "machines",
+] as const;
+
+export const THREAD_SOURCE_TABLES = [
   "messages",
   "timeline_items",
   "runs",
   "queued_commands",
   "approvals",
-  "resources",
-  "deliverables",
 ] as const;
 
+/**
+ * Explicit mechanical allowlist of normalized client-visible tables.
+ */
+export const REPLICATED_TABLES = [...USER_SOURCE_TABLES, ...THREAD_SOURCE_TABLES] as const;
+
 export type ReplicatedTable = (typeof REPLICATED_TABLES)[number];
+export type UserSourceTable = (typeof USER_SOURCE_TABLES)[number];
+export type ThreadSourceTable = (typeof THREAD_SOURCE_TABLES)[number];
 
 export const REPLICATED_TABLE_SET: ReadonlySet<string> = new Set(REPLICATED_TABLES);
+export const USER_SOURCE_TABLE_SET: ReadonlySet<string> = new Set(USER_SOURCE_TABLES);
+export const THREAD_SOURCE_TABLE_SET: ReadonlySet<string> = new Set(THREAD_SOURCE_TABLES);
+
+export function sourceOfTable(table: ReplicatedTable): "user" | "thread" {
+  return THREAD_SOURCE_TABLE_SET.has(table) ? "thread" : "user";
+}
 
 /**
  * Private server-only tables that MUST NEVER be replicated to clients.
@@ -33,8 +66,16 @@ export const REPLICATED_TABLE_SET: ReadonlySet<string> = new Set(REPLICATED_TABL
  */
 export const PRIVATE_SERVER_TABLES = [
   "private_webhook_deliveries",
-  "private_active_sandboxes",
   "private_usage_monthly",
+  "private_sandbox_state",
+  "private_leases",
+  "private_checkpoints",
+  "private_reservations",
+  "private_machine_secrets",
+  "private_enrollments",
+  "private_automation_credentials",
+  "private_processed_ops",
+  "private_outbox",
   "_server_revisions",
   "_server_processed_mutations",
 ] as const;
@@ -48,6 +89,10 @@ export const FORBIDDEN_REPLICATED_COLUMNS: ReadonlySet<string> = new Set([
   "clerk_secret_key",
   "webhook_secret",
   "password",
+  "api_key_hash",
+  "access_client_secret",
+  "enrollment_token_hash",
+  "secret_hash",
 ]);
 
 export interface TableSchemaMeta {
@@ -72,6 +117,7 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
       "monthly_budget_usd",
       "issue_automation_repos_json",
       "issue_automation_trusted_actors_json",
+      "compute_preference",
       "updated_at_ms",
     ],
   },
@@ -98,6 +144,14 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
       "has_completed_work",
       "awaiting_user_feedback",
       "pending_clarification",
+      "agent_run_id",
+      "agent_run_status",
+      "agent_error_code",
+      "agent_error_message",
+      "agent_state_seq",
+      "queued_count",
+      "pending_approvals",
+      "sandbox_id",
       "input_tokens",
       "cached_input_tokens",
       "output_tokens",
@@ -217,13 +271,31 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
       "updated_at_ms",
     ],
   },
+  sandboxes: {
+    pkColumn: "id",
+    columns: ["id", "thread_id", "status", "last_checkpoint_at_ms", "created_at_ms", "updated_at_ms"],
+  },
+  machines: {
+    pkColumn: "id",
+    columns: [
+      "id",
+      "name",
+      "status",
+      "arch",
+      "max_concurrent",
+      "active_leases",
+      "runtime_version",
+      "created_at_ms",
+      "last_verified_at_ms",
+    ],
+  },
 };
 
 /**
  * Identical normalized SQLite schema applied to BOTH the authoritative UserDO SQLite
  * database and each client's local SQLite WASM replica.
  */
-export const REPLICATED_SCHEMA_DDL = `
+const REPLICATED_DDL_ALL = `
   CREATE TABLE IF NOT EXISTS user_profile (
     user_id TEXT PRIMARY KEY,
     login TEXT NOT NULL,
@@ -238,6 +310,7 @@ export const REPLICATED_SCHEMA_DDL = `
     monthly_budget_usd REAL NOT NULL DEFAULT 25,
     issue_automation_repos_json TEXT NOT NULL DEFAULT '[]',
     issue_automation_trusted_actors_json TEXT NOT NULL DEFAULT '[]',
+    compute_preference TEXT NOT NULL DEFAULT 'automatic',
     updated_at_ms INTEGER NOT NULL
   );
 
@@ -262,6 +335,14 @@ export const REPLICATED_SCHEMA_DDL = `
     has_completed_work INTEGER NOT NULL DEFAULT 0,
     awaiting_user_feedback INTEGER NOT NULL DEFAULT 0,
     pending_clarification INTEGER NOT NULL DEFAULT 0,
+    agent_run_id TEXT,
+    agent_run_status TEXT,
+    agent_error_code TEXT,
+    agent_error_message TEXT,
+    agent_state_seq INTEGER NOT NULL DEFAULT 0,
+    queued_count INTEGER NOT NULL DEFAULT 0,
+    pending_approvals INTEGER NOT NULL DEFAULT 0,
+    sandbox_id TEXT,
     input_tokens INTEGER NOT NULL DEFAULT 0,
     cached_input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -375,7 +456,47 @@ export const REPLICATED_SCHEMA_DDL = `
     updated_at_ms INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_deliverables_thread_seq ON deliverables(thread_id, seq ASC);
+
+  CREATE TABLE IF NOT EXISTS sandboxes (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    last_checkpoint_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_sandboxes_thread ON sandboxes(thread_id);
+
+  CREATE TABLE IF NOT EXISTS machines (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    max_concurrent INTEGER NOT NULL,
+    active_leases INTEGER NOT NULL DEFAULT 0,
+    runtime_version TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    last_verified_at_ms INTEGER
+  );
 `;
+
+function ddlFor(tables: readonly string[]): string {
+  const stmts = REPLICATED_DDL_ALL.split(";")
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .filter((stmt) => {
+      const m = /(?:TABLE IF NOT EXISTS|ON)\s+(\w+)/i.exec(stmt);
+      return m !== null && tables.includes(m[1]!);
+    });
+  return stmts.map((x) => `${x};`).join("\n");
+}
+
+/** DDL for the User Durable Object's replicated tables. */
+export const USER_SOURCE_DDL = ddlFor(USER_SOURCE_TABLES);
+/** DDL for each Thread Durable Object's replicated tables. */
+export const THREAD_SOURCE_DDL = ddlFor(THREAD_SOURCE_TABLES);
+/** The browser replica holds both sources in one database. */
+export const REPLICATED_SCHEMA_DDL = `${USER_SOURCE_DDL}\n${THREAD_SOURCE_DDL}`;
 
 export const CLIENT_SYNC_META_DDL = `
   CREATE TABLE IF NOT EXISTS _sync_meta (
@@ -414,6 +535,8 @@ export type SyncRowOp =
     };
 
 export interface SyncPatch {
+  /** Which authoritative source produced this patch; revisions are independent per source. */
+  readonly source: SyncSource;
   readonly rev: number;
   readonly ops: readonly SyncRowOp[];
   readonly ackedMutationId?: string;
@@ -421,11 +544,14 @@ export interface SyncPatch {
 }
 
 export interface SyncSnapshot {
+  readonly source: SyncSource;
   readonly schemaVersion: number;
   readonly userId: string;
   readonly rev: number;
+  /** True when older rows were omitted (bounded conversation payloads). */
   readonly bounded: boolean;
-  readonly tables: Record<ReplicatedTable, Record<string, unknown>[]>;
+  /** Only the tables owned by `source` are populated. */
+  readonly tables: Partial<Record<ReplicatedTable, Record<string, unknown>[]>>;
 }
 
 export type SyncServerMessage =

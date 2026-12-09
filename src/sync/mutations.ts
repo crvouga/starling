@@ -65,16 +65,17 @@ export function nextSeq(sql: SqlStoragePort, table: string, threadId: string): n
 }
 
 /**
- * Shared deterministic lifecycle recomputation executed inside BOTH:
- * - Client SQLite WASM optimistic mutations
- * - Authoritative server UserDO SQLite transactions
+ * Deterministic lifecycle recomputation. Reads ONLY user-source tables (`threads`, `resources`,
+ * `deliverables`), so it runs identically inside the User Durable Object's transactions and in
+ * the browser replica's optimistic mutations. The agent's latest run is mirrored onto the thread
+ * row by the Thread DO (`report_state`), keeping lifecycle derivation one relational transaction.
  */
 export function recomputeThreadLifecycleInSql(
   sql: SqlStoragePort,
   threadId: string,
   nowMs: number,
 ): void {
-  const rows = sql
+  const row = sql
     .exec<{
       section: string;
       snooze_json: string | null;
@@ -84,44 +85,37 @@ export function recomputeThreadLifecycleInSql(
       has_completed_work: number;
       awaiting_user_feedback: number;
       pending_clarification: number;
-    }>("SELECT section, snooze_json, manual_settlement_json, provider_failure_json, execution_failure_json, has_completed_work, awaiting_user_feedback, pending_clarification FROM threads WHERE id = ?", threadId)
-    .toArray();
-  const row = rows[0];
+      agent_run_id: string | null;
+      agent_run_status: AgentRunSummary["status"] | null;
+      agent_error_code: string | null;
+      agent_error_message: string | null;
+      queued_count: number;
+      pending_approvals: number;
+      updated_at_ms: number;
+    }>(
+      `SELECT section, snooze_json, manual_settlement_json, provider_failure_json, execution_failure_json,
+              has_completed_work, awaiting_user_feedback, pending_clarification, agent_run_id,
+              agent_run_status, agent_error_code, agent_error_message, queued_count, pending_approvals,
+              updated_at_ms
+       FROM threads WHERE id = ?`,
+      threadId,
+    )
+    .toArray()[0];
   if (!row) return;
 
-  const runs = sql
-    .exec<{
-      id: string;
-      status: AgentRunSummary["status"];
-      error_code: string | null;
-      error_message: string | null;
-      started_at_ms: number;
-      updated_at_ms: number;
-      completed_at_ms: number | null;
-    }>("SELECT id, status, error_code, error_message, started_at_ms, updated_at_ms, completed_at_ms FROM runs WHERE thread_id = ? ORDER BY seq ASC", threadId)
-    .toArray()
-    .map((r) => ({
-      id: r.id,
-      status: r.status,
-      errorCode: r.error_code ?? undefined,
-      errorMessage: r.error_message ?? undefined,
-      startedAtMs: r.started_at_ms,
-      updatedAtMs: r.updated_at_ms,
-      completedAtMs: r.completed_at_ms ?? undefined,
-    }));
-
-  const queuedCount =
-    sql
-      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM queued_commands WHERE thread_id = ?", threadId)
-      .toArray()[0]?.c ?? 0;
-
-  const pendingApprovalsCount =
-    sql
-      .exec<{ c: number }>(
-        "SELECT COUNT(*) AS c FROM approvals WHERE thread_id = ? AND status = 'pending'",
-        threadId,
-      )
-      .toArray()[0]?.c ?? 0;
+  const runs: AgentRunSummary[] =
+    row.agent_run_id && row.agent_run_status
+      ? [
+          {
+            id: row.agent_run_id,
+            status: row.agent_run_status,
+            errorCode: row.agent_error_code ?? undefined,
+            errorMessage: row.agent_error_message ?? undefined,
+            startedAtMs: row.updated_at_ms,
+            updatedAtMs: row.updated_at_ms,
+          },
+        ]
+      : [];
 
   const resources = sql
     .exec<Parameters<typeof mapResourceRow>[0]>(
@@ -165,8 +159,8 @@ export function recomputeThreadLifecycleInSql(
     nowMs,
     previousSection: prevSection,
     runs,
-    queuedMessagesCount: queuedCount,
-    pendingApprovalsCount,
+    queuedMessagesCount: row.queued_count,
+    pendingApprovalsCount: row.pending_approvals,
     pendingClarification: row.pending_clarification === 1,
     providerFailure,
     executionFailure,
@@ -199,7 +193,7 @@ export function recomputeThreadLifecycleInSql(
     decision.reasonCode,
     decision.reason,
     blockingCount,
-    pendingApprovalsCount > 0 ? 1 : 0,
+    row.pending_approvals > 0 ? 1 : 0,
     hasActiveAgent,
     snoozedUntilMs,
     threadId,
@@ -236,150 +230,41 @@ export function upsertResourceRowInSql(
   );
 }
 
-function applyMentionResourcesAndMessage(
-  sql: SqlStoragePort,
-  params: {
-    threadId: string;
-    messageId: string;
-    runId?: string;
-    queuedId?: string;
-    commandId: string;
-    text: string;
-    effort: "low" | "medium" | "high" | "xhigh";
-    mode: "send" | "queue" | "steer";
-    attachments?: readonly z.infer<typeof AttachmentSchema>[];
-    model: string;
-    nowMs: number;
-  },
-): { action: "started_run" | "queued" | "steered"; runId?: string } {
+/** Pure parse of a user's message into its normalized, redacted text, directives and resources. */
+export function interpretUserMessage(params: {
+  text: string;
+  effort: "low" | "medium" | "high" | "xhigh";
+  model: string;
+  nowMs: number;
+}): {
+  safeText: string;
+  effort: "low" | "medium" | "high" | "xhigh";
+  model: string;
+  mentionResources: ResourceAssociation[];
+  titleCandidate: string;
+} {
   const safeText = redactSecrets(params.text.trim());
   const directives = parseMessageMentions(safeText);
-  const effort = directives.effort ?? params.effort;
-  const model = directives.model ?? params.model;
-
-  const mentionResources = buildResourcesFromMentions({
-    parsed: directives,
-    nowMs: params.nowMs,
-  });
-  for (const res of mentionResources) {
-    upsertResourceRowInSql(sql, params.threadId, res);
-  }
-
-  const currentMeta = sql
-    .exec<{ title: string }>("SELECT title FROM threads WHERE id = ?", params.threadId)
-    .toArray()[0];
+  const mentionResources = buildResourcesFromMentions({ parsed: directives, nowMs: params.nowMs });
   const titleSource = stripMessageMentions(safeText) || safeText;
-  const nextTitle =
-    currentMeta && currentMeta.title === "New thread" && titleSource.length > 0
-      ? titleSource.split("\n")[0]!.slice(0, 72)
-      : (currentMeta?.title ?? "New thread");
-
-  sql.exec(
-    `UPDATE threads SET
-      title = ?,
-      model = ?,
-      effort = ?,
-      updated_at_ms = ?,
-      awaiting_user_feedback = 0,
-      pending_clarification = 0,
-      snooze_json = NULL,
-      manual_settlement_json = NULL,
-      provider_failure_json = NULL
-     WHERE id = ?`,
-    nextTitle,
-    model,
-    effort,
-    params.nowMs,
-    params.threadId,
-  );
-
-  const msgSeq = nextSeq(sql, "messages", params.threadId);
-  sql.exec(
-    `INSERT OR REPLACE INTO messages (
-      id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms
-    ) VALUES (?, ?, ?, 'user', ?, NULL, 0, ?, ?, ?)`,
-    params.messageId,
-    params.threadId,
-    msgSeq,
+  return {
     safeText,
-    params.attachments ? JSON.stringify(params.attachments) : null,
-    mentionResources.length > 0 ? JSON.stringify(mentionResources.map((r) => r.id)) : null,
-    params.nowMs,
-  );
-
-  const activeRun = sql
-    .exec<{ id: string }>(
-      "SELECT id FROM runs WHERE thread_id = ? AND status IN ('running', 'queued', 'waiting_approval') LIMIT 1",
-      params.threadId,
-    )
-    .toArray()[0];
-
-  let action: "started_run" | "queued" | "steered" = "started_run";
-  let runId: string | undefined;
-
-  if (activeRun && params.mode === "steer") {
-    action = "steered";
-    runId = activeRun.id;
-    const tlSeq = nextSeq(sql, "timeline_items", params.threadId);
-    sql.exec(
-      `INSERT OR REPLACE INTO timeline_items (
-        id, thread_id, seq, run_id, kind, title, status, summary, output, diff, file_path, resource_id, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, 'resource_event', 'Steered active turn', 'completed', ?, NULL, NULL, NULL, NULL, ?, ?)`,
-      `tl_steer_${params.messageId}`,
-      params.threadId,
-      tlSeq,
-      activeRun.id,
-      safeText.slice(0, 140),
-      params.nowMs,
-      params.nowMs,
-    );
-  } else if (activeRun || params.mode === "queue") {
-    action = "queued";
-    const qSeq = nextSeq(sql, "queued_commands", params.threadId);
-    sql.exec(
-      `INSERT OR REPLACE INTO queued_commands (
-        id, thread_id, seq, command_id, text, effort, attachments_json, created_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      params.queuedId ?? `qcmd_${params.messageId}`,
-      params.threadId,
-      qSeq,
-      params.commandId,
-      safeText,
-      effort,
-      JSON.stringify(params.attachments ?? []),
-      params.nowMs,
-    );
-  } else {
-    runId = params.runId ?? `run_${params.messageId}`;
-    const rSeq = nextSeq(sql, "runs", params.threadId);
-    sql.exec(
-      `INSERT OR REPLACE INTO runs (
-        id, thread_id, seq, status, error_code, error_message, started_at_ms, updated_at_ms, completed_at_ms
-      ) VALUES (?, ?, ?, 'running', NULL, NULL, ?, ?, NULL)`,
-      runId,
-      params.threadId,
-      rSeq,
-      params.nowMs,
-      params.nowMs,
-    );
-  }
-
-  recomputeThreadLifecycleInSql(sql, params.threadId, params.nowMs);
-  return { action, runId };
+    effort: directives.effort ?? params.effort,
+    model: directives.model ?? params.model,
+    mentionResources,
+    titleCandidate: titleSource.split("\n")[0]!.slice(0, 72),
+  };
 }
 
 export const createThreadMutation = defineMutation({
   name: "createThread",
-  tables: ["threads", "messages", "runs", "resources", "timeline_items", "queued_commands"],
+  source: "user",
+  tables: ["threads"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
     parentThreadId: z.string().max(128).nullable().optional(),
     title: z.string().max(120).optional(),
-    initialMessage: z.string().max(50_000).optional(),
-    messageId: z.string().min(1).max(128).optional(),
-    runId: z.string().min(1).max(128).optional(),
     effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
-    attachments: z.array(AttachmentSchema).optional(),
   }),
   optimistic(sql, input, ctx) {
     const model = ctx.defaultModel || DEFAULT_WORKERS_AI_MODEL;
@@ -402,28 +287,14 @@ export const createThreadMutation = defineMutation({
       ctx.nowMs,
       ctx.nowMs,
     );
-    if (input.initialMessage && input.initialMessage.trim().length > 0) {
-      applyMentionResourcesAndMessage(sql, {
-        threadId: input.threadId,
-        messageId: input.messageId ?? `msg_${ctx.mutationId}`,
-        runId: input.runId ?? `run_${ctx.mutationId}`,
-        commandId: ctx.mutationId,
-        text: input.initialMessage,
-        effort,
-        mode: "send",
-        attachments: input.attachments,
-        model,
-        nowMs: ctx.nowMs,
-      });
-    } else {
-      recomputeThreadLifecycleInSql(sql, input.threadId, ctx.nowMs);
-    }
+    recomputeThreadLifecycleInSql(sql, input.threadId, ctx.nowMs);
   },
 });
 
 export const sendMessageMutation = defineMutation({
   name: "sendMessage",
-  tables: ["threads", "messages", "runs", "resources", "timeline_items", "queued_commands"],
+  source: "thread",
+  tables: ["threads", "messages", "runs", "resources", "queued_commands"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
     messageId: z.string().min(1).max(128),
@@ -434,33 +305,102 @@ export const sendMessageMutation = defineMutation({
     mode: z.enum(["send", "queue", "steer"]).optional(),
     attachments: z.array(AttachmentSchema).optional(),
   }),
+  /** Client-side preview only. The Thread DO is authoritative for conversation rows. */
   optimistic(sql, input, ctx) {
     const existing = sql
-      .exec<{ model: string; effort: "low" | "medium" | "high" | "xhigh" }>(
-        "SELECT model, effort FROM threads WHERE id = ?",
+      .exec<{
+        model: string;
+        effort: "low" | "medium" | "high" | "xhigh";
+        title: string;
+        agent_run_status: string | null;
+        queued_count: number;
+      }>(
+        "SELECT model, effort, title, agent_run_status, queued_count FROM threads WHERE id = ?",
         input.threadId,
       )
       .toArray()[0];
     if (!existing) return;
-    applyMentionResourcesAndMessage(sql, {
-      threadId: input.threadId,
-      messageId: input.messageId,
-      runId: input.runId ?? `run_${ctx.mutationId}`,
-      queuedId: input.queuedId ?? `qcmd_${ctx.mutationId}`,
-      commandId: ctx.mutationId,
+    const parsed = interpretUserMessage({
       text: input.text,
       effort: input.effort ?? existing.effort,
-      mode: input.mode ?? "send",
-      attachments: input.attachments,
       model: existing.model,
       nowMs: ctx.nowMs,
     });
+    for (const res of parsed.mentionResources) upsertResourceRowInSql(sql, input.threadId, res);
+    sql.exec(
+      `INSERT OR REPLACE INTO messages (
+        id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms
+      ) VALUES (?, ?, ?, 'user', ?, NULL, 0, ?, ?, ?)`,
+      input.messageId,
+      input.threadId,
+      nextSeq(sql, "messages", input.threadId),
+      parsed.safeText,
+      input.attachments ? JSON.stringify(input.attachments) : null,
+      parsed.mentionResources.length > 0
+        ? JSON.stringify(parsed.mentionResources.map((r) => r.id))
+        : null,
+      ctx.nowMs,
+    );
+    const active =
+      existing.agent_run_status === "running" ||
+      existing.agent_run_status === "queued" ||
+      existing.agent_run_status === "waiting_approval";
+    const nextTitle =
+      existing.title === "New thread" && parsed.titleCandidate.length > 0
+        ? parsed.titleCandidate
+        : existing.title;
+    if (active || input.mode === "queue") {
+      sql.exec(
+        `INSERT OR REPLACE INTO queued_commands (
+          id, thread_id, seq, command_id, text, effort, attachments_json, created_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        input.queuedId ?? `qcmd_${input.messageId}`,
+        input.threadId,
+        nextSeq(sql, "queued_commands", input.threadId),
+        ctx.mutationId,
+        parsed.safeText,
+        parsed.effort,
+        JSON.stringify(input.attachments ?? []),
+        ctx.nowMs,
+      );
+      sql.exec(
+        "UPDATE threads SET title = ?, queued_count = queued_count + 1, updated_at_ms = ? WHERE id = ?",
+        nextTitle,
+        ctx.nowMs,
+        input.threadId,
+      );
+    } else {
+      const runId = input.runId ?? `run_${ctx.mutationId}`;
+      sql.exec(
+        `INSERT OR REPLACE INTO runs (
+          id, thread_id, seq, status, error_code, error_message, started_at_ms, updated_at_ms, completed_at_ms
+        ) VALUES (?, ?, ?, 'running', NULL, NULL, ?, ?, NULL)`,
+        runId,
+        input.threadId,
+        nextSeq(sql, "runs", input.threadId),
+        ctx.nowMs,
+        ctx.nowMs,
+      );
+      sql.exec(
+        `UPDATE threads SET title = ?, model = ?, effort = ?, agent_run_id = ?, agent_run_status = 'running',
+           awaiting_user_feedback = 0, pending_clarification = 0, snooze_json = NULL,
+           manual_settlement_json = NULL, provider_failure_json = NULL, updated_at_ms = ? WHERE id = ?`,
+        nextTitle,
+        parsed.model,
+        parsed.effort,
+        runId,
+        ctx.nowMs,
+        input.threadId,
+      );
+    }
+    recomputeThreadLifecycleInSql(sql, input.threadId, ctx.nowMs);
   },
 });
 
 export const interruptRunMutation = defineMutation({
   name: "interruptRun",
-  tables: ["threads", "runs", "timeline_items"],
+  source: "thread",
+  tables: ["threads", "runs"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
   }),
@@ -472,7 +412,7 @@ export const interruptRunMutation = defineMutation({
       input.threadId,
     );
     sql.exec(
-      "UPDATE threads SET awaiting_user_feedback = 1, updated_at_ms = ? WHERE id = ?",
+      "UPDATE threads SET agent_run_status = 'cancelled', awaiting_user_feedback = 1, updated_at_ms = ? WHERE id = ? AND agent_run_status IN ('running', 'queued', 'waiting_approval')",
       ctx.nowMs,
       input.threadId,
     );
@@ -482,6 +422,7 @@ export const interruptRunMutation = defineMutation({
 
 export const resolveApprovalMutation = defineMutation({
   name: "resolveApproval",
+  source: "thread",
   tables: ["threads", "approvals", "runs"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
@@ -504,21 +445,28 @@ export const resolveApprovalMutation = defineMutation({
       input.approvalId,
       input.threadId,
     );
+    const next = input.decision === "approved" ? "running" : "cancelled";
     sql.exec(
       "UPDATE runs SET status = ?, updated_at_ms = ?, completed_at_ms = ? WHERE id = ? AND thread_id = ?",
-      input.decision === "approved" ? "running" : "cancelled",
+      next,
       ctx.nowMs,
       input.decision === "denied" ? ctx.nowMs : null,
       row.run_id,
       input.threadId,
     );
-    sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", ctx.nowMs, input.threadId);
+    sql.exec(
+      "UPDATE threads SET agent_run_status = ?, pending_approvals = MAX(0, pending_approvals - 1), updated_at_ms = ? WHERE id = ?",
+      next,
+      ctx.nowMs,
+      input.threadId,
+    );
     recomputeThreadLifecycleInSql(sql, input.threadId, ctx.nowMs);
   },
 });
 
 export const snoozeThreadMutation = defineMutation({
   name: "snoozeThread",
+  source: "user",
   tables: ["threads"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
@@ -552,6 +500,7 @@ export const snoozeThreadMutation = defineMutation({
 
 export const unsnoozeThreadMutation = defineMutation({
   name: "unsnoozeThread",
+  source: "user",
   tables: ["threads"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
@@ -568,6 +517,7 @@ export const unsnoozeThreadMutation = defineMutation({
 
 export const settleThreadMutation = defineMutation({
   name: "settleThread",
+  source: "user",
   tables: ["threads"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
@@ -595,6 +545,7 @@ export const settleThreadMutation = defineMutation({
 
 export const reactivateThreadMutation = defineMutation({
   name: "reactivateThread",
+  source: "user",
   tables: ["threads"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
@@ -611,6 +562,7 @@ export const reactivateThreadMutation = defineMutation({
 
 export const setResourceRoleMutation = defineMutation({
   name: "setResourceRole",
+  source: "user",
   tables: ["resources", "threads"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
@@ -631,6 +583,7 @@ export const setResourceRoleMutation = defineMutation({
 
 export const removeResourceMutation = defineMutation({
   name: "removeResource",
+  source: "user",
   tables: ["resources", "threads"],
   inputSchema: z.object({
     threadId: z.string().min(1).max(128),
@@ -649,6 +602,7 @@ export const removeResourceMutation = defineMutation({
 
 export const updatePreferencesMutation = defineMutation({
   name: "updatePreferences",
+  source: "user",
   tables: ["user_profile"],
   inputSchema: z.object({
     theme: z.enum(["system", "light", "dark"]).optional(),
@@ -658,6 +612,7 @@ export const updatePreferencesMutation = defineMutation({
     monthlyBudgetUsd: z.number().min(1).max(1000).optional(),
     issueAutomationRepos: z.array(z.string().max(140)).max(20).optional(),
     issueAutomationTrustedActors: z.array(z.string().max(80)).max(50).optional(),
+    computePreference: z.enum(["automatic", "cloud_only", "own_machines_only"]).optional(),
   }),
   optimistic(sql, input, ctx) {
     const sets: string[] = ["updated_at_ms = ?"];
@@ -681,6 +636,10 @@ export const updatePreferencesMutation = defineMutation({
     if (input.monthlyBudgetUsd !== undefined) {
       sets.push("monthly_budget_usd = ?");
       args.push(input.monthlyBudgetUsd);
+    }
+    if (input.computePreference !== undefined) {
+      sets.push("compute_preference = ?");
+      args.push(input.computePreference);
     }
     if (input.issueAutomationRepos !== undefined) {
       sets.push("issue_automation_repos_json = ?");
@@ -710,3 +669,21 @@ export const MUTATION_REGISTRY = {
 } as const;
 
 export type SyncMutationName = keyof typeof MUTATION_REGISTRY;
+
+/**
+ * Which Durable Object owns a mutation: the User DO (`user`) or the addressed thread's own object.
+ * Pure routing, shared by the Worker and the local host so they can never disagree.
+ */
+export function mutationTarget(
+  name: string,
+  input: unknown,
+): { readonly source: "user" } | { readonly source: "thread"; readonly threadId: string } {
+  const def = (MUTATION_REGISTRY as Record<string, { source: "user" | "thread" } | undefined>)[name];
+  if (!def) throw new Error(`Unknown mutation '${name}'`);
+  if (def.source === "user") return { source: "user" };
+  const threadId = (input as { threadId?: unknown } | null)?.threadId;
+  if (typeof threadId !== "string" || threadId.length === 0) {
+    throw new Error(`Mutation '${name}' must name a thread`);
+  }
+  return { source: "thread", threadId };
+}

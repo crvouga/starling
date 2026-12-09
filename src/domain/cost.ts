@@ -284,3 +284,25 @@ export function checkInferenceQuota(params: {
 function roundUsd(value: number): number {
   return Math.round(value * 10_000) / 10_000;
 }
+
+/** Upper bound on one agent run's inference cost, reserved before the run starts. */
+export function estimateRunReservationUsd(maxTokens: number): number {
+  const p = CLOUDFLARE_PRICING_2026;
+  const perToken = Math.max(p.workersAiDefaultInputPerMillionUsd, p.workersAiDefaultOutputPerMillionUsd);
+  return roundUsd((Math.max(0, maxTokens) / 1_000_000) * perToken);
+}
+
+/** Managed-cloud container cost for `seconds` of active execution (list price, no free allowance). */
+export function estimateSandboxSecondsUsd(
+  seconds: number,
+  profile: ContainerProfile = CONTAINER_PROFILES.basic,
+): number {
+  const p = CLOUDFLARE_PRICING_2026;
+  const s = Math.max(0, seconds);
+  return (
+    s *
+    (profile.vCpu * p.containerActiveVCpuPerSecUsd +
+      profile.memoryGiB * p.containerMemoryPerGiBSecUsd +
+      profile.diskGb * p.containerDiskPerGbSecUsd)
+  );
+}

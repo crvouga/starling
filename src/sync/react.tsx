@@ -8,14 +8,27 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { PendingMutationRecord, StreamDeltaOverlay } from "./client-engine.ts";
+import {
+  SyncCoordinator,
+  type CoordinatorStatus,
+  type MutateOutcome,
+  type PendingMutationRecord,
+  type PullOutcome,
+  type ReplicaPort,
+  type SyncSocket,
+  type SyncSocketHandlers,
+  type SyncTransport,
+  type ThreadSyncState,
+} from "./client-engine.ts";
 import type { SyncMutationName } from "./mutations.ts";
 import type { MutationDefinition, QueryDefinition } from "./primitives.ts";
-import type {
-  ReplicatedTable,
-  SyncPatch,
-  SyncServerMessage,
-  SyncSnapshot,
+import {
+  threadIdOfSource,
+  REPLICATED_TABLES,
+  type ReplicatedTable,
+  type SyncPatch,
+  type SyncSnapshot,
+  type SyncSource,
 } from "./schema.ts";
 import type {
   SqliteWorkerRequest,
@@ -28,11 +41,112 @@ type SqliteWorkerRequestPayload = DistributiveOmit<SqliteWorkerRequest, "id">;
 
 export interface SyncStatusState {
   readonly ready: boolean;
+  /** The always-on user-source socket. */
   readonly connected: boolean;
   readonly storageBackend: "opfs-sahpool" | "memory" | "initializing";
+  /** Revision of the user source. Thread sources keep their own revisions in the local replica. */
   readonly lastRev: number;
   readonly pendingCount: number;
   readonly error: string | null;
+  /** Per-thread sync state for threads currently open in this tab. */
+  readonly threads: Readonly<Record<string, ThreadSyncState>>;
+}
+
+function sourceBasePath(source: SyncSource): string {
+  const threadId = threadIdOfSource(source);
+  return threadId ? `/api/sync/threads/${encodeURIComponent(threadId)}` : "/api/sync/user";
+}
+
+function describeError(body: unknown, fallback: string): string {
+  if (body && typeof body === "object" && "error" in body) {
+    const err = (body as { error: unknown }).error;
+    return typeof err === "string" ? err : JSON.stringify(err);
+  }
+  return fallback;
+}
+
+/** Browser transport: JSON over HTTP for snapshots/pulls/mutations, one hibernating WebSocket per source. */
+function createBrowserTransport(getAuthToken: () => Promise<string | null>): SyncTransport {
+  const headers = async (extra?: Record<string, string>): Promise<Record<string, string>> => {
+    const out: Record<string, string> = { ...(extra ?? {}) };
+    const token = await getAuthToken().catch(() => null);
+    if (token) out.authorization = `Bearer ${token}`;
+    return out;
+  };
+  return {
+    async fetchSnapshot(source: SyncSource): Promise<SyncSnapshot> {
+      const res = await fetch(`${sourceBasePath(source)}/snapshot`, {
+        credentials: "same-origin",
+        headers: await headers(),
+      });
+      if (!res.ok) throw new Error(`Sync snapshot failed (${res.status})`);
+      return (await res.json()) as SyncSnapshot;
+    },
+    async fetchPull(source: SyncSource, sinceRev: number): Promise<PullOutcome> {
+      const res = await fetch(`${sourceBasePath(source)}/pull?sinceRev=${sinceRev}`, {
+        credentials: "same-origin",
+        headers: await headers(),
+      });
+      if (!res.ok) throw new Error(`Sync pull failed (${res.status})`);
+      return (await res.json()) as PullOutcome;
+    },
+    async mutate(req): Promise<MutateOutcome> {
+      try {
+        const res = await fetch("/api/sync/mutate", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: await headers({ "content-type": "application/json" }),
+          body: JSON.stringify(req),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            deduplicated: boolean;
+            patch: SyncPatch | null;
+            result: Record<string, unknown>;
+          };
+          return { kind: "ok", deduplicated: data.deduplicated, patch: data.patch, result: data.result };
+        }
+        // Auth hiccups, throttling and server errors are retried; every other 4xx is a final refusal.
+        if (res.status >= 500 || res.status === 401 || res.status === 408 || res.status === 429) {
+          return { kind: "unavailable" };
+        }
+        const body = (await res.json().catch(() => ({}))) as unknown;
+        return { kind: "rejected", error: describeError(body, `Mutation rejected (${res.status})`) };
+      } catch {
+        return { kind: "unavailable" };
+      }
+    },
+    openSocket(source: SyncSource, handlers: SyncSocketHandlers): SyncSocket {
+      let ws: WebSocket | null = null;
+      let closed = false;
+      void (async () => {
+        const token = await getAuthToken().catch(() => null);
+        if (closed) return;
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const base = `${proto}//${window.location.host}${sourceBasePath(source)}/ws`;
+        try {
+          ws = new WebSocket(token ? `${base}?token=${encodeURIComponent(token)}` : base);
+        } catch {
+          handlers.onClose();
+          return;
+        }
+        ws.onopen = () => handlers.onOpen();
+        ws.onmessage = (event) => handlers.onMessage(String(event.data));
+        ws.onclose = () => handlers.onClose();
+      })();
+      return {
+        send: (data) => {
+          if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
+        },
+        close: () => {
+          closed = true;
+          try {
+            ws?.close();
+          } catch {}
+        },
+      };
+    },
+  };
 }
 
 class StarlingSyncClient {
@@ -44,15 +158,13 @@ class StarlingSyncClient {
   >();
   readonly #tableListeners = new Map<ReplicatedTable, Set<() => void>>();
   readonly #statusListeners = new Set<() => void>();
-  #ws: WebSocket | null = null;
-  #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  #reconnectAttempt = 0;
+  #coordinator: SyncCoordinator | null = null;
   #bc: BroadcastChannel | null = null;
   #userId: string | null = null;
   #getAuthToken: (() => Promise<string | null>) | null = null;
-  #disposed = false;
-  #flushing = false;
-  #pulling = false;
+  #onlineListener: (() => void) | null = null;
+  readonly #threadSubs = new Map<number, { threadId: string; release: (() => void) | null }>();
+  #nextSubId = 1;
 
   #status: SyncStatusState = {
     ready: false,
@@ -61,6 +173,7 @@ class StarlingSyncClient {
     lastRev: 0,
     pendingCount: 0,
     error: null,
+    threads: {},
   };
 
   constructor() {
@@ -68,7 +181,6 @@ class StarlingSyncClient {
   }
 
   #ensureResources(): void {
-    this.#disposed = false;
     if (!this.#worker) {
       const worker = new Worker(new URL("./sqlite-worker.ts", import.meta.url), {
         type: "module",
@@ -92,21 +204,28 @@ class StarlingSyncClient {
 
     if (!this.#bc && typeof BroadcastChannel !== "undefined") {
       const bc = new BroadcastChannel("starling-sync-tabs");
-      bc.onmessage = (ev: MessageEvent<{ type: string; userId?: string }>) => {
+      bc.onmessage = (
+        ev: MessageEvent<{ type: string; userId?: string; source?: SyncSource }>,
+      ) => {
         const msg = ev.data;
         if (!msg) return;
         if (msg.type === "logout" || (msg.type === "auth_changed" && msg.userId !== this.#userId)) {
           void this.wipeAndDisconnect();
           window.location.reload();
-        } else if (msg.type === "rev_updated" && msg.userId === this.#userId) {
-          void this.#pullDeltaOrSnapshot();
+        } else if (msg.type === "rev_updated" && msg.userId === this.#userId && msg.source) {
+          const threadId = threadIdOfSource(msg.source);
+          const coordinator = this.#coordinator;
+          if (!coordinator) return;
+          if (threadId === null || coordinator.getSubscribedThreadIds().includes(threadId)) {
+            void coordinator.syncSource(msg.source);
+          }
         }
       };
       this.#bc = bc;
     }
   }
 
-  #postBroadcast(payload: { type: string; userId?: string | null }): void {
+  #postBroadcast(payload: { type: string; userId?: string | null; source?: SyncSource }): void {
     if (!this.#bc) return;
     try {
       this.#bc.postMessage(payload);
@@ -144,13 +263,25 @@ class StarlingSyncClient {
     this.#getAuthToken = provider;
   }
 
-  async #authHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
-    const headers: Record<string, string> = { ...(extra ?? {}) };
-    if (this.#getAuthToken) {
-      const token = await this.#getAuthToken().catch(() => null);
-      if (token) headers.authorization = `Bearer ${token}`;
-    }
-    return headers;
+  #workerPort(): ReplicaPort {
+    return {
+      applySnapshot: (snapshot) => this.#rpc({ type: "applySnapshot", snapshot }),
+      applyPatch: (patch) => this.#rpc({ type: "applyPatch", patch }),
+      enqueue: (p) =>
+        this.#rpc({
+          type: "enqueueMutation",
+          mutationId: p.mutationId,
+          name: p.name,
+          input: p.input,
+          createdAtMs: p.createdAtMs,
+        }),
+      reject: (mutationId) => this.#rpc({ type: "rejectMutation", mutationId }),
+      acknowledge: (mutationId) => this.#rpc({ type: "acknowledgeMutation", mutationId }),
+      applyStreamOverlay: (delta) => this.#rpc({ type: "applyStreamOverlay", delta }),
+      clearStreamOverlays: (threadId) => this.#rpc({ type: "clearStreamOverlays", threadId }),
+      getPending: () => this.#rpc<PendingMutationRecord[]>({ type: "getPending" }),
+      getRev: (source) => this.#rpc<number | null>({ type: "getRev", source }),
+    };
   }
 
   async startForUser(
@@ -167,6 +298,7 @@ class StarlingSyncClient {
       backend: "opfs-sahpool" | "memory";
       reset: boolean;
       lastRev: number;
+      hasUserSnapshot: boolean;
     }>({
       type: "init",
       userId,
@@ -179,26 +311,60 @@ class StarlingSyncClient {
       error: null,
     });
 
-    // If persisted OPFS replica already has data, surface it immediately BEFORE network sync!
-    if (!init.reset && init.lastRev > 0) {
-      this.#updateStatus({ ready: true });
-      this.#notifyTables([
-        "user_profile",
-        "threads",
-        "messages",
-        "timeline_items",
-        "runs",
-        "queued_commands",
-        "approvals",
-        "resources",
-        "deliverables",
-      ]);
+    const coordinator = new SyncCoordinator({
+      port: this.#workerPort(),
+      transport: createBrowserTransport(async () =>
+        this.#getAuthToken ? this.#getAuthToken() : null,
+      ),
+      onTablesChanged: (tables) => this.#notifyTables(tables),
+      onStatus: (s: CoordinatorStatus) =>
+        this.#updateStatus({
+          connected: s.connected,
+          lastRev: s.lastRev,
+          pendingCount: s.pendingCount,
+          error: s.error,
+          threads: s.threads,
+        }),
+      onServerCommit: (source) =>
+        this.#postBroadcast({ type: "rev_updated", userId: this.#userId, source }),
+    });
+    this.#coordinator = coordinator;
+    for (const rec of this.#threadSubs.values()) {
+      rec.release = coordinator.subscribeThread(rec.threadId);
     }
 
-    await this.#pullDeltaOrSnapshot();
+    if (typeof window !== "undefined" && !this.#onlineListener) {
+      this.#onlineListener = () => this.#coordinator?.resume();
+      window.addEventListener("online", this.#onlineListener);
+    }
+
+    // A persisted replica already holds the user source: surface it BEFORE any network sync.
+    if (init.hasUserSnapshot) {
+      this.#updateStatus({ ready: true });
+      this.#notifyTables(REPLICATED_TABLES);
+    }
+
+    await coordinator.start();
     this.#updateStatus({ ready: true });
-    this.#connectWebSocket();
-    void this.#flushPendingMutations();
+  }
+
+  /**
+   * Opens one thread for reading: loads its snapshot (or pulls since the stored revision), opens its
+   * socket, and streams patches/tokens. Rows stay cached locally after release. Ref-counted.
+   * Never downloads other threads' conversations.
+   */
+  subscribeThread(threadId: string): () => void {
+    const id = this.#nextSubId++;
+    const rec = {
+      threadId,
+      release: this.#coordinator ? this.#coordinator.subscribeThread(threadId) : null,
+    };
+    this.#threadSubs.set(id, rec);
+    return () => {
+      if (!this.#threadSubs.delete(id)) return;
+      rec.release?.();
+      rec.release = null;
+    };
   }
 
   async runQuery<TParams, TResult>(
@@ -216,67 +382,10 @@ class StarlingSyncClient {
     mutation: MutationDefinition<TInput, unknown>,
     input: TInput,
   ): Promise<{ mutationId: string; result?: Record<string, unknown> }> {
-    const mutationId = `mut_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
-    const createdAtMs = Date.now();
+    const coordinator = this.#coordinator;
+    if (!coordinator) throw new Error("Sync is not started");
     const parsed = mutation.inputSchema.parse(input);
-
-    // 1. Atomic durable enqueue + optimistic local SQLite mutation
-    const local = await this.#rpc<{ touchedTables: ReplicatedTable[] }>({
-      type: "enqueueMutation",
-      mutationId,
-      name: mutation.name as SyncMutationName,
-      input: parsed,
-      createdAtMs,
-    });
-    this.#notifyTables(local.touchedTables);
-    await this.#refreshPendingCount();
-
-    // 2. Submit authoritatively to UserDO via single sync protocol
-    try {
-      const res = await fetch("/api/sync/mutate", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: await this.#authHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({
-          mutationId,
-          name: mutation.name,
-          input: parsed,
-          clientNowMs: createdAtMs,
-        }),
-      });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        if (res.status >= 400 && res.status < 500) {
-          const rollback = await this.#rpc<{ touchedTables: ReplicatedTable[] }>({
-            type: "rejectMutation",
-            mutationId,
-          });
-          this.#notifyTables(rollback.touchedTables);
-          await this.#refreshPendingCount();
-          throw new Error(body.error ?? `Mutation rejected (${res.status})`);
-        }
-        // 5xx / transient error: leave durably queued in `_sync_mutations` for automatic retry on reconnect!
-        return { mutationId };
-      }
-
-      const data = (await res.json()) as {
-        deduplicated: boolean;
-        patch: SyncPatch | null;
-        result: Record<string, unknown>;
-      };
-      if (data.patch) {
-        await this.#handleIncomingPatch(data.patch);
-      }
-      this.#postBroadcast({ type: "rev_updated", userId: this.#userId });
-      await this.#refreshPendingCount();
-      return { mutationId, result: data.result };
-    } catch (err) {
-      if (err instanceof TypeError) {
-        // Offline / network failure — stays durably queued in local SQLite `_sync_mutations`!
-        return { mutationId };
-      }
-      throw err;
-    }
+    return coordinator.mutate(mutation.name as SyncMutationName, parsed);
   }
 
   async wipeAndDisconnect(broadcastLogout = false): Promise<void> {
@@ -284,14 +393,9 @@ class StarlingSyncClient {
       this.#postBroadcast({ type: "logout" });
     }
     this.#userId = null;
-    if (this.#reconnectTimer) {
-      clearTimeout(this.#reconnectTimer);
-      this.#reconnectTimer = null;
-    }
-    if (this.#ws) {
-      this.#ws.close();
-      this.#ws = null;
-    }
+    this.#coordinator?.stop();
+    this.#coordinator = null;
+    for (const rec of this.#threadSubs.values()) rec.release = null;
     if (this.#worker) {
       await this.#rpc({ type: "wipe" }).catch(() => {});
     }
@@ -301,20 +405,17 @@ class StarlingSyncClient {
       lastRev: 0,
       pendingCount: 0,
       error: null,
+      threads: {},
     });
   }
 
   dispose(): void {
-    this.#disposed = true;
-    this.#pulling = false;
-    this.#flushing = false;
-    if (this.#reconnectTimer) {
-      clearTimeout(this.#reconnectTimer);
-      this.#reconnectTimer = null;
-    }
-    if (this.#ws) {
-      this.#ws.close();
-      this.#ws = null;
+    this.#coordinator?.stop();
+    this.#coordinator = null;
+    for (const rec of this.#threadSubs.values()) rec.release = null;
+    if (this.#onlineListener && typeof window !== "undefined") {
+      window.removeEventListener("online", this.#onlineListener);
+      this.#onlineListener = null;
     }
     if (this.#bc) {
       this.#bc.close();
@@ -328,203 +429,6 @@ class StarlingSyncClient {
       pending.reject(new Error("Sync client disposed"));
     }
     this.#pendingRpc.clear();
-  }
-
-  async #pullDeltaOrSnapshot(): Promise<void> {
-    if (this.#pulling || !this.#userId) return;
-    this.#pulling = true;
-    try {
-      const sinceRev = this.#status.lastRev;
-      if (sinceRev === 0) {
-        const res = await fetch("/api/sync/snapshot", {
-          credentials: "same-origin",
-          headers: await this.#authHeaders(),
-        });
-        if (!res.ok) throw new Error(`Sync snapshot failed (${res.status})`);
-        const snapshot = (await res.json()) as SyncSnapshot;
-        const applied = await this.#rpc<{ touchedTables: ReplicatedTable[] }>({
-          type: "applySnapshot",
-          snapshot,
-        });
-        this.#updateStatus({ lastRev: snapshot.rev, error: null });
-        this.#notifyTables(applied.touchedTables);
-      } else {
-        const res = await fetch(`/api/sync/pull?sinceRev=${sinceRev}`, {
-          credentials: "same-origin",
-          headers: await this.#authHeaders(),
-        });
-        if (!res.ok) throw new Error(`Sync pull failed (${res.status})`);
-        const data = (await res.json()) as
-          | { mode: "snapshot"; snapshot: SyncSnapshot }
-          | { mode: "patches"; currentRev: number; patches: SyncPatch[] };
-        if (data.mode === "snapshot") {
-          const applied = await this.#rpc<{ touchedTables: ReplicatedTable[] }>({
-            type: "applySnapshot",
-            snapshot: data.snapshot,
-          });
-          this.#updateStatus({ lastRev: data.snapshot.rev, error: null });
-          this.#notifyTables(applied.touchedTables);
-        } else {
-          for (const patch of data.patches) {
-            await this.#handleIncomingPatch(patch);
-          }
-        }
-      }
-      await this.#refreshPendingCount();
-    } catch (err) {
-      this.#updateStatus({
-        error: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      this.#pulling = false;
-    }
-  }
-
-  async #handleIncomingPatch(patch: SyncPatch): Promise<void> {
-    const res = await this.#rpc<{
-      status: "applied" | "duplicate" | "gap";
-      touchedTables: ReplicatedTable[];
-      lastRev: number;
-    }>({
-      type: "applyPatch",
-      patch,
-    });
-    if (res.status === "gap") {
-      await this.#pullDeltaOrSnapshot();
-      return;
-    }
-    if (res.status === "applied") {
-      this.#updateStatus({ lastRev: res.lastRev });
-      this.#notifyTables(res.touchedTables);
-      await this.#refreshPendingCount();
-    }
-  }
-
-  async #flushPendingMutations(): Promise<void> {
-    if (this.#flushing || !this.#userId) return;
-    this.#flushing = true;
-    try {
-      const pending = await this.#rpc<PendingMutationRecord[]>({ type: "getPending" });
-      for (const mut of pending) {
-        const res = await fetch("/api/sync/mutate", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: await this.#authHeaders({ "content-type": "application/json" }),
-          body: JSON.stringify({
-            mutationId: mut.mutationId,
-            name: mut.name,
-            input: mut.input,
-            clientNowMs: mut.createdAtMs,
-          }),
-        });
-        if (res.status >= 400 && res.status < 500) {
-          const rollback = await this.#rpc<{ touchedTables: ReplicatedTable[] }>({
-            type: "rejectMutation",
-            mutationId: mut.mutationId,
-          });
-          this.#notifyTables(rollback.touchedTables);
-          continue;
-        }
-        if (!res.ok) break;
-        const data = (await res.json()) as { patch: SyncPatch | null };
-        if (data.patch) {
-          await this.#handleIncomingPatch(data.patch);
-        }
-      }
-      await this.#refreshPendingCount();
-    } catch {
-      // Retry on next reconnect.
-    } finally {
-      this.#flushing = false;
-    }
-  }
-
-  #connectWebSocket(): void {
-    if (this.#disposed || !this.#userId) return;
-    if (this.#ws && (this.#ws.readyState === WebSocket.OPEN || this.#ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-    void this.#openAuthenticatedWebSocket();
-  }
-
-  async #openAuthenticatedWebSocket(): Promise<void> {
-    if (this.#disposed || !this.#userId) return;
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const token = this.#getAuthToken ? await this.#getAuthToken().catch(() => null) : null;
-    if (this.#disposed || !this.#userId) return;
-    const wsUrl = token
-      ? `${proto}//${window.location.host}/api/sync/ws?token=${encodeURIComponent(token)}`
-      : `${proto}//${window.location.host}/api/sync/ws`;
-    const ws = new WebSocket(wsUrl);
-    this.#ws = ws;
-
-    ws.onopen = () => {
-      this.#reconnectAttempt = 0;
-      this.#updateStatus({ connected: true, error: null });
-      ws.send(JSON.stringify({ type: "pull", sinceRev: this.#status.lastRev }));
-      void this.#flushPendingMutations();
-    };
-
-    ws.onmessage = (event) => {
-      void this.#onWsMessage(String(event.data));
-    };
-
-    ws.onclose = () => {
-      if (this.#ws === ws) this.#ws = null;
-      this.#updateStatus({ connected: false });
-      if (this.#disposed || !this.#userId) return;
-      const delayMs = Math.min(10_000, 400 * 2 ** Math.min(this.#reconnectAttempt++, 5));
-      this.#reconnectTimer = setTimeout(() => {
-        this.#connectWebSocket();
-      }, delayMs);
-    };
-  }
-
-  async #onWsMessage(raw: string): Promise<void> {
-    let msg: SyncServerMessage;
-    try {
-      msg = JSON.parse(raw) as SyncServerMessage;
-    } catch {
-      return;
-    }
-    if (msg.type === "snapshot") {
-      const applied = await this.#rpc<{ touchedTables: ReplicatedTable[] }>({
-        type: "applySnapshot",
-        snapshot: msg.snapshot,
-      });
-      this.#updateStatus({ lastRev: msg.snapshot.rev });
-      this.#notifyTables(applied.touchedTables);
-    } else if (msg.type === "patch") {
-      await this.#handleIncomingPatch(msg.patch);
-    } else if (msg.type === "mutation_rejected") {
-      const rollback = await this.#rpc<{ touchedTables: ReplicatedTable[] }>({
-        type: "rejectMutation",
-        mutationId: msg.mutationId,
-      });
-      this.#notifyTables(rollback.touchedTables);
-      await this.#refreshPendingCount();
-    } else if (msg.type === "stream_delta") {
-      const delta: StreamDeltaOverlay = {
-        threadId: msg.threadId,
-        messageId: msg.messageId,
-        runId: msg.runId,
-        text: msg.text,
-        streaming: msg.streaming,
-        createdAtMs: msg.createdAtMs,
-      };
-      const applied = await this.#rpc<{ touchedTables: ReplicatedTable[] }>({
-        type: "applyStreamOverlay",
-        delta,
-      });
-      this.#notifyTables(applied.touchedTables);
-    }
-  }
-
-  async #refreshPendingCount(): Promise<void> {
-    const pending = await this.#rpc<PendingMutationRecord[]>({ type: "getPending" }).catch(() => []);
-    if (pending.length !== this.#status.pendingCount) {
-      this.#updateStatus({ pendingCount: pending.length });
-    }
   }
 
   #notifyTables(tables: readonly ReplicatedTable[]): void {
@@ -605,6 +509,39 @@ export function useSyncStatus(): SyncStatusState {
   return status;
 }
 
+/** Re-renders only when the replica becomes (or stops being) ready, not on every status tick. */
+function useSyncReady(): boolean {
+  const client = useSyncClient();
+  const [ready, setReady] = useState(() => client.getStatus().ready);
+  useEffect(() => {
+    setReady(client.getStatus().ready);
+    return client.subscribeStatus(() => setReady(client.getStatus().ready));
+  }, [client]);
+  return ready;
+}
+
+const IDLE_THREAD_SYNC: ThreadSyncState = {
+  cached: false,
+  synced: false,
+  connected: false,
+  error: null,
+};
+
+/**
+ * Opens a thread's conversation source while the calling component is mounted (ref-counted).
+ * Cached rows are readable immediately; `synced` flips once the server state has been merged.
+ * Passing `null` (no thread open) subscribes to nothing.
+ */
+export function useThreadSubscription(threadId: string | null): ThreadSyncState {
+  const client = useSyncClient();
+  const status = useSyncStatus();
+  useEffect(() => {
+    if (!threadId) return;
+    return client.subscribeThread(threadId);
+  }, [client, threadId]);
+  return (threadId ? status.threads[threadId] : undefined) ?? IDLE_THREAD_SYNC;
+}
+
 /**
  * Reactive local SQLite query hook.
  * Executes directly against the local SQLite WASM replica (off main thread) and
@@ -616,7 +553,7 @@ export function useQuery<TParams, TResult>(
   fallback: TResult,
 ): TResult {
   const client = useSyncClient();
-  const status = useSyncStatus();
+  const ready = useSyncReady();
   const paramsKey = useMemo(() => JSON.stringify(params), [params]);
   const [data, setData] = useState<TResult>(fallback);
   const [version, setVersion] = useState(0);
@@ -628,7 +565,7 @@ export function useQuery<TParams, TResult>(
   }, [client, query]);
 
   useEffect(() => {
-    if (!status.ready) return;
+    if (!ready) return;
     let active = true;
     void client
       .runQuery(query, params)
@@ -639,7 +576,7 @@ export function useQuery<TParams, TResult>(
     return () => {
       active = false;
     };
-  }, [client, status.ready, query, paramsKey, version]);
+  }, [client, ready, query, paramsKey, version]);
 
   return data;
 }

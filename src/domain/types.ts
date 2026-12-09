@@ -35,6 +35,8 @@ export function assertNever(value: never, context = "Unexpected discriminant"): 
   throw new Error(`${context}: ${JSON.stringify(value)}`);
 }
 
+import type { ComputePreference } from "./compute.ts";
+
 export type ThemeMode = "system" | "light" | "dark";
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
 
@@ -46,6 +48,7 @@ export interface UserPreferences {
   monthlyBudgetUsd: number;
   issueAutomationRepos: readonly string[];
   issueAutomationTrustedActors: readonly string[];
+  computePreference: ComputePreference;
 }
 
 export interface UserProfile {
@@ -66,4 +69,5 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   monthlyBudgetUsd: 25,
   issueAutomationRepos: [],
   issueAutomationTrustedActors: [],
+  computePreference: "automatic",
 };

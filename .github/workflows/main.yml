@@ -1,0 +1,210 @@
+name: Main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: "Deployment environment"
+        required: true
+        default: production
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: starling-deploy-${{ github.event.inputs.target_environment || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/pr.yml
+    secrets: inherit
+
+  # Multi-arch signed runtime image. The deploy job consumes only the immutable digest.
+  runtime-image:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # cosign keyless signing (GitHub OIDC)
+    outputs:
+      ref: ${{ steps.ref.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/runtime" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: container/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.name.outputs.image }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image by digest (keyless)
+        env:
+          REF: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$REF"
+      - id: ref
+        env:
+          REF: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
+        run: |
+          case "$REF" in *@sha256:*) ;; *) echo "build did not yield a digest" >&2; exit 1 ;; esac
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: [verify, runtime-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ github.event.inputs.target_environment || 'production' }}
+    permissions:
+      contents: read
+    env:
+      TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check Cloudflare deploy credentials
+        id: creds
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "Cloudflare credentials are not configured; skipping deployment."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve target
+        if: steps.creds.outputs.enabled == 'true'
+        id: target
+        run: |
+          if [ "$TARGET_ENV" = "staging" ]; then
+            echo "origin=https://staging.starling.codes" >> "$GITHUB_OUTPUT"
+            echo "wrangler_env=--env staging" >> "$GITHUB_OUTPUT"
+          else
+            echo "origin=https://starling.codes" >> "$GITHUB_OUTPUT"
+            echo "wrangler_env=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Require digest-pinned machine images
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          OPENSANDBOX_IMAGE_REF: ${{ vars.OPENSANDBOX_IMAGE_REF }}
+          CLOUDFLARED_IMAGE_REF: ${{ vars.CLOUDFLARED_IMAGE_REF }}
+        run: |
+          for name in OPENSANDBOX_IMAGE_REF CLOUDFLARED_IMAGE_REF; do
+            value="${!name:-}"
+            if ! printf '%s' "$value" | grep -Eq '@sha256:[0-9a-f]{64}$'; then
+              echo "::error::repository variable $name must be a digest-pinned image reference (repo@sha256:<64 hex>)."
+              exit 1
+            fi
+          done
+
+      - name: Install and build
+        if: steps.creds.outputs.enabled == 'true'
+        run: npm ci && npm run build
+        env:
+          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
+
+      - name: Provision Cloudflare resources (idempotent)
+        if: steps.creds.outputs.enabled == 'true'
+        run: npm run provision
+
+      - name: Sync Worker secrets
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          CLERK_JWT_KEY: ${{ secrets.CLERK_JWT_KEY }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GH_WEBHOOK_SECRET }}
+          PREVIEW_SIGNING_SECRET: ${{ secrets.PREVIEW_SIGNING_SECRET }}
+          MACHINES_CF_API_TOKEN: ${{ secrets.MACHINES_CF_API_TOKEN }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const keys = ["CLERK_SECRET_KEY", "CLERK_JWT_KEY", "GITHUB_WEBHOOK_SECRET", "PREVIEW_SIGNING_SECRET", "MACHINES_CF_API_TOKEN"];
+            const payload = {};
+            for (const k of keys) if (process.env[k] && process.env[k].trim()) payload[k] = process.env[k].trim();
+            // Access service token issued by the provisioning step (empty when it already existed).
+            Object.assign(payload, JSON.parse(fs.readFileSync(".wrangler/provision-secrets.json", "utf8")));
+            if (Object.keys(payload).length === 0) { console.log("No secrets to sync."); process.exit(0); }
+            console.log("Syncing Worker secrets:", Object.keys(payload).join(", "));
+            const args = ["wrangler", "secret", "bulk"];
+            if (process.env.TARGET_ENV === "staging") args.push("--env", "staging");
+            execFileSync("npx", args, { input: JSON.stringify(payload), stdio: ["pipe", "inherit", "inherit"] });
+          '
+
+      - name: Deploy Worker
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
+          RUNTIME_IMAGE_REF: ${{ needs.runtime-image.outputs.ref }}
+          OPENSANDBOX_IMAGE_REF: ${{ vars.OPENSANDBOX_IMAGE_REF }}
+          CLOUDFLARED_IMAGE_REF: ${{ vars.CLOUDFLARED_IMAGE_REF }}
+          MACHINES_CF_ZONE_ID: ${{ vars.MACHINES_CF_ZONE_ID }}
+          WRANGLER_ENV_FLAG: ${{ steps.target.outputs.wrangler_env }}
+        run: |
+          ARGS=(--tag "sha-${GITHUB_SHA::12}" --message "main ${GITHUB_SHA}")
+          # shellcheck disable=SC2206
+          ARGS+=($WRANGLER_ENV_FLAG)
+          ARGS+=(--var "RUNTIME_IMAGE_REF:${RUNTIME_IMAGE_REF}")
+          ARGS+=(--var "OPENSANDBOX_IMAGE_REF:${OPENSANDBOX_IMAGE_REF}")
+          ARGS+=(--var "CLOUDFLARED_IMAGE_REF:${CLOUDFLARED_IMAGE_REF}")
+          ARGS+=(--var "MACHINES_CF_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}")
+          ARGS+=(--var "MACHINES_CF_ZONE_ID:${MACHINES_CF_ZONE_ID}")
+          if [ -n "${VITE_CLERK_PUBLISHABLE_KEY:-}" ]; then
+            ARGS+=(--var "CLERK_PUBLISHABLE_KEY:${VITE_CLERK_PUBLISHABLE_KEY}")
+          fi
+          npx wrangler deploy "${ARGS[@]}"
+
+      - name: Smoke test
+        if: steps.creds.outputs.enabled == 'true'
+        id: smoke
+        env:
+          ORIGIN: ${{ steps.target.outputs.origin }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if body="$(curl -fsS --max-time 10 "$ORIGIN/healthz")" && printf '%s' "$body" | grep -q '"ok":true'; then
+              echo "healthz ok (attempt $attempt)"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::smoke test failed for $ORIGIN"
+          exit 1
+
+      # `wrangler rollback` without a version id reverts to the previous deployment, so no version
+      # id has to be captured before deploying. Durable Object migrations are NOT reverted.
+      - name: Roll back on smoke failure
+        if: failure() && steps.smoke.outcome == 'failure'
+        env:
+          WRANGLER_ENV_FLAG: ${{ steps.target.outputs.wrangler_env }}
+        run: |
+          # shellcheck disable=SC2086
+          npx wrangler rollback $WRANGLER_ENV_FLAG --yes --message "auto-rollback: smoke test failed for ${GITHUB_SHA}"

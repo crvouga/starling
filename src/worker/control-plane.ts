@@ -1,8 +1,6 @@
-import type { SandboxLifecycleSnapshot } from "../domain/sandbox.ts";
-import type { ThreadSnapshot } from "../domain/thread.ts";
+import type { ResourceAssociation } from "../domain/resources.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
-import type { SyncMutationName } from "../sync/mutations.ts";
 import type { SyncPatch, SyncSnapshot } from "../sync/schema.ts";
 import type { UserProfile, UserUsageReport } from "./user-store.ts";
 
@@ -52,10 +50,30 @@ export type RequestAuthResult =
       readonly reason?: string;
     };
 
+export type SyncPullResult =
+  | { readonly mode: "patches"; readonly currentRev: number; readonly patches: SyncPatch[] }
+  | { readonly mode: "snapshot"; readonly snapshot: SyncSnapshot };
+
+export interface MutationOutcome {
+  readonly deduplicated: boolean;
+  readonly patch: SyncPatch | null;
+  readonly result: Record<string, unknown>;
+}
+
+export interface MachineProbeView {
+  readonly ok: boolean;
+  readonly reason?: string;
+}
+
+export interface PreviewTarget {
+  /** Forwards one HTTP request or WebSocket upgrade to the port inside the sandbox's current compute. */
+  fetch(port: number, request: Request): Promise<Response>;
+}
+
 /**
- * Minimal control-plane port backed by:
- * 1. Authoritative Cloudflare UserDO + SandboxDO + Workers AI + Clerk (`src/worker/index.ts`)
- * 2. Local SQLite + Emulator runtime (`scripts/dev-server.ts`)
+ * The Worker's seam to the two kinds of Durable Object (and, locally, to in-process equivalents).
+ * Routing by sync source lives here: user-source reads/writes go to the User DO, thread-source
+ * reads/writes go to that thread's own Durable Object.
  */
 export interface StarlingControlPlane {
   readonly appOrigin: string;
@@ -68,11 +86,6 @@ export interface StarlingControlPlane {
   readonly allowLocalDevLogin: boolean;
   readonly emulatorMode?: boolean;
 
-  /**
-   * Authenticates an incoming HTTP or WebSocket request before any Durable Object access.
-   * Uses Clerk (`@clerk/backend`) in production; allows local dev cookie fallback only when
-   * `allowLocalDevLogin === true` and Clerk is not configured.
-   */
   authenticateRequest(request: Request): Promise<RequestAuthResult>;
 
   ensureUser(params: {
@@ -86,57 +99,49 @@ export interface StarlingControlPlane {
   getUserProfile(userId: string): Promise<UserProfile>;
   getUsage(userId: string): Promise<UserUsageReport>;
 
-  // ---- Single SQLite-to-SQLite Sync Protocol ----
-  getSyncSnapshot(userId: string): Promise<SyncSnapshot>;
-  pullSyncSince(
-    userId: string,
-    sinceRev: number,
-  ): Promise<
-    | { readonly mode: "patches"; readonly currentRev: number; readonly patches: SyncPatch[] }
-    | { readonly mode: "snapshot"; readonly snapshot: SyncSnapshot }
-  >;
+  // ---- Sync: one protocol, independent revisions per source ----
+  getUserSnapshot(userId: string): Promise<SyncSnapshot>;
+  pullUserSince(userId: string, sinceRev: number): Promise<SyncPullResult>;
+  connectUserSocket(userId: string, request: Request): Promise<Response>;
+
+  getThreadSnapshot(userId: string, threadId: string): Promise<SyncSnapshot>;
+  pullThreadSince(userId: string, threadId: string, sinceRev: number): Promise<SyncPullResult>;
+  connectThreadSocket(userId: string, threadId: string, request: Request): Promise<Response>;
+
+  /** Routes to the owning object by the mutation's declared source. */
   executeSyncMutation(params: {
     userId: string;
     mutationId: string;
-    name: SyncMutationName;
+    name: string;
     input: unknown;
-    clientNowMs?: number;
-  }): Promise<{
-    deduplicated: boolean;
-    patch: SyncPatch | null;
-    result: Record<string, unknown>;
-  }>;
-  connectSyncWebSocket?(userId: string, request: Request): Promise<Response>;
+  }): Promise<MutationOutcome>;
 
-  // ---- Standalone Resource Tab / External Integrations ----
-  getThread(userId: string, threadId: string): Promise<ThreadSnapshot | null>;
-  readStandaloneResource?(
-    userId: string,
-    threadId: string,
-    resourceId: string,
-  ): Promise<
-    | { kind: "redirect"; url: string }
-    | { kind: "page"; title: string; subtitle: string; content: string }
-    | null
-  >;
+  // ---- Compute (Settings → Compute) ----
+  beginMachineEnrollment(userId: string, name: string): Promise<{ machineId: string; command: string; expiresAtMs: number }>;
+  verifyMachine(userId: string, machineId: string): Promise<MachineProbeView>;
+  revokeMachine(userId: string, machineId: string): Promise<{ ok: true; infraCleanup: "complete" | "incomplete" }>;
+  /** Unauthenticated `/enroll/:token`: returns the compose file once, or null. */
+  enrollMachine(userId: string, tokenHash: string): Promise<string | null>;
+  sleepSandbox(userId: string, threadId: string): Promise<{ released: boolean }>;
 
-  controlEmulator(
-    userId: string,
-    threadId: string,
-    action:
-      | { type: "reset" }
-      | { type: "clock_advance"; value: string | number }
-      | { type: "clock_freeze"; frozen: boolean }
-      | { type: "clock_set"; value: string }
-      | { type: "snapshot_export" }
-      | { type: "inject_fault"; service: string; status: number; path?: string },
-  ): Promise<{ ok: true; detail?: unknown }>;
+  // ---- Previews ----
+  /** The logical sandbox of a thread the user owns, or null when the thread never needed one. */
+  getThreadSandboxId(userId: string, threadId: string): Promise<string | null>;
+  /** Resolves a logical sandbox to its current compute assignment; null when nothing is executing. */
+  resolvePreview(userId: string, sandboxId: string): Promise<PreviewTarget | null>;
 
-  controlSandbox(
+  // ---- External automation ----
+  createAutomationCredential(userId: string, label: string): Promise<{ id: string; secret: string }>;
+  listAutomationCredentials(userId: string): Promise<{ id: string; label: string; createdAtMs: number; revoked: boolean }[]>;
+  revokeAutomationCredential(userId: string, id: string): Promise<void>;
+  verifyAutomationSecret(userId: string, secret: string): Promise<boolean>;
+  createAutomatedThread(
     userId: string,
-    sandboxId: string,
-    action: "wake" | "sleep" | "checkpoint" | "status",
-  ): Promise<SandboxLifecycleSnapshot>;
+    params: { opId: string; title: string; prompt: string },
+  ): Promise<{ threadId: string }>;
+
+  // ---- Resources, GitHub ----
+  getThreadResource(userId: string, threadId: string, resourceId: string): Promise<ResourceAssociation | null>;
 
   handleGitHubWebhook(params: {
     deliveryId: string;
@@ -151,17 +156,7 @@ export interface StarlingControlPlane {
     readonly authError?: string | null;
   }>;
 
-  proxyPreviewRequest?(
-    sandboxId: string,
-    port: number,
-    request: Request,
-  ): Promise<Response>;
-
-  simulateLocalWebhook?(
-    userId: string,
-    input: LocalWebhookSimulationInput,
-  ): Promise<LocalWebhookSimulationResult>;
-
+  simulateLocalWebhook?(userId: string, input: LocalWebhookSimulationInput): Promise<LocalWebhookSimulationResult>;
   simulateRawWebhook?(
     userId: string,
     input: {

@@ -49,7 +49,7 @@ describe("Clerk authentication & server-side GitHub OAuth token retrieval", () =
   });
 
   it("verifies WebSocket upgrades carrying Clerk JWT via ?token= query param", async () => {
-    const req = new Request("https://starling.codes/api/sync/ws?token=ws-jwt-123");
+    const req = new Request("https://starling.codes/api/sync/user/ws?token=ws-jwt-123");
     let receivedToken = "";
     const res = await authenticateClerkRequest(
       req,
