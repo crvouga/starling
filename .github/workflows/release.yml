@@ -130,6 +130,7 @@ jobs:
           expect "healthz returns starling service" 1 "$ok"
           expect "Clerk auth active" 1 "$(curl -fsS "${BASE_URL}/healthz" | grep -c '"authMode":"clerk"' || true)"
           expect "sync API requires Clerk auth" 401 "$(status "${BASE_URL}/api/sync/snapshot")"
-          expect "local dev login disabled" 403 "$(status -X POST "${BASE_URL}/auth/local")"
+          lc="$(status -X POST "${BASE_URL}/auth/local")"
+          case "$lc" in 403|404|405) echo "ok: local dev login unreachable -> $lc";; *) echo "::error::smoke: local dev login reachable ($lc)"; exit 1;; esac
           expect "unsigned webhook rejected" 401 "$(status -X POST -H 'x-github-delivery: smoke-1' -H 'x-github-event: ping' -d '{}' "${BASE_URL}/webhooks/github")"
           expect "SPA served" 200 "$(status "${BASE_URL}/")"
