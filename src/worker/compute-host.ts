@@ -371,7 +371,7 @@ export class Outbound extends WorkerEntrypoint<StarlingWorkerEnv> {
     console.log(JSON.stringify({ event: "sandbox.egress", outcome, via, method: request.method, host, path: url.pathname, reason }));
   }
 
-  /** Tag the response so `container/probe-github-egress.mjs` can see from inside the sandbox what happened to it. */
+  /** Tag the response so `scripts/probe-github-egress.ts` can see from inside the sandbox what happened to it. */
   #respond(response: Response, outcome: string, via: string): Response {
     const tagged = new Response(response.body, response);
     tagged.headers.set(EGRESS_HEADER, `${outcome}; via=${via}`);
