@@ -188,6 +188,7 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [settleRequestSeq, setSettleRequestSeq] = useState(0);
+  const [composerFocusSeq, setComposerFocusSeq] = useState(0);
 
   // Resizable sidebars state
   const [leftSidebarOpen, setLeftSidebarOpen] = useState<boolean>(() =>
@@ -450,6 +451,19 @@ export function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [me?.authenticated, selectedThreadId, handleToggleThreadsSidebar, handleNewThread]);
+
+  const handleAddMentionPrefix = useCallback(
+    (prefix: string) => {
+      setDrafts((prev) => {
+        const current = prev[activeDraftKey] ?? "";
+        const spacer = current.length > 0 && !/\s$/.test(current) ? " " : "";
+        return { ...prev, [activeDraftKey]: `${current}${spacer}${prefix}` };
+      });
+      if (!isDesktopResources) setResourcesOpen(false);
+      setComposerFocusSeq((n) => n + 1);
+    },
+    [activeDraftKey, isDesktopResources],
+  );
 
   const handleSelectThread = (threadId: string) => {
     setSelectedThreadId(threadId);
@@ -746,6 +760,7 @@ export function App() {
           onToggleThreadsPane={handleToggleThreadsSidebar}
           resourcesPaneOpen={resourcesOpen}
           settleRequestSeq={settleRequestSeq}
+          composerFocusSeq={composerFocusSeq}
         />
 
         {/* Pane 3: Resources & Viewer (Open by default on >=1024px, Drawer on <1024px) */}
@@ -784,6 +799,7 @@ export function App() {
                 onSendIntent={(text) => {
                   void handleSendMessage("send", text);
                 }}
+                onAddMentionPrefix={handleAddMentionPrefix}
                 onRefreshThread={() => {
                   if (!activeThread) return;
                   void loadThread(activeThread.id);
@@ -816,6 +832,7 @@ export function App() {
                       setResourcesOpen(false);
                       void handleSendMessage("send", text);
                     }}
+                    onAddMentionPrefix={handleAddMentionPrefix}
                     onRefreshThread={() => {
                       if (!activeThread) return;
                       void loadThread(activeThread.id);

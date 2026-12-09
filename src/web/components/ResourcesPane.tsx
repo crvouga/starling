@@ -1,21 +1,30 @@
 import { useEffect, useState } from "react";
-import { Button, Chip, EmptyState, Separator, Spinner, Tabs } from "@heroui/react";
+import { Button, Chip, Dropdown, EmptyState, Separator, Spinner, Tabs } from "@heroui/react";
 import {
   ArrowLeft,
+  Bot,
   CheckCircle2,
+  CircleDot,
   Clock,
   ExternalLink,
+  FileText,
   FlaskConical,
+  FolderGit2,
   GitMerge,
+  GitPullRequest,
+  Globe,
   Laptop,
   Mail,
   Moon,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Server,
   Smartphone,
   Tablet,
+  Terminal,
   X,
   XCircle,
 } from "lucide-react";
@@ -33,6 +42,7 @@ interface ResourcesPaneProps {
   readonly onClose: () => void;
   readonly onToggleRole: (resourceId: string, role: ResourceRole) => void;
   readonly onSendIntent: (text: string) => void;
+  readonly onAddMentionPrefix: (prefix: string) => void;
   readonly onRefreshThread: () => void;
   readonly emulatorMode?: boolean;
   readonly isResizing?: boolean;
@@ -175,6 +185,90 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               <RefreshCw className="size-3.5" />
             </Button>
           )}
+          <Dropdown>
+            <Dropdown.Trigger
+              aria-label="Add resource"
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-default/70 hover:text-foreground"
+            >
+              <Plus className="size-3.5" />
+            </Dropdown.Trigger>
+            <Dropdown.Popover>
+              <Dropdown.Menu
+                aria-label="Add resource options"
+                onAction={(key) => {
+                  const k = String(key);
+                  if (k.startsWith("mention:")) {
+                    props.onAddMentionPrefix(k.slice("mention:".length));
+                  } else if (k.startsWith("intent:")) {
+                    const intentId = k.slice("intent:".length) as IntentShortcutId;
+                    const composed = composeIntentInstruction({ intentId });
+                    props.onSendIntent(composed.text);
+                  }
+                }}
+              >
+                <Dropdown.Item id="mention:@agent:">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <Bot className="size-3.5 text-accent" />
+                    <span>Agent</span>
+                    <span className="ml-auto font-mono text-[10px] text-muted">@agent:</span>
+                  </span>
+                </Dropdown.Item>
+                <Dropdown.Item id="mention:@repo:">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <FolderGit2 className="size-3.5 text-muted" />
+                    <span>Repository</span>
+                    <span className="ml-auto font-mono text-[10px] text-muted">@repo:</span>
+                  </span>
+                </Dropdown.Item>
+                <Dropdown.Item id="mention:@file:">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <FileText className="size-3.5 text-muted" />
+                    <span>File</span>
+                    <span className="ml-auto font-mono text-[10px] text-muted">@file:</span>
+                  </span>
+                </Dropdown.Item>
+                <Dropdown.Item id="mention:@pr:">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <GitPullRequest className="size-3.5 text-accent" />
+                    <span>Pull Request</span>
+                    <span className="ml-auto font-mono text-[10px] text-muted">@pr:</span>
+                  </span>
+                </Dropdown.Item>
+                <Dropdown.Item id="mention:@issue:">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <CircleDot className="size-3.5 text-success" />
+                    <span>Issue</span>
+                    <span className="ml-auto font-mono text-[10px] text-muted">@issue:</span>
+                  </span>
+                </Dropdown.Item>
+                <Dropdown.Item id="mention:@service:">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <Server className="size-3.5 text-success" />
+                    <span>Service</span>
+                    <span className="ml-auto font-mono text-[10px] text-muted">@service:</span>
+                  </span>
+                </Dropdown.Item>
+                <Dropdown.Item id="intent:start_preview">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <Globe className="size-3.5 text-accent" />
+                    <span>Start Preview</span>
+                  </span>
+                </Dropdown.Item>
+                <Dropdown.Item id="intent:add_service">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <Server className="size-3.5 text-muted" />
+                    <span>Configure Service</span>
+                  </span>
+                </Dropdown.Item>
+                <Dropdown.Item id="intent:add_script">
+                  <span className="inline-flex items-center gap-2 text-xs">
+                    <Terminal className="size-3.5 text-muted" />
+                    <span>Add Script</span>
+                  </span>
+                </Dropdown.Item>
+              </Dropdown.Menu>
+            </Dropdown.Popover>
+          </Dropdown>
           <Button
             size="sm"
             variant="ghost"

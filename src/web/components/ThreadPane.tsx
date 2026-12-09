@@ -60,6 +60,7 @@ interface ThreadPaneProps {
   readonly onToggleThreadsPane: () => void;
   readonly resourcesPaneOpen: boolean;
   readonly settleRequestSeq?: number;
+  readonly composerFocusSeq?: number;
 }
 
 interface MentionSuggestion {
@@ -211,6 +212,19 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (!props.settleRequestSeq) return;
     handleOpenSettle();
   }, [props.settleRequestSeq]);
+
+  useEffect(() => {
+    if (!props.composerFocusSeq) return;
+    setMentionDismissed(false);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      ta.focus();
+      const end = ta.value.length;
+      ta.setSelectionRange(end, end);
+      setCursorPos(end);
+    });
+  }, [props.composerFocusSeq]);
 
   return (
     <main aria-label="Thread" className="flex h-full min-w-0 flex-1 flex-col bg-background">

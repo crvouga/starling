@@ -39,6 +39,15 @@ test.describe("Starling Thread-First IDE (Full Mockingbird Localhost Emulator â€
       await expect(threadsAside).toBeHidden();
       await mainHeaderToggle.click();
       await expect(threadsAside).toBeVisible();
+
+      // Verify Resources header `+` Add resource menu inserts `@agent:` and pops open inline autocomplete
+      await resourcesAside.getByRole("button", { name: "Add resource" }).click();
+      await page.getByRole("menuitem", { name: /Agent/i }).click();
+      await expect(composer).toHaveValue(/@agent:/);
+      await expect(
+        page.getByRole("listbox", { name: "Resource mention suggestions" }),
+      ).toBeVisible();
+      await composer.fill("");
     }
 
     // Verify flat 4-section Threads sidebar: Attention (blue) expanded at top; Working, Snoozed & Settled neutral & collapsed at bottom
