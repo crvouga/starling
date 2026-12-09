@@ -1,1 +1,10 @@
-{"$schema":"https://t3.codes/schema/t3.json","scripts":[{"name":"Localhost","command":"npm run Localhost","icon":"play"}]}
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Dev Server",
+      "command": "npm run dev",
+      "icon": "play"
+    }
+  ]
+}

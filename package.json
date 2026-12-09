@@ -1,33 +1,31 @@
 {
   "name": "starling",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
+  "description": "Cloud-native, thread-first, agent-first IDE built on Cloudflare Workers, Durable Objects, Sandboxes, R2, Mockingbird, and Codex app-server.",
   "engines": {
     "node": ">=22.12"
   },
   "scripts": {
-    "setup": "npm ci",
-    "dev": "vite --host 127.0.0.1",
-    "preview": "vite preview --host 0.0.0.0 --port 4173",
-    "check": "tsc --noEmit",
-    "test": "vitest run",
+    "dev": "node scripts/dev-server.ts",
+    "dev:web": "vite --host 127.0.0.1 --port 5173",
+    "dev:worker": "wrangler dev",
     "build": "vite build",
-    "worker": "wrangler dev",
-    "deploy": "node scripts/destroy.mjs",
-    "destroy": "node scripts/destroy.mjs",
-    "e2e": "playwright test",
-    "Localhost": "node scripts/localhost.mjs",
-    "schema": "node scripts/schema.mjs",
-    "github:register": "node scripts/register-github.mjs",
-    "infra:github": "node scripts/github-infra.mjs"
+    "check": "tsc --noEmit",
+    "arch:check": "node scripts/arch-check.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "bench": "node scripts/run-benchmarks.ts",
+    "verify": "npm run arch:check && npm run check && npm test && npm run build",
+    "deploy": "wrangler deploy",
+    "demo:test": "vitest run tests/commerce-demo.test.ts"
   },
   "dependencies": {
     "@cloudflare/sandbox": "1.0.3",
-    "@fontsource-variable/inter": "5.3.0",
-    "@fontsource-variable/jetbrains-mono": "5.3.0",
-    "@heroui/react": "3.2.8",
-    "@heroui/styles": "3.2.8",
+    "@heroui/react": "3.2.9",
+    "@heroui/styles": "3.2.9",
     "@octokit/auth-app": "8.3.1",
     "@octokit/oauth-methods": "6.0.5",
     "@octokit/rest": "22.0.1",
@@ -39,9 +37,15 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261125.1",
-    "@crvouga/mockingbird-service-github": "1.20.0",
-    "@crvouga/mockingbird-service-openai": "1.20.0",
+    "@cloudflare/workers-types": "5.20261207.1",
+    "@crvouga/mockingbird-fleet": "0.20.2",
+    "@crvouga/mockingbird-service-aws": "0.21.1",
+    "@crvouga/mockingbird-service-github": "1.22.1",
+    "@crvouga/mockingbird-service-openai": "1.22.1",
+    "@crvouga/mockingbird-service-postgres": "3.27.1",
+    "@crvouga/mockingbird-service-redis": "2.23.1",
+    "@crvouga/mockingbird-service-resend": "3.21.1",
+    "@crvouga/mockingbird-service-stripe": "3.23.1",
     "@playwright/test": "1.65.1",
     "@tailwindcss/vite": "4.3.5",
     "@types/node": "26.6.11",
@@ -49,12 +53,11 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.0",
     "fast-check": "4.11.0",
-    "prettier": "3.10.1",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
     "vite": "8.3.8",
     "vitest": "5.1.2",
-    "wrangler": "4.168.0"
+    "wrangler": "4.171.0"
   },
   "optionalDependencies": {
     "@heroui-pro/react": "1.0.1"

@@ -1,9 +1,60 @@
-import {defineConfig} from 'vite';
-import react from '@vitejs/plugin-react';
-import tailwind from '@tailwindcss/vite';
-import {createRequire} from 'node:module';
-import {resolve} from 'node:path';
-const require=createRequire(import.meta.url);
-let licensed=false;
-try{require.resolve('@heroui-pro/react/chat-conversation');licensed=true}catch{}
-export default defineConfig({plugins:[react(),tailwind()],resolve:{alias:{'#conversation':resolve('src/web/'+(licensed?'Conversation.jsx':'ChatUnavailable.tsx'))}},define:{__CHATUI__:JSON.stringify(licensed)},server:{host:'127.0.0.1'},build:{chunkSizeWarningLimit:800}});
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+
+const require = createRequire(import.meta.url);
+
+function detectHeroUIPro(): boolean {
+  try {
+    require.resolve("@heroui-pro/react/chat-conversation");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const hasHeroUIPro = detectHeroUIPro();
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  resolve: {
+    alias: {
+      "@domain": resolve(import.meta.dirname, "src/domain"),
+      "@integrations": resolve(import.meta.dirname, "src/integrations"),
+      "@worker": resolve(import.meta.dirname, "src/worker"),
+      "@web": resolve(import.meta.dirname, "src/web"),
+      "#ui-kit": resolve(
+        import.meta.dirname,
+        hasHeroUIPro ? "src/web/ui/pro-kit.tsx" : "src/web/ui/oss-kit.tsx",
+      ),
+    },
+  },
+  define: {
+    __HEROUI_PRO_ENABLED__: JSON.stringify(hasHeroUIPro),
+  },
+  server: {
+    host: "127.0.0.1",
+    port: 5173,
+    proxy: {
+      "/api": "http://127.0.0.1:8787",
+      "/auth": "http://127.0.0.1:8787",
+      "/webhooks": "http://127.0.0.1:8787",
+      "/healthz": "http://127.0.0.1:8787",
+    },
+  },
+  build: {
+    outDir: "dist",
+    sourcemap: true,
+    target: "es2024",
+    chunkSizeWarningLimit: 700,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          heroui: ["@heroui/react", "lucide-react"],
+        },
+      },
+    },
+  },
+});
