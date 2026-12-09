@@ -95,6 +95,11 @@ export class UserRuntime {
     return this.#store.getThreadMeta(threadId);
   }
 
+  /** Repositories attached to a thread as resources; the sandbox egress policy treats them as writable. */
+  listThreadGitHubRepos(threadId: string): string[] {
+    return this.#store.listThreadGitHubRepos(threadId);
+  }
+
   executeSyncMutation(params: {
     actorUserId: string;
     mutationId: string;

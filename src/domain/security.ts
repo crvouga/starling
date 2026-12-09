@@ -8,6 +8,8 @@
  * - CSRF origin check & isolated preview ticket verification
  */
 
+import { evaluateGitHubRequest, isGitHubCredentialHost } from "./github-egress.ts";
+
 const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
@@ -39,7 +41,12 @@ export function redactSecrets(
 }
 
 export type OutboundDecision =
-  | { readonly action: "allow"; readonly injectCredential?: "github" }
+  | {
+      readonly action: "allow";
+      readonly injectCredential?: "github";
+      /** Lower-cased `owner/repo` this request writes to; the caller must verify it is an authorized repository. */
+      readonly requiresWriteAccessTo?: string;
+    }
   | { readonly action: "deny"; readonly reason: string };
 
 export const DEFAULT_ALLOWED_SANDBOX_HOSTS: readonly string[] = [
@@ -47,6 +54,7 @@ export const DEFAULT_ALLOWED_SANDBOX_HOSTS: readonly string[] = [
   "github.com",
   "api.github.com",
   "codeload.github.com",
+  "uploads.github.com",
   "objects.githubusercontent.com",
 ];
 
@@ -56,7 +64,12 @@ const PRIVATE_OR_METADATA_IP =
 export function decideOutboundRequest(params: {
   urlString: string;
   allowedHosts?: readonly string[];
+  /** The sandbox belongs to a user whose GitHub credential the control plane may inject. */
   allowGitHubInjection?: boolean;
+  /** Defaults to GET. Writes are scoped to a repository (see `requiresWriteAccessTo`). */
+  method?: string;
+  /** Body of `POST /graphql`, so mutations can be allowlisted. Null when it could not be read. */
+  graphqlBody?: string | null;
 }): OutboundDecision {
   let parsed: URL;
   try {
@@ -90,15 +103,27 @@ export function decideOutboundRequest(params: {
     };
   }
 
-  // Credentials are NEVER injected over plaintext HTTP.
-  if (
-    (host === "github.com" || host === "api.github.com") &&
-    params.allowGitHubInjection
-  ) {
+  // Credentials are injected only for the exact GitHub hosts, only over HTTPS on the default port, and only
+  // for requests the GitHub policy accepts. Every other host, including `*.github.com` look-alikes, gets none.
+  if (isGitHubCredentialHost(host) && params.allowGitHubInjection) {
     if (parsed.protocol !== "https:") {
       return { action: "deny", reason: "GitHub credential injection requires HTTPS" };
     }
-    return { action: "allow", injectCredential: "github" };
+    if (parsed.port !== "" && parsed.port !== "443") {
+      return { action: "deny", reason: "GitHub credential injection requires the default HTTPS port" };
+    }
+    const verdict = evaluateGitHubRequest({
+      method: params.method ?? "GET",
+      host,
+      pathname: parsed.pathname,
+      search: parsed.search,
+      graphqlBody: params.graphqlBody,
+    });
+    if (verdict.action === "deny") return verdict;
+    if (!verdict.inject) return { action: "allow" };
+    return verdict.writeRepo
+      ? { action: "allow", injectCredential: "github", requiresWriteAccessTo: verdict.writeRepo }
+      : { action: "allow", injectCredential: "github" };
   }
 
   return { action: "allow" };

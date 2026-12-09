@@ -62,6 +62,7 @@ export class UserDO extends DurableObject<StarlingWorkerEnv> {
   getSyncSnapshot() { return this.#rt.getSyncSnapshot(); }
   pullSyncSince(sinceRev: number) { return this.#rt.pullSyncSince(sinceRev); }
   getThreadMeta(threadId: string) { return this.#rt.getThreadMeta(threadId); }
+  listThreadGitHubRepos(threadId: string) { return this.#rt.listThreadGitHubRepos(threadId); }
   getThreadResource(threadId: string, resourceId: string): ResourceAssociation | null {
     return this.#rt.getThreadResource(threadId, resourceId);
   }

@@ -758,12 +758,17 @@ describe("Security: GitHub-only Outbound sandbox egress policy & R2 key scoping"
       }),
     ).toEqual({ action: "allow" });
 
+    // codeload serves private tarballs to the credentialed user (read-only); look-alike subdomains get nothing
     expect(
       decideOutboundRequest({
         urlString: "https://codeload.github.com/acme/app/tar.gz/main",
         allowGitHubInjection: true,
       }),
-    ).toEqual({ action: "allow" });
+    ).toEqual({ action: "allow", injectCredential: "github" });
+    for (const urlString of ["https://gist.github.com/acme/abc", "https://objects.githubusercontent.com/github-production-release-asset/1"]) {
+      expect(decideOutboundRequest({ urlString, allowGitHubInjection: true }), urlString).toEqual({ action: "allow" });
+    }
+    expect(decideOutboundRequest({ urlString: "https://evil.github.com.attacker.example/", allowGitHubInjection: true }).action).toBe("deny");
 
     // Even if api.openai.com is explicitly allowlisted, NO credential is ever injected
     expect(

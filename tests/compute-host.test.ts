@@ -58,6 +58,8 @@ class FakeContainer {
   readonly tcpRequests: Array<{ port: number; request: Request }> = [];
   inactivityMs: number | null = null;
   interceptedBinding: unknown = null;
+  readonly httpsIntercepts: Array<{ addr: string; binding: any }> = [];
+  failHttpsAddresses = new Set<string>();
   failExecAttempts = 0;
   nextProc: () => FakeProc = () => ({
     stdout: streamOf(""),
@@ -75,6 +77,10 @@ class FakeContainer {
   }
   async interceptAllOutboundHttp(binding: unknown) {
     this.interceptedBinding = binding;
+  }
+  async interceptOutboundHttps(addr: string, binding: unknown) {
+    if (this.failHttpsAddresses.has(addr)) throw new Error(`unsupported address ${addr}`);
+    this.httpsIntercepts.push({ addr, binding });
   }
   async destroy() {
     this.running = false;
@@ -97,10 +103,18 @@ class FakeContainer {
   }
 }
 
-function host(container: FakeContainer | undefined = new FakeContainer(), exports: object = {}) {
-  const ctx = { container, exports };
-  return { container, host: new ComputeHost(ctx as never, {} as never) };
+function host(container: FakeContainer | undefined = new FakeContainer(), exports: object = {}, env: object = {}, storage?: object) {
+  const ctx = { container, exports, storage };
+  return { container, host: new ComputeHost(ctx as never, env as never) };
 }
+
+function memoryStorage() {
+  const data = new Map<string, unknown>();
+  return { get: async (key: string) => data.get(key), put: async (key: string, value: unknown) => void data.set(key, value) };
+}
+
+/** An `Outbound` factory like the platform's `ctx.exports.Outbound({ props })`: the binding just remembers its props. */
+const outboundFactory = (options: { props: object }) => ({ props: options.props });
 
 afterEach(() => {
   sandboxFiles.clear();
@@ -123,6 +137,80 @@ describe("ComputeHost lifecycle", () => {
     const { container, host: h } = host(undefined, { Outbound: () => binding });
     await h.start({ ttlMs: 60_000 });
     expect(container.interceptedBinding).toBe(binding);
+  });
+
+  it("registers HTTPS interception for the four GitHub hosts under both address spellings, with the owner's identity as props", async () => {
+    const { container, host: h } = host(undefined, { Outbound: outboundFactory });
+    await h.start({ ttlMs: 60_000, ownerUserId: "user_1", threadId: "thr_1" });
+    const addrs = container.httpsIntercepts.map((i) => i.addr).sort();
+    expect(addrs).toEqual(
+      ["api.github.com", "api.github.com:443", "codeload.github.com", "codeload.github.com:443", "github.com", "github.com:443", "uploads.github.com", "uploads.github.com:443"],
+    );
+    for (const { addr, binding } of container.httpsIntercepts) {
+      expect(binding.props, addr).toEqual({ userId: "user_1", threadId: "thr_1", via: addr.endsWith(":443") ? "https:host:443" : "https:host" });
+    }
+    expect((container.interceptedBinding as { props: object }).props).toEqual({ userId: "user_1", threadId: "thr_1", via: "http" });
+  });
+
+  it("registers no HTTPS interception when the sandbox has no owner (nothing to inject)", async () => {
+    const { container, host: h } = host(undefined, { Outbound: outboundFactory });
+    await h.start({ ttlMs: 60_000 });
+    expect(container.httpsIntercepts).toEqual([]);
+  });
+
+  it("lets the address spelling be narrowed by configuration, and survives an address the platform rejects", async () => {
+    const only = host(undefined, { Outbound: outboundFactory }, { HTTPS_INTERCEPT_ADDRESS_FORMATS: "host:443" });
+    await only.host.start({ ttlMs: 1, ownerUserId: "u" });
+    expect(only.container.httpsIntercepts.map((i) => i.addr)).toEqual(["github.com:443", "api.github.com:443", "codeload.github.com:443", "uploads.github.com:443"]);
+
+    const rejecting = host(undefined, { Outbound: outboundFactory });
+    rejecting.container.failHttpsAddresses = new Set(["github.com", "api.github.com", "codeload.github.com", "uploads.github.com"]);
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await rejecting.host.start({ ttlMs: 1, ownerUserId: "u" });
+    expect(rejecting.container.httpsIntercepts.map((i) => i.addr)).toEqual(["github.com:443", "api.github.com:443", "codeload.github.com:443", "uploads.github.com:443"]);
+    expect(String(log.mock.calls.at(-1)?.[0])).toContain("github.com=failed");
+    log.mockRestore();
+  });
+
+  it("re-registers interception when start() finds the container already running", async () => {
+    const { container, host: h } = host(undefined, { Outbound: outboundFactory });
+    await h.start({ ttlMs: 60_000, ownerUserId: "user_1", threadId: "thr_1" });
+    const before = container.httpsIntercepts.length;
+    await h.start({ ttlMs: 60_000, ownerUserId: "user_2", threadId: "thr_2" });
+    expect(container.startCalls).toHaveLength(1);
+    expect(container.httpsIntercepts.length).toBe(before * 2);
+    expect(container.httpsIntercepts.at(-1)!.binding.props).toMatchObject({ userId: "user_2", threadId: "thr_2" });
+  });
+
+  it("restores interception lazily when the object restarted while the container kept running", async () => {
+    const storage = memoryStorage();
+    const first = host(undefined, { Outbound: outboundFactory }, {}, storage);
+    await first.host.start({ ttlMs: 60_000, ownerUserId: "user_1", threadId: "thr_1" });
+    const container = first.container;
+    const registered = container.httpsIntercepts.length;
+
+    const restarted = host(container, { Outbound: outboundFactory }, {}, storage).host; // new instance, same live container
+    expect(container.httpsIntercepts.length).toBe(registered);
+    await restarted.exec(["true"]);
+    await restarted.exec(["true"]);
+    expect(container.httpsIntercepts.length).toBe(registered * 2); // once, not per exec
+    expect(container.httpsIntercepts.at(-1)!.binding.props).toMatchObject({ userId: "user_1", threadId: "thr_1" });
+  });
+
+  it("builds a CA bundle from the system roots plus the Cloudflare CA after start, falling back to the CA alone if that fails", async () => {
+    const ok = host();
+    await ok.host.start({ ttlMs: 1 });
+    const build = ok.container.execCalls.find((c) => c.argv.includes("/etc/ssl/certs/starling-ca-bundle.crt"))!;
+    expect(build.argv).toEqual(expect.arrayContaining(["/etc/ssl/certs/ca-certificates.crt", "/etc/cloudflare/certs/cloudflare-containers-ca.crt"]));
+
+    const broken = host();
+    broken.container.nextProc = () => ({ stdout: streamOf(""), stderr: streamOf(""), exitCode: Promise.resolve(1), kill: () => {} });
+    await broken.host.start({ ttlMs: 1 });
+    broken.container.nextProc = () => ({ stdout: streamOf(""), stderr: streamOf(""), exitCode: Promise.resolve(0), kill: () => {} });
+    await broken.host.exec(["true"]);
+    const env = broken.container.execCalls.at(-1)!.options.env;
+    expect(env.SSL_CERT_FILE).toContain("cloudflare-containers-ca.crt");
+    expect(env.GIT_SSL_CAINFO).toBeUndefined();
   });
 
   it("destroys the container and reports not running", async () => {
@@ -149,14 +237,20 @@ describe("ComputeHost exec and files", () => {
     return ctx;
   }
 
-  it("runs argv with the Cloudflare CA trust env and the workspace as default cwd", async () => {
+  it("runs argv with the combined CA bundle trust env and the workspace as default cwd", async () => {
     const { container, host: h } = await running();
     container.nextProc = () => ({ stdout: streamOf("out"), stderr: streamOf("err"), exitCode: Promise.resolve(3), kill: () => {} });
     expect(await h.exec(["ls", "-la"], { env: { FOO: "bar" } })).toEqual({ exitCode: 3, stdout: "out", stderr: "err", truncated: false });
     const call = container.execCalls.at(-1)!;
     expect(call.argv).toEqual(["ls", "-la"]);
     expect(call.options.cwd).toBe("/workspace");
-    expect(call.options.env).toMatchObject({ FOO: "bar", SSL_CERT_FILE: expect.stringContaining("cloudflare-containers-ca.crt") });
+    expect(call.options.env).toMatchObject({
+      FOO: "bar",
+      SSL_CERT_FILE: "/etc/ssl/certs/starling-ca-bundle.crt",
+      GIT_SSL_CAINFO: "/etc/ssl/certs/starling-ca-bundle.crt",
+      CURL_CA_BUNDLE: "/etc/ssl/certs/starling-ca-bundle.crt",
+      NODE_EXTRA_CA_CERTS: expect.stringContaining("cloudflare-containers-ca.crt"),
+    });
   });
 
   it("caps output and drains the rest", async () => {
@@ -247,6 +341,169 @@ describe("Outbound egress policy", () => {
     for (const [request] of fetchSpy.mock.calls) {
       expect(request.headers.get("authorization")).toBeNull();
     }
+  });
+});
+
+describe("Outbound GitHub credential injection", () => {
+  const TOKEN = "gho_REALTOKEN0123456789abcdefghijklmnop";
+  const SANDBOX_AUTH = "token sandbox-supplied-placeholder";
+
+  class TestOutbound extends Outbound {
+    readonly tokenLookups: string[] = [];
+    constructor(
+      props: object,
+      private readonly options: { token?: string | null; writable?: string[] } = {},
+    ) {
+      super({ props } as never, {} as never);
+    }
+    protected override async githubToken(userId: string): Promise<string | null> {
+      this.tokenLookups.push(userId);
+      return this.options.token === undefined ? TOKEN : this.options.token;
+    }
+    protected override async isWritableRepo(_userId: string, _threadId: string | undefined, repo: string): Promise<boolean> {
+      return (this.options.writable ?? []).includes(repo);
+    }
+  }
+
+  const props = { userId: "user_1", threadId: "thr_1", via: "https:host" };
+  const outbound = (options?: ConstructorParameters<typeof TestOutbound>[1], p: object = props) => new TestOutbound(p, options);
+  const upstream = () => {
+    const spy = vi.fn(async (_request: Request) => new Response("ok"));
+    vi.stubGlobal("fetch", spy);
+    return spy;
+  };
+  const sent = (spy: ReturnType<typeof upstream>, i = 0) => spy.mock.calls[i]![0];
+  const basic = (token: string) => `Basic ${btoa(`x-access-token:${token}`)}`;
+
+  it("sets Bearer on the API hosts and replaces whatever Authorization the sandbox sent", async () => {
+    const spy = upstream();
+    const response = await outbound().fetch(new Request("https://api.github.com/user", { headers: { authorization: SANDBOX_AUTH, "x-keep": "1" } }));
+    expect(sent(spy).headers.get("authorization")).toBe(`Bearer ${TOKEN}`);
+    expect(sent(spy).headers.get("x-keep")).toBe("1");
+    expect(response.headers.get("x-starling-egress")).toBe("injected; via=https:host");
+
+    await outbound().fetch(new Request("https://codeload.github.com/acme/app/legacy.tar.gz/main"));
+    expect(sent(spy, 1).headers.get("authorization")).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it("sets Basic x-access-token on git smart-HTTP requests to github.com, for reads and writes", async () => {
+    const spy = upstream();
+    await outbound().fetch(new Request("https://github.com/acme/app.git/info/refs?service=git-upload-pack", { headers: { authorization: SANDBOX_AUTH } }));
+    expect(sent(spy).headers.get("authorization")).toBe(basic(TOKEN));
+
+    const pushing = outbound({ writable: ["acme/app"] });
+    await pushing.fetch(new Request("https://github.com/acme/app.git/info/refs?service=git-receive-pack"));
+    await pushing.fetch(new Request("https://github.com/acme/app.git/git-receive-pack", { method: "POST", body: "PACK" }));
+    expect(sent(spy, 1).headers.get("authorization")).toBe(basic(TOKEN));
+    expect(sent(spy, 2).headers.get("authorization")).toBe(basic(TOKEN));
+    expect(await sent(spy, 2).text()).toBe("PACK");
+  });
+
+  it("never adds credentials for any other host, and does not credential non-git github.com pages", async () => {
+    const spy = upstream();
+    const urls = [
+      "https://registry.npmjs.org/left-pad",
+      "https://objects.githubusercontent.com/github-production-release-asset/1",
+      "https://gist.github.com/acme/abc",
+      "https://github.com/acme/app/issues/1",
+      "https://github.com/acme/app/releases/download/v1/app.tgz",
+    ];
+    for (const url of urls) await outbound().fetch(new Request(url));
+    for (const [request] of spy.mock.calls) expect(request.headers.get("authorization"), request.url).toBeNull();
+  });
+
+  it("does not inject without an owner, and refuses plaintext HTTP outright", async () => {
+    const spy = upstream();
+    const anonymous = outbound({}, {});
+    await anonymous.fetch(new Request("https://api.github.com/user"));
+    expect(sent(spy).headers.get("authorization")).toBeNull();
+    expect(anonymous.tokenLookups).toEqual([]);
+
+    const plain = await outbound().fetch(new Request("http://api.github.com/user"));
+    expect(plain.status).toBe(403);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards anonymously, still dropping the sandbox's own Authorization, when the user has no GitHub token", async () => {
+    const spy = upstream();
+    const response = await outbound({ token: null }).fetch(new Request("https://api.github.com/repos/acme/app", { headers: { authorization: SANDBOX_AUTH } }));
+    expect(sent(spy).headers.get("authorization")).toBeNull();
+    expect(response.headers.get("x-starling-egress")).toBe("anonymous; via=https:host");
+  });
+
+  it("uses manual redirects and hands a redirect back to the sandbox instead of following it with the credential", async () => {
+    const spy = vi.fn(async (_request: Request) => new Response(null, { status: 302, headers: { location: "https://objects.githubusercontent.com/signed?x=1" } }));
+    vi.stubGlobal("fetch", spy);
+    const response = await outbound().fetch(new Request("https://api.github.com/repos/acme/app/tarball/main"));
+    expect(sent(spy).redirect).toBe("manual");
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("https://objects.githubusercontent.com/signed?x=1");
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("scopes writes to the user's repositories and the thread's repository resources", async () => {
+    const spy = upstream();
+    const o = outbound({ writable: ["acme/app"] });
+    const patch = (repo: string) => o.fetch(new Request(`https://api.github.com/repos/${repo}/issues/1`, { method: "PATCH", body: "{}" }));
+    expect((await patch("acme/app")).status).toBe(200);
+    expect((await patch("ACME/App")).status).toBe(200);
+    const refused = await patch("someone-else/repo");
+    expect(refused.status).toBe(403);
+    expect(await refused.text()).toContain("someone-else/repo");
+    const push = await o.fetch(new Request("https://github.com/victim/repo.git/git-receive-pack", { method: "POST", body: "PACK" }));
+    expect(push.status).toBe(403);
+    expect(spy).toHaveBeenCalledTimes(2); // refused writes never reach GitHub
+    // Reads are not scoped.
+    expect((await o.fetch(new Request("https://api.github.com/repos/someone-else/repo/issues"))).status).toBe(200);
+  });
+
+  it("denies admin-ish endpoints even on an authorized repository", async () => {
+    const spy = upstream();
+    const o = outbound({ writable: ["acme/app"] });
+    const attempts: [string, string][] = [
+      ["POST", "https://api.github.com/user/keys"],
+      ["DELETE", "https://api.github.com/repos/acme/app"],
+      ["POST", "https://api.github.com/repos/acme/app/hooks"],
+      ["PUT", "https://api.github.com/repos/acme/app/collaborators/mallory"],
+      ["PUT", "https://api.github.com/repos/acme/app/branches/main/protection"],
+      ["PUT", "https://api.github.com/repos/acme/app/actions/secrets/KEY"],
+      ["PATCH", "https://api.github.com/orgs/acme"],
+      ["GET", "https://api.github.com/user/gpg_keys"],
+      ["PATCH", "https://api.github.com/repos/acme/app/%2e%2e/%2e%2e/user"],
+    ];
+    for (const [method, url] of attempts) {
+      expect((await o.fetch(new Request(url, { method, body: method === "GET" ? undefined : "{}" }))).status, `${method} ${url}`).toBe(403);
+    }
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("allows GraphQL queries and allowlisted mutations, and denies other mutations, forwarding the body intact", async () => {
+    const spy = upstream();
+    const o = outbound();
+    const gql = (query: string) => o.fetch(new Request("https://api.github.com/graphql", { method: "POST", body: JSON.stringify({ query }) }));
+    const create = "mutation($i:CreatePullRequestInput!){ createPullRequest(input:$i){ pullRequest{ url } } }";
+    expect((await gql(create)).status).toBe(200);
+    expect(JSON.parse(await sent(spy).text()).query).toBe(create);
+    expect(sent(spy).headers.get("authorization")).toBe(`Bearer ${TOKEN}`);
+    expect((await gql("query { viewer { login } }")).status).toBe(200);
+    expect((await gql("mutation { mergePullRequest(input:{pullRequestId:\"x\"}){ clientMutationId } }")).status).toBe(403);
+    expect((await gql("mutation { del: deleteRepository(input:{}){ clientMutationId } }")).status).toBe(403);
+    expect((await gql("mutation { ...M } fragment M on Mutation { deleteIssue(input:{}){ clientMutationId } }")).status).toBe(403);
+    expect((await o.fetch(new Request("https://api.github.com/graphql", { method: "POST", body: "not json" }))).status).toBe(403);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("logs method and path only: no headers, query strings, bodies or tokens", async () => {
+    upstream();
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    await outbound().fetch(new Request("https://api.github.com/user?access_token=sneaky", { headers: { authorization: SANDBOX_AUTH } }));
+    await outbound().fetch(new Request("https://api.github.com/user/keys", { method: "POST" }));
+    const logged = log.mock.calls.map((c) => String(c[0])).join("\n");
+    log.mockRestore();
+    expect(logged).toContain('"path":"/user"');
+    expect(logged).toContain("injected");
+    expect(logged).toContain("denied");
+    for (const secret of [TOKEN, "sneaky", "sandbox-supplied-placeholder"]) expect(logged).not.toContain(secret);
   });
 });
 

@@ -36,6 +36,7 @@ import {
   LEGACY_CONVERSATION_TABLES,
   type UserToThreadCommand,
 } from "../domain/ops.ts";
+import { repoFromResourceId } from "../domain/github-egress.ts";
 import { upsertResourceAssociation, type ResourceAssociation } from "../domain/resources.ts";
 import { redactSecrets } from "../domain/security.ts";
 import {
@@ -790,6 +791,15 @@ export class UserStore {
           reasonCode: r.reason_code,
         }
       : null;
+  }
+
+  /** Lower-cased `owner/repo` of every `github_repo` resource attached to the thread. */
+  listThreadGitHubRepos(threadId: string): string[] {
+    return this.#sql
+      .exec<{ id: string }>("SELECT id FROM resources WHERE thread_id = ? AND type = 'github_repo'", threadId)
+      .toArray()
+      .map((r) => repoFromResourceId(r.id))
+      .filter((r): r is string => r !== null);
   }
 
   getThreadResource(threadId: string, resourceId: string): ResourceAssociation | null {
