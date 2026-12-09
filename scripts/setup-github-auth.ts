@@ -112,11 +112,41 @@ function fail(message: string): never {
   process.exit(1);
 }
 
+/**
+ * On Linux the Clerk CLI stores its token in the GNOME keyring. When the login keyring is
+ * locked, the CLI finishes the browser sign-in and then hangs on "Completing authentication"
+ * waiting for an unlock dialog that is easy to miss. Tell the user up front.
+ */
+function warnIfKeyringLocked(): void {
+  if (process.platform !== "linux") return;
+  const res = run([
+    "gdbus",
+    "call",
+    "--session",
+    "--dest",
+    "org.freedesktop.secrets",
+    "--object-path",
+    "/org/freedesktop/secrets/aliases/default",
+    "--method",
+    "org.freedesktop.DBus.Properties.Get",
+    "org.freedesktop.Secret.Collection",
+    "Locked",
+  ]);
+  if (res.ok && res.stdout.includes("true")) {
+    console.log(
+      c.red(
+        "! Your login keyring is locked. After you approve in the browser, an “Unlock Keyring” dialog will appear on your desktop: enter your login password there or sign-in will hang.",
+      ),
+    );
+  }
+}
+
 function ensureLoggedIn(): void {
   const whoami = run([...CLERK, "whoami"]);
   if (whoami.ok) {
     console.log(c.green("✓ Clerk CLI signed in"));
   } else {
+    warnIfKeyringLocked();
     console.log("Opening Clerk sign-in in your browser…");
     const login = run([...CLERK, "auth", "login", "-y"], { inherit: true });
     if (!login.ok) fail("Clerk sign-in failed.");
