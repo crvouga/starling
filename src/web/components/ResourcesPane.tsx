@@ -1,29 +1,22 @@
 import { useMemo, useRef, useState } from "react";
-import { Button, Chip, ScrollShadow, Separator, Surface } from "@heroui/react";
+import { Chip, ScrollShadow, Separator, Surface } from "@heroui/react";
 import {
-  CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
-  CircleDot,
-  ExternalLink,
-  FileText,
-  FolderGit2,
-  GitMerge,
-  GitPullRequest,
+  ChevronUp,
+  CircleAlert,
+  CircleCheck,
   Copy,
-  Globe,
-  Link2,
-  Loader2,
+  ExternalLink,
+  GitMerge,
   Moon,
   MoreHorizontal,
   Plus,
   RotateCcw,
-  Server,
   ShieldCheck,
   Terminal,
   Trash2,
-  X,
-  XCircle,
 } from "lucide-react";
 import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
 import {
@@ -35,9 +28,16 @@ import {
 } from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { api, type SimulateWebhookParams } from "../api.ts";
+import {
+  humanizeState,
+  ICON_BUTTON_CLASS,
+  IconButton,
+  ResourceStateGlyph,
+  ResourceTypeIcon,
+  SectionIcon,
+} from "../ui/icons.tsx";
 import { usePaneKeyHandler, useRovingTabindex } from "../keyboard/list-navigation.ts";
 import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
-import { ResourceTypeIcon } from "./ThreadPane.tsx";
 
 interface ResourcesPaneProps {
   readonly thread: ThreadSnapshot | null;
@@ -169,7 +169,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       {
         id: "open",
         label: "Open in new tab",
-        icon: <ExternalLink className="size-3.5" />,
+        icon: <ExternalLink />,
         shortcut: "enter",
         hotkey: "o",
         onSelect: () => window.open(href, "_blank", "noopener,noreferrer"),
@@ -177,7 +177,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       {
         id: "copy_link",
         label: "Copy link",
-        icon: <Copy className="size-3.5" />,
+        icon: <Copy />,
         hotkey: "c",
         onSelect: () => {
           void navigator.clipboard?.writeText(absoluteUrl(href)).then(
@@ -189,7 +189,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       {
         id: "toggle_role",
         label: resource.role === "blocking" ? "Make informational" : "Require for settlement",
-        icon: <ShieldCheck className="size-3.5" />,
+        icon: <ShieldCheck />,
         hotkey: "r",
         onSelect: () =>
           props.onToggleRole(resource.id, resource.role === "blocking" ? "informational" : "blocking"),
@@ -199,7 +199,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       entries.push({
         id: "fix_ci",
         label: "Ask agent to fix",
-        icon: <Terminal className="size-3.5 text-accent" />,
+        icon: <Terminal />,
         hotkey: "f",
         onSelect: () =>
           props.onSendIntent(composeIntentInstruction({ intentId: "fix_ci", resource }).text),
@@ -210,7 +210,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       entries.push({
         id: "sleep_sandbox",
         label: "Checkpoint & sleep",
-        icon: <Moon className="size-3.5" />,
+        icon: <Moon />,
         onSelect: () => void runSandboxSleep(sandboxId),
       });
     }
@@ -218,7 +218,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       entries.push({
         id: "reset_emulator",
         label: "Reset emulator",
-        icon: <RotateCcw className="size-3.5" />,
+        icon: <RotateCcw />,
         onSelect: () => void runEmulatorReset(),
       });
     }
@@ -234,19 +234,19 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         {
           id: "sim_ci_fail",
           label: "Simulate CI Fail",
-          icon: <XCircle className="size-3.5 text-danger" />,
+          icon: <CircleAlert />,
           onSelect: () => simulate(resource, "ci_failed", "Simulated CI failure"),
         },
         {
           id: "sim_ci_pass",
           label: "Simulate CI Pass",
-          icon: <CheckCircle2 className="size-3.5 text-success" />,
+          icon: <CircleCheck />,
           onSelect: () => simulate(resource, "ci_passed", "Simulated CI pass"),
         },
         {
           id: "sim_merge",
           label: "Merge PR (webhook)",
-          icon: <GitMerge className="size-3.5 text-accent" />,
+          icon: <GitMerge />,
           onSelect: () => simulate(resource, "pr_merged", "Simulated PR merge"),
         },
       );
@@ -256,7 +256,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       {
         id: "remove",
         label: "Remove from thread",
-        icon: <Trash2 className="size-3.5" />,
+        icon: <Trash2 />,
         danger: true,
         onSelect: () => props.onRemoveResource(resource.id),
       },
@@ -270,7 +270,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       label: "Repository",
       detail: "@repo:",
       hotkey: "r",
-      icon: <FolderGit2 className="size-3.5" />,
+      icon: <ResourceTypeIcon type="github_repo" />,
       onSelect: () => props.onAddMentionPrefix("@repo:"),
     },
     {
@@ -278,7 +278,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       label: "File",
       detail: "@file:",
       hotkey: "f",
-      icon: <FileText className="size-3.5" />,
+      icon: <ResourceTypeIcon type="artifact" />,
       onSelect: () => props.onAddMentionPrefix("@file:"),
     },
     {
@@ -286,7 +286,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       label: "Pull Request",
       detail: "@pr:",
       hotkey: "p",
-      icon: <GitPullRequest className="size-3.5 text-accent" />,
+      icon: <ResourceTypeIcon type="github_pr" />,
       onSelect: () => props.onAddMentionPrefix("@pr:"),
     },
     {
@@ -294,7 +294,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       label: "Issue",
       detail: "@issue:",
       hotkey: "i",
-      icon: <CircleDot className="size-3.5 text-success" />,
+      icon: <ResourceTypeIcon type="github_issue" />,
       onSelect: () => props.onAddMentionPrefix("@issue:"),
     },
     {
@@ -302,7 +302,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       label: "Emulator",
       detail: "@emulator:",
       hotkey: "e",
-      icon: <Server className="size-3.5 text-success" />,
+      icon: <ResourceTypeIcon type="mockingbird_fleet" />,
       onSelect: () => props.onAddMentionPrefix("@emulator:"),
     },
     {
@@ -310,7 +310,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       label: "URL",
       detail: "@url:",
       hotkey: "u",
-      icon: <Link2 className="size-3.5" />,
+      icon: <ResourceTypeIcon type="url" />,
       onSelect: () => props.onAddMentionPrefix("@url:"),
     },
     { id: "sep_intents", type: "separator" },
@@ -318,21 +318,21 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       id: "intent:start_preview",
       label: "Start Preview",
       hotkey: "v",
-      icon: <Globe className="size-3.5 text-accent" />,
+      icon: <ResourceTypeIcon type="preview" />,
       onSelect: () => props.onSendIntent(composeIntentInstruction({ intentId: "start_preview" }).text),
     },
     {
       id: "intent:add_service",
       label: "Configure Emulator",
       hotkey: "c",
-      icon: <Server className="size-3.5" />,
+      icon: <ResourceTypeIcon type="mockingbird_fleet" />,
       onSelect: () => props.onSendIntent(composeIntentInstruction({ intentId: "add_service" }).text),
     },
     {
       id: "intent:add_script",
       label: "Add Script",
       hotkey: "s",
-      icon: <Terminal className="size-3.5" />,
+      icon: <Terminal />,
       onSelect: () => props.onSendIntent(composeIntentInstruction({ intentId: "add_script" }).text),
     },
   ];
@@ -416,13 +416,19 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     <ul aria-label="Associated resources" className="space-y-0.5">
       {items.map((resource) => {
         const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
+        const subtitle = [
+          humanizeState(resource.state),
+          colored && resource.role === "blocking" ? "Required" : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
         return (
           <li
             key={resource.id}
             onContextMenu={(e) =>
               menu.openFromEvent(e, resourceMenu(resource), `Context menu for ${resource.displayName}`)
             }
-            className="group flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors hover:bg-default/50 focus-within:bg-default/50"
+            className="group flex items-center gap-1 rounded-xl pr-1 pl-3 transition-colors hover:bg-default/60 focus-within:bg-default/60"
           >
             <a
               href={href}
@@ -430,30 +436,20 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               rel="noopener noreferrer"
               data-kb-item=""
               data-resource-id={resource.id}
-              className="flex min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
+              className="flex min-h-14 min-w-0 flex-1 items-center gap-3 py-2 text-left md:min-h-12"
             >
-              <span className="shrink-0">
-                <ResourceTypeIcon type={resource.type} />
-              </span>
+              <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
               <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1.5">
-                  <span
-                    className={`truncate text-xs ${
-                      colored ? "font-semibold text-foreground" : "font-medium text-foreground/85"
-                    }`}
-                  >
-                    {resource.displayName}
-                  </span>
-                  <ExternalLink className="size-2.5 shrink-0 text-muted opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100" />
+                <span
+                  className={`block truncate text-base leading-snug md:text-sm ${
+                    colored ? "font-semibold text-foreground" : "font-medium text-foreground/85"
+                  }`}
+                >
+                  {resource.displayName}
                 </span>
-                <span className="flex items-center gap-1.5 text-[10px] text-muted">
-                  <span className="truncate">{resource.subtitle}</span>
-                  {colored && resource.role === "blocking" && (
-                    <span className="shrink-0 font-medium text-accent">· required</span>
-                  )}
-                </span>
+                <span className="block truncate text-sm text-muted md:text-xs">{subtitle}</span>
               </span>
-              <ResourceStatusChip resource={resource} colored={colored} />
+              <ResourceStateGlyph resource={resource} />
             </a>
 
             <button
@@ -470,9 +466,9 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   "end",
                 )
               }
-              className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted opacity-70 transition-opacity hover:bg-default hover:text-foreground group-hover:opacity-100 disabled:opacity-40"
+              className={ICON_BUTTON_CLASS}
             >
-              <MoreHorizontal className="size-3.5" />
+              <MoreHorizontal />
             </button>
           </li>
         );
@@ -489,75 +485,53 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       aria-label="Resources"
       data-zone="resources"
       onKeyDown={onPaneKeyDown}
-      className="flex h-full w-full flex-col bg-surface text-foreground select-none"
+      className="safe-top flex h-full w-full flex-col bg-surface text-foreground select-none"
     >
-      {/* Aligned h-10 Sub-Header (exact same level as Threads & Thread headers) */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 pr-2 pl-4 md:h-12">
+        <div className="flex min-w-0 items-baseline gap-2">
           <span
             data-shortcut="pane.focusResources"
-            className="truncate text-[13px] font-semibold tracking-tight text-foreground"
+            className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]"
           >
             Resources
           </span>
-          <Chip size="sm" variant="soft" className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums">
-            {resources.length}
-          </Chip>
+          <span className="text-sm tabular-nums text-muted md:text-xs">{resources.length}</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center">
           <button
             type="button"
             aria-label="Add resource"
             aria-haspopup="menu"
             data-shortcut="resources.add"
             onClick={(e) => openAddMenu(e.currentTarget)}
-            className="inline-flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-default/70 hover:text-foreground"
+            className={ICON_BUTTON_CLASS}
           >
-            <Plus className="size-3.5" />
+            <Plus />
           </button>
 
-          <Button
-            size="sm"
-            variant="ghost"
-            isIconOnly
-            aria-label="Close resources pane"
-            onPress={props.onClose}
-            className="size-7 rounded-md text-muted hover:text-foreground"
-          >
-            <X className="size-4" />
-          </Button>
+          <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />
         </div>
       </div>
 
       {notice && (
         <Surface
           variant="secondary"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-3 py-1.5 text-[11px] text-muted"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 py-1 pr-1 pl-4 text-sm text-muted md:text-xs"
         >
           <span className="truncate">{notice}</span>
-          <Button
-            size="sm"
-            variant="ghost"
-            isIconOnly
-            aria-label="Dismiss notice"
-            onPress={() => setNotice(null)}
-            className="size-5 min-w-5 shrink-0 text-muted hover:text-foreground"
-          >
-            <X className="size-3" />
-          </Button>
+          <IconButton label="Dismiss notice" icon={ChevronUp} onPress={() => setNotice(null)} />
         </Surface>
       )}
 
-      {/* Symmetric 3-Section Resource Navigation: Attention (blue, top) | Working & Settled (neutral, bottom dock) */}
+      {/* Attention (colored, top) | Working & Settled (neutral, bottom dock) */}
       <nav
         aria-label="Resource sections"
         onContextMenu={(e) => menu.openFromEvent(e, addMenu(), "Add resource options")}
         className="flex min-h-0 flex-1 flex-col"
       >
-        {/* Upper scrollable area: Attention only */}
         <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-          <section aria-label={ATTENTION_SECTION.label} className="space-y-0.5">
+          <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
             <button
               type="button"
               data-kb-item=""
@@ -565,33 +539,37 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               onClick={() => toggleSection("attention")}
               onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
               aria-expanded={!attentionCollapsed}
-              className="flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-foreground/90 transition-colors hover:bg-default/50"
+              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
             >
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                <CircleDot className="size-3.5 shrink-0 text-accent" />
-                <span className="truncate">{ATTENTION_SECTION.label}</span>
+              <span className="inline-flex min-w-0 items-center gap-2.5">
+                <SectionIcon section="attention" className="size-5 md:size-4" />
+                <span className="truncate text-base font-semibold text-foreground md:text-sm">
+                  {ATTENTION_SECTION.label}
+                </span>
               </span>
-              <span className="inline-flex shrink-0 items-center gap-1">
-                <Chip
-                  size="sm"
-                  variant="soft"
-                  color="accent"
-                  className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums"
-                >
-                  {attentionItems.length}
-                </Chip>
+              <span className="inline-flex shrink-0 items-center gap-2">
+                {attentionItems.length > 0 && (
+                  <Chip
+                    size="sm"
+                    variant="soft"
+                    color="accent"
+                    className="h-5 min-w-5 justify-center px-1.5 text-xs font-semibold tabular-nums"
+                  >
+                    {attentionItems.length}
+                  </Chip>
+                )}
                 {attentionCollapsed ? (
-                  <ChevronRight className="size-3 shrink-0 text-muted" />
+                  <ChevronRight className="size-4 shrink-0 text-muted" />
                 ) : (
-                  <ChevronDown className="size-3 shrink-0 text-muted" />
+                  <ChevronDown className="size-4 shrink-0 text-muted" />
                 )}
               </span>
             </button>
 
             {!attentionCollapsed && (
-              <div className="space-y-0.5 pt-0.5">
+              <div className="space-y-0.5">
                 {attentionItems.length === 0 ? (
-                  <p className="px-2.5 py-1.5 text-[11px] text-muted/80">
+                  <p className="px-3 py-2 text-sm text-muted md:text-xs">
                     {ATTENTION_SECTION.emptyText}
                   </p>
                 ) : (
@@ -604,7 +582,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
 
         {/* Bottom-anchored strictly neutral dock: Working & Settled (collapsed by default) */}
         <Separator />
-        <div className="shrink-0 space-y-0.5 px-2 py-1.5">
+        <div className="safe-bottom shrink-0 space-y-0.5 px-2 py-2">
           {NEUTRAL_DOCK_SECTIONS.map((section) => {
             const items = grouped[section.key];
             const isCollapsed = collapsed[section.key];
@@ -618,26 +596,26 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   onClick={() => toggleSection(section.key)}
                   onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
                   aria-expanded={!isCollapsed}
-                  className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs font-medium text-muted transition-colors hover:bg-default/50 hover:text-foreground"
+                  className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <NeutralResourceSectionIcon section={section.key} />
+                  <span className="inline-flex min-w-0 items-center gap-2.5">
+                    <SectionIcon section={section.key} className="size-5 md:size-4" />
                     <span className="truncate">{section.label}</span>
                   </span>
-                  <span className="inline-flex shrink-0 items-center gap-1 tabular-nums text-[11px] text-muted">
-                    <span>{items.length}</span>
+                  <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                    <span className="text-sm md:text-xs">{items.length}</span>
                     {isCollapsed ? (
-                      <ChevronRight className="size-3.5 opacity-70" />
+                      <ChevronRight className="size-4 shrink-0 opacity-70" />
                     ) : (
-                      <ChevronDown className="size-3.5 opacity-70" />
+                      <ChevronDown className="size-4 shrink-0 opacity-70" />
                     )}
                   </span>
                 </button>
 
                 {!isCollapsed && (
-                  <div className="mt-0.5 max-h-48 overflow-y-auto pb-1">
+                  <div className="mt-0.5 max-h-64 overflow-y-auto pb-1">
                     {items.length === 0 ? (
-                      <p className="px-2.5 py-1 text-[11px] text-muted/80">{section.emptyText}</p>
+                      <p className="px-3 py-2 text-sm text-muted md:text-xs">{section.emptyText}</p>
                     ) : (
                       renderResourceList(items, false)
                     )}
@@ -649,35 +627,5 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         </div>
       </nav>
     </aside>
-  );
-}
-
-function NeutralResourceSectionIcon({ section }: { section: ResourceSection }) {
-  switch (section) {
-    case "working":
-      return <Loader2 className="size-3.5 text-muted" />;
-    case "settled":
-      return <CheckCircle2 className="size-3.5 text-muted" />;
-    case "attention":
-      return <CircleDot className="size-3.5 text-muted" />;
-  }
-}
-
-function ResourceStatusChip(props: { resource: ResourceAssociation; colored: boolean }) {
-  const color = !props.colored
-    ? "default"
-    : props.resource.resolution === "failed"
-      ? "danger"
-      : "accent";
-
-  return (
-    <Chip
-      size="sm"
-      variant="soft"
-      color={color}
-      className="h-5 shrink-0 px-1.5 text-[10px] font-medium whitespace-nowrap"
-    >
-      {props.resource.state}
-    </Chip>
   );
 }

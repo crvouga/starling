@@ -83,6 +83,15 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 
 ---
 
+## UI Principles
+
+- **Color is reserved for what needs the user.** Everything is neutral except **Attention** (accent blue), approvals (warning), and genuine failures (danger). Resource type, Working, Snoozed, and Settled never carry color.
+- **Icons over words.** One semantic glyph per concept (`src/web/ui/icons.tsx`): Attention `Bell`, Working spinner, Snoozed `AlarmClock`, Settled `CircleCheck`. Words are domain terms only.
+- **Never an ✕ to close.** Panes and drawers close with a chevron pointing the way they slide away (Threads `‹`, Resources and Settings `›`); sheets dismiss with `⌄`.
+- **Touch first.** Icon-only buttons are 44px on touch (40px on desktop), body text is 16px on mobile, form controls never drop below 16px, and the viewport cannot zoom.
+
+---
+
 ## Vocabulary Drift Rules (Enforced by `npm run arch:check`)
 
 - Sidebar section labels must remain strictly **Attention**, **Working**, **Snoozed**, **Settled** — never "Inbox", "Ready", "Active", "Archived", "Closed", "Todo", or "Done".

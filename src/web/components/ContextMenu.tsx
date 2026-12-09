@@ -362,11 +362,11 @@ function MenuSurface(props: {
               onMouseMove={(e) => {
                 if (!entry.disabled && document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true });
               }}
-              className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs outline-none transition-colors focus:bg-default aria-disabled:cursor-default aria-disabled:opacity-45 ${
+              className={`flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-base outline-none md:min-h-0 md:gap-2 md:px-2 md:text-xs transition-colors focus:bg-default aria-disabled:cursor-default aria-disabled:opacity-45 ${
                 entry.danger ? "text-danger" : "text-foreground"
               }`}
             >
-              {entry.icon && <span className="inline-flex size-3.5 shrink-0 items-center justify-center text-muted">{entry.icon}</span>}
+              {entry.icon && <span className="inline-flex size-4 shrink-0 items-center justify-center text-muted [&>svg]:size-4 md:size-3.5 md:[&>svg]:size-3.5">{entry.icon}</span>}
               <span className="min-w-0 flex-1 truncate">{entry.label}</span>
               {entry.detail && <span className="shrink-0 font-mono text-[10px] text-muted">{entry.detail}</span>}
               {entry.shortcut && <ShortcutKeycaps shortcut={entry.shortcut} className="shrink-0" />}
