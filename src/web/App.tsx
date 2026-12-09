@@ -187,6 +187,48 @@ function ResizeHandle(props: ResizeHandleProps) {
 }
 
 /**
+ * Clerk <SignIn> styling bound to Starling's theme tokens (HeroUI/theme.css CSS variables)
+ * so it follows light/dark mode automatically. GitHub is rendered as an explicit
+ * full-width "Continue with GitHub" button and placed first.
+ */
+const CLERK_SIGN_IN_APPEARANCE = {
+  layout: {
+    socialButtonsVariant: "blockButton",
+    socialButtonsPlacement: "top",
+    shimmer: false,
+  },
+  variables: {
+    colorPrimary: "var(--accent)",
+    colorBackground: "var(--surface)",
+    colorForeground: "var(--foreground)",
+    colorMutedForeground: "var(--muted)",
+    colorMuted: "var(--surface-secondary)",
+    colorInput: "var(--surface-secondary)",
+    colorInputForeground: "var(--foreground)",
+    colorNeutral: "var(--foreground)",
+    colorBorder: "var(--border)",
+    colorDanger: "var(--danger)",
+    borderRadius: "0.5rem",
+    fontFamily: "inherit",
+  },
+  elements: {
+    rootBox: "w-full",
+    cardBox: "w-full shadow-none border-0 bg-transparent",
+    card: "w-full shadow-none bg-transparent p-0",
+    header: "hidden",
+    footer: "hidden",
+    socialButtonsBlockButton: "border border-border bg-surface-secondary text-foreground",
+    socialButtonsBlockButtonText: "text-foreground",
+    dividerLine: "bg-border",
+    dividerText: "text-muted",
+    formFieldInput: "bg-surface-secondary text-foreground border-border",
+    formFieldLabel: "text-foreground",
+    identityPreviewText: "text-foreground",
+    footerActionText: "text-muted",
+  },
+} as const;
+
+/**
  * Mandatory blocking sign-in modal rendered over the gated Starling shell whenever
  * a user is not signed in. Users must log in with GitHub (or Localhost Dev Mode
  * when explicitly enabled on localhost without Clerk keys) to use the app.
@@ -246,15 +288,7 @@ function LoginRequiredModal(props: {
                   <div className="flex w-full justify-center">
                     <SignIn
                       routing="hash"
-                      appearance={{
-                        elements: {
-                          rootBox: "w-full",
-                          cardBox: "w-full shadow-none border-0",
-                          card: "w-full shadow-none bg-transparent p-0",
-                          header: "hidden",
-                          footer: "hidden",
-                        },
-                      }}
+                      appearance={CLERK_SIGN_IN_APPEARANCE}
                     />
                   </div>
                 ) : props.allowLocalDevLogin && props.onLocalLogin ? (
