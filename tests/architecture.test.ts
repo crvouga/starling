@@ -64,7 +64,7 @@ describe("zero unnecessary allocation", () => {
     await world.advance(11 * MIN); // default idle release is 10 minutes
     expect(env.gone).toBe(true);
     const sandboxId = String(userRow(world, ALICE, "threads", threadId)!.sandbox_id);
-    expect(world.user(ALICE).getLeaseState?.(sandboxId) ?? world.userStore(ALICE).getLeaseState(sandboxId)).toMatchObject({ status: "released" });
+    expect(world.userStore(ALICE).getLeaseState(sandboxId)).toMatchObject({ status: "released" });
     expect(world.pendingAlarms()).toEqual([]);
 
     const billedBefore = world.user(ALICE).getUsageReport().counters.sandboxActiveSeconds;

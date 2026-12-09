@@ -33,6 +33,7 @@ import {
   type LeaseGrant,
   type ThreadToUserOp,
   type ThreadToUserResult,
+  LEGACY_CONVERSATION_TABLES,
   type UserToThreadCommand,
 } from "../domain/ops.ts";
 import { upsertResourceAssociation, type ResourceAssociation } from "../domain/resources.ts";
@@ -232,6 +233,108 @@ export class UserStore {
     this.#defaultModel = options?.defaultModel ?? DEFAULT_WORKERS_AI_MODEL;
     this.#sql.exec(USER_SOURCE_DDL);
     this.#sql.exec(SERVER_PRIVATE_DDL);
+    this.#migrateLegacyLayout();
+  }
+
+  // ===========================================================================
+  // Cutover from the legacy single-DO layout (conversation rows lived in this database)
+  // ===========================================================================
+
+  #columnsOf(table: string): Set<string> {
+    return new Set(this.#sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((r) => r.name));
+  }
+
+  /**
+   * Idempotent. Adds columns introduced since the legacy schema, then moves conversation rows to their Thread
+   * DOs through the durable command outbox. Rows are deleted only after the Thread DO acknowledges, so a
+   * crash at any point re-sends (the import is INSERT OR IGNORE by primary key).
+   */
+  #migrateLegacyLayout(): void {
+    const addColumns = (table: string, defs: Record<string, string>) => {
+      const have = this.#columnsOf(table);
+      for (const [column, def] of Object.entries(defs)) {
+        if (!have.has(column)) this.#sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+      }
+    };
+    addColumns("user_profile", { compute_preference: "TEXT NOT NULL DEFAULT 'automatic'" });
+    addColumns("threads", {
+      agent_run_id: "TEXT",
+      agent_run_status: "TEXT",
+      agent_error_code: "TEXT",
+      agent_error_message: "TEXT",
+      agent_state_seq: "INTEGER NOT NULL DEFAULT 0",
+      queued_count: "INTEGER NOT NULL DEFAULT 0",
+      pending_approvals: "INTEGER NOT NULL DEFAULT 0",
+      sandbox_id: "TEXT",
+    });
+    this.#sql.exec("DROP TABLE IF EXISTS private_active_sandboxes");
+
+    const existing = new Set(
+      this.#sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .toArray()
+        .map((r) => r.name),
+    );
+    const legacy = LEGACY_CONVERSATION_TABLES.filter((t) => existing.has(t));
+    if (legacy.length === 0) return;
+
+    // Threads whose legacy run never finished are marked failed now; the Thread DO fails the same run row.
+    if (existing.has("runs")) {
+      const nowMs = this.#clock.now();
+      const stuck = this.#sql
+        .exec<{ thread_id: string; id: string }>(
+          "SELECT thread_id, id FROM runs WHERE status IN ('running','queued','waiting_approval','waiting_input')",
+        )
+        .toArray();
+      for (const run of stuck) {
+        this.#sql.exec(
+          `UPDATE threads SET agent_run_id = ?, agent_run_status = 'failed', agent_error_code = 'RUN_INTERRUPTED',
+             agent_error_message = 'The agent run was interrupted by the platform upgrade. Send a message to continue.',
+             updated_at_ms = ? WHERE id = ? AND agent_run_id IS NULL`,
+          run.id,
+          nowMs,
+          run.thread_id,
+        );
+        recomputeThreadLifecycleInSql(this.#sql, run.thread_id, nowMs);
+      }
+    }
+
+    const MAX_CHUNK_BYTES = 256_000;
+    for (const table of legacy) {
+      const rows = this.#sql.exec<Record<string, unknown>>(`SELECT * FROM ${table} ORDER BY thread_id, seq`).toArray();
+      let chunk: Record<string, unknown>[] = [];
+      let bytes = 0;
+      const flush = () => {
+        if (chunk.length === 0) return;
+        this.#enqueueCommand({
+          kind: "import_legacy",
+          opId: `legacy:${table}:${String(chunk[0]!.id)}`,
+          threadId: String(chunk[0]!.thread_id),
+          table,
+          rows: chunk,
+        });
+        chunk = [];
+        bytes = 0;
+      };
+      for (const row of rows) {
+        const size = JSON.stringify(row).length;
+        if (chunk.length > 0 && (chunk[0]!.thread_id !== row.thread_id || chunk.length >= 200 || bytes + size > MAX_CHUNK_BYTES)) flush();
+        chunk.push(row);
+        bytes += size;
+      }
+      flush();
+      if (rows.length === 0) this.#sql.exec(`DROP TABLE ${table}`);
+    }
+  }
+
+  /** After the Thread DO acknowledged an import chunk, its rows leave this database; empty legacy tables are dropped. */
+  #finishLegacyImport(commandJson: string): void {
+    const command = JSON.parse(commandJson) as UserToThreadCommand;
+    if (command.kind !== "import_legacy") return;
+    if (!(LEGACY_CONVERSATION_TABLES as readonly string[]).includes(command.table)) return;
+    for (const row of command.rows) this.#sql.exec(`DELETE FROM ${command.table} WHERE id = ?`, String(row.id));
+    const left = this.#sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM ${command.table}`).toArray()[0]?.c ?? 0;
+    if (left === 0) this.#sql.exec(`DROP TABLE ${command.table}`);
   }
 
   // ===========================================================================
@@ -706,6 +809,11 @@ export class UserStore {
   }
 
   /** Server-initiated thread creation (automation credentials, GitHub issue automation). */
+  /** Public existence check for idempotent creation paths. */
+  hasThread(threadId: string): boolean {
+    return this.#threadExists(threadId);
+  }
+
   createAutomatedThread(params: {
     opId: string;
     threadId: string;
@@ -1122,7 +1230,7 @@ export class UserStore {
       .toArray()[0];
 
     // A still-valid lease is only ever reused by its own holder at the same generation.
-    if (lease && lease.status === "active" && lease.expires_at_ms > nowMs) {
+    if (lease && lease.status === "active" && lease.expires_at_ms > nowMs && this.#backendAllowed(profile, lease.backend)) {
       if (lease.thread_id !== threadId) return deny("LEASE_HELD", "Sandbox is leased by another holder");
       const expires = nowMs + LEASE_TTL_MS;
       this.#sql.exec("UPDATE private_leases SET expires_at_ms = ? WHERE sandbox_id = ?", expires, sandboxId);
@@ -1222,6 +1330,12 @@ export class UserStore {
     );
   }
 
+  /** A compute preference change takes effect at the next renewal/placement, never silently spending where it is forbidden. */
+  #backendAllowed(profile: UserProfile, backend: ComputeBackend): boolean {
+    const pref = profile.preferences.computePreference;
+    return !((pref === "own_machines_only" && backend === "cloudflare") || (pref === "cloud_only" && backend === "opensandbox"));
+  }
+
   #renewLease(sandboxId: string, generation: number, nowMs: number): ThreadToUserResult {
     const state = this.#sql
       .exec<{ generation: number }>("SELECT generation FROM private_sandbox_state WHERE sandbox_id = ?", sandboxId)
@@ -1234,6 +1348,12 @@ export class UserStore {
     }
     if (lease.status === "released" || lease.status === "fenced") {
       return deny("LEASE_NOT_ACTIVE", `Lease is ${lease.status}`);
+    }
+    const current = this.#sql
+      .exec<{ backend: ComputeBackend }>("SELECT backend FROM private_leases WHERE sandbox_id = ?", sandboxId)
+      .toArray()[0]!;
+    if (!this.#backendAllowed(this.getProfile(), current.backend)) {
+      return deny("PREFERENCE_CHANGED", "Compute preference no longer allows this backend; checkpoint and move.");
     }
     // An expired-but-not-superseded lease whose holder is demonstrably alive is simply renewed.
     const expires = nowMs + LEASE_TTL_MS;
@@ -1262,6 +1382,13 @@ export class UserStore {
     // Fencing token: only the newest generation may write checkpoints; a zombie holder cannot.
     if (op.generation !== state.generation) {
       return deny("STALE_FENCE", `Checkpoint generation ${op.generation} is not current (${state.generation})`);
+    }
+    // A fenced (revoked machine) or released lease can no longer write, even at the current generation.
+    const lease = this.#sql
+      .exec<{ status: string }>("SELECT status FROM private_leases WHERE sandbox_id = ?", op.sandboxId)
+      .toArray()[0];
+    if (!lease || (lease.status !== "active" && lease.status !== "expired")) {
+      return deny("LEASE_NOT_ACTIVE", `Lease is ${lease?.status ?? "missing"}; checkpoint rejected`);
     }
     if (op.seq <= state.checkpoint_seq) return deny("STALE_CHECKPOINT", "Checkpoint sequence is not newer");
     this.#sql.exec(
@@ -1584,6 +1711,10 @@ export class UserStore {
   /** Called with the delivery outcome; a failed attempt reschedules with exponential backoff. */
   settleCommand(opId: string, delivered: boolean): void {
     if (delivered) {
+      const row = this.#sql
+        .exec<{ command_json: string }>("SELECT command_json FROM private_outbox WHERE op_id = ?", opId)
+        .toArray()[0];
+      if (row && opId.startsWith("legacy:")) this.#finishLegacyImport(row.command_json);
       this.#sql.exec("DELETE FROM private_outbox WHERE op_id = ?", opId);
       return;
     }

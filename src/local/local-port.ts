@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -35,7 +35,9 @@ export class LocalDirRawPort implements RawExecutionPort {
   /** Number of environments this port has been (re)created from; > 1 means it was recreated in place. */
   creates = 0;
 
-  constructor(readonly backend: ComputeBackend = "cloudflare") {
+  readonly backend: ComputeBackend;
+  constructor(backend: ComputeBackend = "cloudflare") {
+    this.backend = backend;
     mkdirSync(this.workspaceDir, { recursive: true });
   }
 
@@ -63,7 +65,9 @@ export class LocalDirRawPort implements RawExecutionPort {
 
   /** The sandbox's canonical `/workspace` lives in a temp directory on this host. */
   #map(path: string): string {
-    return path === "/workspace" || path.startsWith("/workspace/") ? join(this.workspaceDir, path.slice("/workspace".length)) : path;
+    if (path === "/workspace" || path.startsWith("/workspace/")) return join(this.workspaceDir, path.slice("/workspace".length));
+    if (path === "/var/run/starling" || path.startsWith("/var/run/starling/")) return join(this.stateDir, path.slice("/var/run/starling".length));
+    return path;
   }
 
   #guard(): void {
@@ -73,6 +77,7 @@ export class LocalDirRawPort implements RawExecutionPort {
 
   /** Simulates the physical environment disappearing. Workspace contents are lost. */
   kill(): void {
+    spawnSync("node", [SUPERVISOR_PATH, "process", "stop", "--all"], { env: { ...process.env, ...this.supervisorEnv() } });
     this.gone = true;
     rmSync(this.root, { recursive: true, force: true });
   }
@@ -121,7 +126,8 @@ export class LocalDirRawPort implements RawExecutionPort {
     const simulated = this.#simulateMockingbird(argv);
     if (simulated) return simulated;
     return new Promise((resolve, reject) => {
-      const [cmd, ...args] = argv;
+      // Canonical sandbox paths passed as whole arguments (`mkdir -p /workspace/x`) live in this environment's directories.
+      const [cmd, ...args] = argv.map((a) => this.#map(a));
       const child = spawn(cmd!, args, {
         cwd: options.cwd ? this.#map(options.cwd) : this.workspaceDir,
         env: { ...process.env, ...options.env },

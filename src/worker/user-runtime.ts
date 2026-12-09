@@ -126,7 +126,9 @@ export class UserRuntime {
     origin: "automation" | "webhook";
     resource?: ResourceAssociation;
   }): { threadId: string } {
-    const threadId = this.#ids.next("thr");
+    // Derived from the operation id so a replayed idempotency key / webhook delivery maps to the same thread.
+    const threadId = `thr_${stableId(params.opId)}`;
+    if (this.#store.hasThread(threadId)) return { threadId };
     this.#store.createAutomatedThread({ ...params, threadId });
     this.#p.keepAlive(this.#deliverCommands());
     void this.#arm();
@@ -278,6 +280,7 @@ export class UserRuntime {
     if (this.#delivering) return this.#delivering;
     const userId = this.#store.getProfile().userId;
     this.#delivering = (async () => {
+      await null; // start asynchronously so the assignment below precedes the cleanup in `finally`
       try {
         for (let guard = 0; guard < 8; guard++) {
           const due = this.#store.dueCommands(20);
@@ -346,4 +349,15 @@ export class UserRuntime {
       }
     }
   }
+}
+
+/** Deterministic, DNS- and path-safe id fragment for an arbitrary operation id (FNV-1a + sanitized prefix). */
+function stableId(opId: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < opId.length; i++) {
+    h ^= opId.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  const safe = opId.replace(/[^A-Za-z0-9]/g, "").slice(0, 24);
+  return `${safe}${h.toString(16).padStart(8, "0")}`;
 }

@@ -1,6 +1,6 @@
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_WORKERS_AI_MODEL } from "../src/domain/ai-config.ts";
+import type { ThreadToUserOp } from "../src/domain/ops.ts";
 import {
   AuthorizationError,
   assertTenantOwnsResource,
@@ -15,126 +15,55 @@ import {
   verifyPreviewTicket,
   wrapUntrustedExternalContent,
 } from "../src/domain/security.ts";
-import { createDeterministicIdGenerator } from "../src/domain/types.ts";
+import { buildSignedWebhookCallbackUrl } from "../src/integrations/clerk/auth.ts";
 import { pullRequestToResource } from "../src/integrations/github/client.ts";
-import {
-  isAuthorizedIssueAutomation,
-  parseGitHubWebhookEvent,
-} from "../src/integrations/github/webhooks.ts";
-import {
-  FORBIDDEN_REPLICATED_COLUMNS,
-  PRIVATE_SERVER_TABLES,
-} from "../src/sync/schema.ts";
+import { isAuthorizedIssueAutomation, parseGitHubWebhookEvent } from "../src/integrations/github/webhooks.ts";
+import { ManualClock, World } from "../src/local/world.ts";
+import { FORBIDDEN_REPLICATED_COLUMNS, PRIVATE_SERVER_TABLES } from "../src/sync/schema.ts";
 import {
   createLocalDevCookie,
   createStarlingApp,
+  handlePreviewRequest,
+  parseAutomationSecretUserId,
   readLocalDevCookie,
 } from "../src/worker/app.ts";
 import type { StarlingControlPlane } from "../src/worker/control-plane.ts";
-import { SandboxCore, type SandboxRuntimePort } from "../src/worker/sandbox-core.ts";
-import {
-  InMemoryObjectStore,
-  type SqlCursor,
-  type SqlStoragePort,
-} from "../src/worker/storage.ts";
-import { UserStore } from "../src/worker/user-store.ts";
 
-function wrapNodeSqlite(db: DatabaseSync): SqlStoragePort {
-  return {
-    exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlCursor<T> {
-      const trimmed = query.trim();
-      const nonEmpty = trimmed
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (bindings.length === 0 && nonEmpty.length > 1) {
-        db.exec(trimmed);
-        return {
-          toArray: () => [],
-          one: () => {
-            throw new Error("DDL returned no rows");
-          },
-        };
-      }
-      if (bindings.length === 0 && /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(trimmed)) {
-        db.exec(trimmed);
-        return {
-          toArray: () => [],
-          one: () => {
-            throw new Error("Transaction statement returned no rows");
-          },
-        };
-      }
-      const stmt = db.prepare(trimmed);
-      const normalized = bindings.map((b) => (b === undefined ? null : b) as SQLInputValue);
-      if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
-        const rows = stmt.all(...normalized) as T[];
-        return {
-          toArray: () => rows,
-          one: () => {
-            if (rows.length === 0) throw new Error("Expected row");
-            return rows[0]!;
-          },
-        };
-      }
-      stmt.run(...normalized);
-      return {
-        toArray: () => [],
-        one: () => {
-          throw new Error("Non-SELECT statement returned no rows");
-        },
-      };
-    },
-  };
-}
+const PREVIEW_SECRET = "test-preview-signing-secret-32-bytes-key";
+const WEBHOOK_SECRET = "test-github-webhook-hmac-secret";
 
+let world: World;
+afterEach(async () => {
+  await world?.dispose();
+});
+
+type Row = Record<string, unknown>;
+const rows = (snap: { tables: Record<string, Row[] | undefined> }, table: string): Row[] => snap.tables[table] ?? [];
+let opSeq = 0;
+const op = (o: Record<string, unknown>) => ({ ...o, opId: `sec_op_${opSeq++}` }) as ThreadToUserOp;
+
+/**
+ * The real Hono app over a control plane backed by the in-process World: the same User/Thread runtimes
+ * that run inside the Durable Objects, with the Worker's routing and authorization on top.
+ */
 function createTestControlPlane(options?: {
   allowLocalDevLogin?: boolean;
   clerkPublishableKey?: string | null;
   clerkSecretKey?: string | null;
 }) {
-  const ids = createDeterministicIdGenerator(1);
-  const users = new Map<string, UserStore>();
-  const sandboxes = new Map<string, SandboxCore>();
-  const previewProxyCalls: Array<{ sandboxId: string; port: number; url: string }> = [];
-  const previewSigningSecret = "test-preview-signing-secret-32-bytes-key";
   const allowLocalDevLogin = options?.allowLocalDevLogin ?? true;
   const clerkPublishableKey = options?.clerkPublishableKey ?? null;
   const clerkSecretKey = options?.clerkSecretKey ?? null;
-
-  const getUser = (userId: string): UserStore => {
-    let u = users.get(userId);
-    if (!u) {
-      u = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), { ids });
-      users.set(userId, u);
-    }
-    return u;
-  };
-
-  const noopRuntime: SandboxRuntimePort = {
-    isRunning: () => false,
-    start: async () => {},
-    destroy: async () => {},
-    exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
-  };
-
-  const registerSandbox = (sandboxId: string, ownerUserId: string) => {
-    const core = new SandboxCore({
-      sql: wrapNodeSqlite(new DatabaseSync(":memory:")),
-      r2: new InMemoryObjectStore(),
-      runtime: noopRuntime,
-    });
-    core.initialize({ sandboxId, ownerUserId });
-    sandboxes.set(sandboxId, core);
-    return core;
-  };
+  world = new World({ clock: new ManualClock(Date.now()) });
+  const w = world;
+  const previewCalls: Array<{ port: number; url: string }> = [];
 
   const cp: StarlingControlPlane = {
     appOrigin: "https://starling.codes",
     previewOrigin: "https://preview.starling.codes",
     workersAiModel: DEFAULT_WORKERS_AI_MODEL,
-    previewSigningSecret,
-    githubWebhookSecret: "test-github-webhook-hmac-secret",
+    previewSigningSecret: PREVIEW_SECRET,
+    githubWebhookSecret: WEBHOOK_SECRET,
     clerkPublishableKey,
     clerkSecretKey,
     allowLocalDevLogin,
@@ -143,89 +72,97 @@ function createTestControlPlane(options?: {
       if (!allowLocalDevLogin || (clerkPublishableKey && clerkSecretKey)) {
         return { authenticated: false, reason: "Missing Clerk session token" };
       }
-      const session = await readLocalDevCookie(request, previewSigningSecret);
+      const session = await readLocalDevCookie(request, PREVIEW_SECRET);
       if (!session) return { authenticated: false, reason: "Missing local dev cookie" };
-      return {
-        authenticated: true,
-        userId: session.userId,
-        authMode: "local_dev",
-        login: session.login,
-        githubConnected: true,
-        githubLogin: session.login,
-      };
+      return { authenticated: true, userId: session.userId, authMode: "local_dev", login: session.login, githubConnected: true, githubLogin: session.login };
     },
 
     async ensureUser(params) {
-      return getUser(params.userId).ensureProfile(params);
+      return w.user(params.userId).ensureProfile(params);
     },
     async getUserProfile(userId) {
-      return getUser(userId).getProfile(userId);
+      return w.user(userId).getProfile(userId);
     },
     async getUsage(userId) {
-      return getUser(userId).getUsageReport();
+      return w.user(userId).getUsageReport();
     },
-    async getSyncSnapshot(userId) {
-      return getUser(userId).getSnapshot();
+    async getUserSnapshot(userId) {
+      return w.user(userId).getSyncSnapshot();
     },
-    async pullSyncSince(userId, sinceRev) {
-      return getUser(userId).pullSince(sinceRev);
+    async pullUserSince(userId, sinceRev) {
+      return w.user(userId).pullSyncSince(sinceRev);
+    },
+    async connectUserSocket() {
+      throw new Error("sockets are not exercised over HTTP in this suite");
+    },
+    async getThreadSnapshot(userId, threadId) {
+      return w.threadSnapshot(userId, threadId);
+    },
+    async pullThreadSince(userId, threadId, sinceRev) {
+      return w.thread(userId, threadId).pullSince({ userId, threadId, sinceRev });
+    },
+    async connectThreadSocket() {
+      throw new Error("sockets are not exercised over HTTP in this suite");
     },
     async executeSyncMutation(params) {
-      return getUser(params.userId).executeClientMutation({
-        actorUserId: params.userId,
-        mutationId: params.mutationId,
-        name: params.name,
-        input: params.input,
-        clientNowMs: params.clientNowMs,
-      });
+      return w.mutate(params.userId, params.name, params.input, params.mutationId);
     },
-    async getThread(userId, threadId) {
-      return getUser(userId).getThread(threadId);
-    },
-    async controlEmulator(userId, threadId) {
-      const own = getUser(userId).getThread(threadId);
-      if (!own) {
-        for (const [otherUserId, store] of users.entries()) {
-          if (otherUserId !== userId && store.getThread(threadId)) {
-            assertTenantOwnsResource(userId, otherUserId, `thread ${threadId}`);
-          }
-        }
-        throw new Error(`Thread '${threadId}' not found`);
-      }
-      return { ok: true };
-    },
-    async controlSandbox(userId, sandboxId, action) {
-      const sbx = sandboxes.get(sandboxId);
-      if (!sbx) throw new Error(`Sandbox '${sandboxId}' not found`);
-      if (action === "wake") return sbx.ensureReady(userId);
-      if (action === "sleep" || action === "checkpoint") {
-        return (await sbx.checkpointAndSleep(userId)).snapshot;
-      }
-      return sbx.getSnapshot(userId);
-    },
-    async handleGitHubWebhook(params) {
-      const repoObj = params.rawPayload.repository as { owner?: { id?: number } } | undefined;
-      const ownerUserId = repoObj?.owner?.id ? `local:owner_${repoObj.owner.id}` : "local:alice";
-      const store = getUser(ownerUserId);
-      const isNew = store.recordWebhookDeliveryIfNew(params.deliveryId);
-      if (!isNew) return { deliveredThreads: 0, deduplicated: true };
 
-      const targetIds = store.findThreadsByResourceIds(params.effect.lookupResourceIds);
-      for (const tid of targetIds) {
-        store.applyWebhookEffect(tid, params.effect);
-      }
-      return { deliveredThreads: targetIds.length, deduplicated: false };
+    async beginMachineEnrollment(userId, name) {
+      return w.user(userId).beginMachineEnrollment({ name });
+    },
+    async verifyMachine(userId, machineId) {
+      return w.user(userId).verifyMachine(machineId);
+    },
+    async revokeMachine(userId, machineId) {
+      return w.user(userId).revokeMachine(machineId);
+    },
+    async enrollMachine(userId, tokenHash) {
+      return w.user(userId).enroll(tokenHash);
+    },
+    async sleepSandbox(userId, threadId) {
+      return w.thread(userId, threadId).sleepSandbox({ userId, threadId });
+    },
+
+    async getThreadSandboxId(userId, threadId) {
+      return w.user(userId).sandboxIdForThread(threadId);
+    },
+    async resolvePreview(userId, sandboxId) {
+      if (!w.user(userId).resolveSandboxTarget(sandboxId)) return null;
+      return { fetch: async (port, request) => (previewCalls.push({ port, url: request.url }), new Response(`proxied:${sandboxId}:${port}`)) };
+    },
+
+    async createAutomationCredential(userId, label) {
+      return w.user(userId).createAutomationCredential({ label });
+    },
+    async listAutomationCredentials(userId) {
+      return w.user(userId).listAutomationCredentials();
+    },
+    async revokeAutomationCredential(userId, id) {
+      w.user(userId).revokeAutomationCredential(id);
+    },
+    async verifyAutomationSecret(userId, secret) {
+      return w.user(userId).verifyAutomationSecret(secret);
+    },
+    async createAutomatedThread(userId, params) {
+      return w.user(userId).createAutomatedThread({ ...params, origin: "automation" });
+    },
+
+    async getThreadResource(userId, threadId, resourceId) {
+      return w.user(userId).getThreadResource(threadId, resourceId);
+    },
+    // Same routing contract as the Worker: only a signed `?u=` param names the owning user.
+    async handleGitHubWebhook(params) {
+      if (!params.targetUserId) return { deliveredThreads: 0, deduplicated: false };
+      const user = w.user(params.targetUserId);
+      if (!user.recordWebhookDeliveryIfNew(params.deliveryId)) return { deliveredThreads: 0, deduplicated: true };
+      return { deliveredThreads: user.applyGitHubWebhook(params.effect).deliveredThreads, deduplicated: false };
     },
     async listGitHubRepos() {
       return { repos: [], authError: null };
     },
-    async proxyPreviewRequest(sandboxId, port, request) {
-      previewProxyCalls.push({ sandboxId, port, url: request.url });
-      return new Response(`proxied:${sandboxId}:${port}`, { status: 200 });
-    },
   };
-
-  return { cp, app: createStarlingApp(cp), getUser, registerSandbox, previewProxyCalls };
+  return { cp, app: createStarlingApp(cp), world: w, previewCalls };
 }
 
 async function loginAs(app: ReturnType<typeof createStarlingApp>, login: string): Promise<string> {
@@ -242,165 +179,167 @@ async function loginAs(app: ReturnType<typeof createStarlingApp>, login: string)
   return setCookie!.split(";")[0]!;
 }
 
-describe("Security: Tenant isolation, Sync boundary & HTTP API authorization", () => {
-  it("denies unauthenticated, tampered, expired, and cross-tenant access across sync, resource, emulator, and sandbox routes", async () => {
-    const { cp, app, getUser, registerSandbox } = createTestControlPlane();
+const JSON_HEADERS = { origin: "https://starling.codes", "content-type": "application/json" };
 
+describe("Security: Tenant isolation, Sync boundary & HTTP API authorization", () => {
+  it("denies unauthenticated, tampered, expired and cross-tenant access across sync, thread, resource and compute routes", async () => {
+    const { app, world: w } = createTestControlPlane();
     const cookieAlice = await loginAs(app, "alice");
     const cookieBob = await loginAs(app, "bob");
 
-    // Unauthenticated API access is rejected with 401
-    expect((await app.request("https://starling.codes/api/sync/snapshot")).status).toBe(401);
-    expect((await app.request("https://starling.codes/api/sync/pull?sinceRev=0")).status).toBe(401);
+    // Unauthenticated API access is rejected with 401, including the per-thread sources.
+    for (const path of [
+      "/api/sync/user/snapshot",
+      "/api/sync/user/pull?sinceRev=0",
+      "/api/sync/threads/thr_alice_private/snapshot",
+      "/api/sync/threads/thr_alice_private/pull?sinceRev=0",
+      "/api/automation/credentials",
+    ]) {
+      expect((await app.request(`https://starling.codes${path}`)).status, path).toBe(401);
+    }
     expect(
       (
         await app.request("https://starling.codes/api/sync/mutate", {
           method: "POST",
-          headers: { origin: "https://starling.codes", "content-type": "application/json" },
+          headers: JSON_HEADERS,
           body: JSON.stringify({ mutationId: "m1", name: "createThread", input: { threadId: "t1" } }),
         })
       ).status,
     ).toBe(401);
 
-    // Tampered session cookie is rejected with 401
-    const tamperedCookie = `${cookieAlice.slice(0, -4)}dead`;
+    // Tampered and expired session cookies are rejected.
     expect(
-      (
-        await app.request("https://starling.codes/api/sync/snapshot", {
-          headers: { cookie: tamperedCookie },
-        })
-      ).status,
+      (await app.request("https://starling.codes/api/sync/user/snapshot", { headers: { cookie: `${cookieAlice.slice(0, -4)}dead` } })).status,
     ).toBe(401);
+    const expired = (await createLocalDevCookie({ userId: "local:alice", login: "alice", expMs: Date.now() - 10_000 }, PREVIEW_SECRET, true)).split(";")[0]!;
+    expect((await app.request("https://starling.codes/api/sync/user/snapshot", { headers: { cookie: expired } })).status).toBe(401);
 
-    // Expired local dev cookie is rejected with 401
-    const expiredCookieHeader = (
-      await createLocalDevCookie(
-        { userId: "local:alice", login: "alice", expMs: Date.now() - 10_000 },
-        cp.previewSigningSecret,
-        true,
-      )
-    ).split(";")[0]!;
-    expect(
-      (
-        await app.request("https://starling.codes/api/sync/snapshot", {
-          headers: { cookie: expiredCookieHeader },
-        })
-      ).status,
-    ).toBe(401);
-
-    // Populate server-only private tables for Alice and create a thread
-    getUser("local:alice").recordWebhookDeliveryIfNew("del_alice_private");
-    getUser("local:alice").checkAndRegisterSandboxStart("sbx_alice", "thr_alice_private");
-    getUser("local:alice").recordUsage({ workerRequests: 17, agentInputTokens: 500 });
-
-    const createRes = await app.request("https://starling.codes/api/sync/mutate", {
-      method: "POST",
-      headers: {
-        cookie: cookieAlice,
-        origin: "https://starling.codes",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        mutationId: "mut_alice_create",
-        name: "createThread",
-        input: {
-          threadId: "thr_alice_private",
-          title: "Alice private thread",
-          initialMessage: "Inspect @file:secrets-plan.md",
-          messageId: "msg_alice_1",
-          runId: "run_alice_1",
-        },
-      }),
-    });
+    // Alice creates a thread (user source) and works in it (thread source) so she has private server state.
+    const mutate = (cookie: string, mutationId: string, name: string, input: unknown) =>
+      app.request("https://starling.codes/api/sync/mutate", {
+        method: "POST",
+        headers: { ...JSON_HEADERS, cookie },
+        body: JSON.stringify({ mutationId, name, input }),
+      });
+    const createRes = await mutate(cookieAlice, "mut_alice_create", "createThread", { threadId: "thr_alice_private", title: "Alice private thread" });
     expect(createRes.status).toBe(200);
-
-    // Security headers present on API responses
     expect(createRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(createRes.headers.get("referrer-policy")).toBe("same-origin");
     expect(createRes.headers.get("x-frame-options")).toBe("DENY");
-
-    // Alice's sync snapshot NEVER exposes private_* tables or forbidden secret columns
-    const aliceSnapRes = await app.request("https://starling.codes/api/sync/snapshot", {
-      headers: { cookie: cookieAlice },
+    const sendRes = await mutate(cookieAlice, "mut_alice_send", "sendMessage", {
+      threadId: "thr_alice_private",
+      messageId: "msg_alice_1",
+      text: "Inspect @file:secrets-plan.md /exec echo alice-secret-output",
     });
-    expect(aliceSnapRes.status).toBe(200);
-    const aliceSnapRaw = await aliceSnapRes.text();
-    expect(aliceSnapRaw).not.toContain("del_alice_private");
-    expect(aliceSnapRaw).not.toContain("sbx_alice");
-    for (const forbidden of FORBIDDEN_REPLICATED_COLUMNS) {
-      expect(aliceSnapRaw).not.toContain(`"${forbidden}"`);
-    }
-    const aliceSnapJson = JSON.parse(aliceSnapRaw) as { tables: Record<string, unknown[]> };
-    for (const privateTable of PRIVATE_SERVER_TABLES) {
-      expect(privateTable in aliceSnapJson.tables).toBe(false);
+    expect(sendRes.status).toBe(200);
+    await w.settle();
+
+    // Server-only state exists for Alice: a webhook ledger entry, a lease, usage counters, an automation secret.
+    w.user("local:alice").recordWebhookDeliveryIfNew("del_alice_private");
+    const lease = w.user("local:alice").applyThreadOp(op({ kind: "acquire_lease", threadId: "thr_alice_private" })) as { sandboxId: string };
+    expect(lease.sandboxId).toMatch(/^sbx-/);
+    w.userStore("local:alice").recordUsage({ doRequests: 17, agentInputTokens: 500 });
+    const { secret: automationSecret } = await w.user("local:alice").createAutomationCredential({ label: "ci" });
+    w.addMachine("local:alice", { machineId: "mach_alice" });
+
+    // Alice's snapshots never expose private_* tables, forbidden secret columns, or server-only values.
+    const aliceUser = await app.request("https://starling.codes/api/sync/user/snapshot", { headers: { cookie: cookieAlice } });
+    expect(aliceUser.status).toBe(200);
+    const aliceThread = await app.request("https://starling.codes/api/sync/threads/thr_alice_private/snapshot", { headers: { cookie: cookieAlice } });
+    expect(aliceThread.status).toBe(200);
+    for (const raw of [await aliceUser.text(), await aliceThread.text()]) {
+      expect(raw).not.toContain("del_alice_private");
+      expect(raw).not.toContain(automationSecret);
+      expect(raw).not.toContain("key_mach_alice"); // OpenSandbox API key of her machine
+      expect(raw).not.toContain("tun_mach_alice");
+      for (const forbidden of FORBIDDEN_REPLICATED_COLUMNS) expect(raw).not.toContain(`"${forbidden}"`);
+      const parsed = JSON.parse(raw) as { tables: Record<string, unknown[]> };
+      for (const privateTable of PRIVATE_SERVER_TABLES) expect(privateTable in parsed.tables).toBe(false);
     }
 
-    registerSandbox("sbx_alice", "local:alice");
-
-    // Bob's sync snapshot is completely isolated and contains 0 of Alice's threads
-    const bobSnapRes = await app.request("https://starling.codes/api/sync/snapshot", {
-      headers: { cookie: cookieBob },
-    });
-    expect(bobSnapRes.status).toBe(200);
-    const bobSnap = (await bobSnapRes.json()) as {
+    // Bob's user snapshot is completely isolated.
+    const bobSnap = (await (await app.request("https://starling.codes/api/sync/user/snapshot", { headers: { cookie: cookieBob } })).json()) as {
       userId: string;
-      tables: { threads: unknown[]; messages: unknown[] };
+      tables: { threads: unknown[] };
     };
     expect(bobSnap.userId).toBe("local:bob");
     expect(bobSnap.tables.threads).toHaveLength(0);
-    expect(bobSnap.tables.messages).toHaveLength(0);
 
-    // Bob attempts cross-tenant access on Alice's resource tab, emulator, and sandbox -> blocked!
-    const bobHeaders = {
-      cookie: cookieBob,
-      origin: "https://starling.codes",
-      "content-type": "application/json",
-    };
+    // Bob cannot read, pull, or write Alice's thread source, nor learn anything from the failure.
+    for (const path of ["/api/sync/threads/thr_alice_private/snapshot", "/api/sync/threads/thr_alice_private/pull?sinceRev=0"]) {
+      const res = await app.request(`https://starling.codes${path}`, { headers: { cookie: cookieBob } });
+      expect(res.status, path).toBe(404);
+      const text = await res.text();
+      expect(text).not.toContain("alice-secret-output");
+      expect(text).not.toContain("Inspect @file");
+    }
+    const bobSend = await mutate(cookieBob, "mut_bob_send", "sendMessage", { threadId: "thr_alice_private", messageId: "msg_bob_1", text: "hijack" });
+    expect(bobSend.status).toBe(404);
+    const aliceMsgs = rows((await w.threadSnapshot("local:alice", "thr_alice_private")) as never, "messages");
+    expect(aliceMsgs.map((m) => m.text).join("\n")).not.toContain("hijack");
 
-    expect(
-      (
-        await app.request(
-          "https://starling.codes/resources/thr_alice_private/artifact%3Afile%3Asecrets-plan.md",
-          { headers: { cookie: cookieBob } },
-        )
-      ).status,
-    ).toBe(404);
+    // Bob cannot touch Alice's resource tabs, sandbox, previews or machines through any route.
+    expect((await app.request("https://starling.codes/resources/thr_alice_private/artifact%3Afile%3Asecrets-plan.md", { headers: { cookie: cookieBob } })).status).toBe(404);
+    expect((await app.request("https://starling.codes/api/threads/thr_alice_private/preview", { method: "POST", headers: { ...JSON_HEADERS, cookie: cookieBob }, body: JSON.stringify({ port: 3000 }) })).status).toBe(404);
+    expect((await app.request("https://starling.codes/api/threads/thr_alice_private/sandbox/sleep", { method: "POST", headers: { ...JSON_HEADERS, cookie: cookieBob } })).status).toBe(404);
+    const bobRevoke = await app.request("https://starling.codes/api/compute/machines/mach_alice", { method: "DELETE", headers: { ...JSON_HEADERS, cookie: cookieBob } });
+    expect(bobRevoke.status).toBeLessThan(600);
+    expect(w.userStore("local:alice").getMachineAccess("mach_alice")!.access).not.toBeNull(); // Alice's machine untouched
+    expect((await (await app.request("https://starling.codes/api/automation/credentials", { headers: { cookie: cookieBob } })).json()) as { credentials: unknown[] }).toEqual({ credentials: [] });
 
-    expect(
-      (
-        await app.request("https://starling.codes/api/threads/thr_alice_private/emulator", {
-          method: "POST",
-          headers: bobHeaders,
-          body: JSON.stringify({ type: "reset" }),
-        })
-      ).status,
-    ).toBe(403);
+    // The sandbox was never given to Bob, and the sleep above did not release Alice's lease.
+    expect(w.userStore("local:alice").getLeaseState(lease.sandboxId)).toMatchObject({ status: "active" });
 
-    expect(
-      (
-        await app.request("https://starling.codes/api/sandboxes/sbx_alice/status", {
-          method: "POST",
-          headers: bobHeaders,
-        })
-      ).status,
-    ).toBe(403);
-
-    // Direct UserStore tenant check rejects cross-tenant actorUserId
+    // The store itself rejects a cross-tenant actor, independent of the HTTP layer.
     expect(() =>
-      getUser("local:alice").executeClientMutation({
+      w.userStore("local:alice").executeClientMutation({
         actorUserId: "local:bob",
         mutationId: "mut_cross_tenant",
         name: "snoozeThread",
-        input: {
-          threadId: "thr_alice_private",
-          rule: { kind: "until_time", wakeAtMs: Date.now() + 60_000 },
-        },
+        input: { threadId: "thr_alice_private", rule: { kind: "until_time", wakeAtMs: Date.now() + 60_000 } },
       }),
     ).toThrow(/forbidden/i);
-
-    // Direct guard check
     expect(() => assertTenantOwnsResource("user_b", "user_a", "thread")).toThrow(AuthorizationError);
     expect(() => assertTenantOwnsResource("", "user_a", "thread")).toThrow(AuthorizationError);
+  });
+
+  it("the thread object of one tenant is never reachable under another tenant's identity", async () => {
+    const { app, world: w } = createTestControlPlane();
+    const cookieBob = await loginAs(app, "bob");
+    await w.mutate("local:alice", "createThread", { threadId: "thr_a" });
+    await w.send("local:alice", "thr_a", "alice only");
+    await w.settle();
+
+    // Same thread id under Bob's identity resolves in Bob's tenant, where it does not exist.
+    const res = await app.request("https://starling.codes/api/sync/threads/thr_a/snapshot", { headers: { cookie: cookieBob } });
+    expect(res.status).toBe(404);
+    expect(await res.text()).not.toContain("alice only");
+    expect(w.userSnapshot("local:bob").tables.threads ?? []).toHaveLength(0);
+  });
+
+  it("an automation secret is bound to its user and its revocation takes effect immediately", async () => {
+    const { app, world: w } = createTestControlPlane();
+    const cookieAlice = await loginAs(app, "alice");
+    const created = (await (await app.request("https://starling.codes/api/automation/credentials", { method: "POST", headers: { ...JSON_HEADERS, cookie: cookieAlice }, body: JSON.stringify({ label: "ci" }) })).json()) as { id: string; secret: string };
+    expect(parseAutomationSecretUserId(created.secret)).toBe("local:alice");
+
+    const start = (secret: string) =>
+      app.request("https://starling.codes/api/automation/threads", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
+        body: JSON.stringify({ prompt: "run the nightly checks", idempotencyKey: "k1" }),
+      });
+    expect((await start("sta_bogus")).status).toBe(401);
+    expect((await start(created.secret.slice(0, -1) + (created.secret.endsWith("0") ? "1" : "0"))).status).toBe(401);
+    // Re-pointing the routing prefix at another user cannot borrow Alice's credential.
+    const bobPrefix = created.secret.replace(/^sta_[^.]+/, `sta_${btoa("local:bob").replace(/=+$/, "")}`);
+    expect((await start(bobPrefix)).status).toBe(401);
+    expect((await start(created.secret)).status).toBe(201);
+    // The secret is only ever stored hashed, never replicated.
+    expect(JSON.stringify(w.userSnapshot("local:alice"))).not.toContain(created.secret);
+
+    expect((await app.request(`https://starling.codes/api/automation/credentials/${created.id}`, { method: "DELETE", headers: { ...JSON_HEADERS, cookie: cookieAlice } })).status).toBe(200);
+    expect((await start(created.secret)).status).toBe(401);
   });
 
   it("blocks /auth/local when allowLocalDevLogin is disabled or Clerk is configured, and removes legacy /auth/github/* routes", async () => {
@@ -412,31 +351,17 @@ describe("Security: Tenant isolation, Sync boundary & HTTP API authorization", (
     });
     expect(res.status).toBe(403);
 
-    // When Clerk keys are configured, /auth/local is strictly disabled even if allowLocalDevLogin is true
-    const clerkProd = createTestControlPlane({
-      allowLocalDevLogin: true,
-      clerkPublishableKey: "pk_live_test_key",
-      clerkSecretKey: "sk_live_test_key",
-    });
+    const clerkProd = createTestControlPlane({ allowLocalDevLogin: true, clerkPublishableKey: "pk_live_test_key", clerkSecretKey: "sk_live_test_key" });
     const clerkLocalRes = await clerkProd.app.request("https://starling.codes/auth/local", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ login: "attacker" }),
     });
     expect(clerkLocalRes.status).toBe(403);
-    expect(
-      (await clerkProd.app.request("https://starling.codes/api/sync/snapshot")).status,
-    ).toBe(401);
+    expect((await clerkProd.app.request("https://starling.codes/api/sync/user/snapshot")).status).toBe(401);
 
-    // Legacy bespoke GitHub OAuth routes MUST be completely removed (404)
     expect((await app.request("https://starling.codes/auth/github/start")).status).toBe(404);
-    expect(
-      (
-        await app.request(
-          "https://starling.codes/auth/github/callback?code=fake_code&state=fake_state",
-        )
-      ).status,
-    ).toBe(404);
+    expect((await app.request("https://starling.codes/auth/github/callback?code=fake_code&state=fake_state")).status).toBe(404);
   });
 });
 
@@ -483,44 +408,11 @@ describe("Security: GitHub HMAC-SHA256 webhook verification & replay protection"
       await verifyGitHubWebhookSignature({ secret, rawBody: body, signatureHeader: null }),
     ).toBe(false);
   });
+});
 
-  it("rejects unsigned/tampered webhooks over HTTP and deduplicates replays by x-github-delivery", async () => {
-    const { cp, app, getUser } = createTestControlPlane();
-    await cp.ensureUser({ userId: "local:alice", login: "alice" });
-    await cp.executeSyncMutation({
-      userId: "local:alice",
-      mutationId: "mut_wh_thr",
-      name: "createThread",
-      input: { threadId: "thr_wh_99", title: "PR #99" },
-    });
-    getUser("local:alice").upsertResource(
-      "thr_wh_99",
-      pullRequestToResource({
-        owner: "acme",
-        repo: "shop",
-        pr: {
-          number: 99,
-          title: "Fix cart",
-          body: null,
-          state: "open",
-          merged: false,
-          draft: false,
-          headRef: "fix/cart",
-          headSha: "abc123",
-          baseRef: "main",
-          htmlUrl: "https://github.com/acme/shop/pull/99",
-          mergeable: true,
-          mergeableState: "clean",
-          autoMergeEnabled: false,
-          reviewDecision: "NONE",
-        },
-        role: "blocking",
-        source: "agent_tool",
-        nowMs: Date.now() - 10_000,
-      }),
-    );
-
-    const payload = JSON.stringify({
+describe("Security: GitHub webhook routing & replay protection over HTTP", () => {
+  const prPayload = () =>
+    JSON.stringify({
       action: "closed",
       repository: { name: "shop", owner: { login: "acme" } },
       pull_request: {
@@ -534,73 +426,62 @@ describe("Security: GitHub HMAC-SHA256 webhook verification & replay protection"
         html_url: "https://github.com/acme/shop/pull/99",
       },
     });
-    const validSig = `sha256=${await hmacSha256Hex(cp.githubWebhookSecret, payload)}`;
 
-    // Missing headers -> 400
-    const missingHeaders = await app.request("https://starling.codes/webhooks/github", {
-      method: "POST",
-      body: payload,
-    });
-    expect(missingHeaders.status).toBe(400);
+  async function seed(w: World, userId: string) {
+    await w.mutate(userId, "createThread", { threadId: "thr_wh_99", title: "PR #99" });
+    w.user(userId).applyThreadOp(
+      op({
+        kind: "associate_resource",
+        threadId: "thr_wh_99",
+        resource: pullRequestToResource({
+          owner: "acme",
+          repo: "shop",
+          pr: {
+            number: 99, title: "Fix cart", body: null, state: "open", merged: false, draft: false, headRef: "fix/cart", headSha: "abc123",
+            baseRef: "main", htmlUrl: "https://github.com/acme/shop/pull/99", mergeable: true, mergeableState: "clean", autoMergeEnabled: false, reviewDecision: "NONE",
+          },
+          role: "blocking",
+          source: "agent_tool",
+          nowMs: Date.now() - 10_000,
+        }),
+      }),
+    );
+  }
+  const section = (w: World, userId: string) => rows(w.userSnapshot(userId) as never, "threads").find((r) => r.id === "thr_wh_99")!.section;
 
-    // Invalid signature -> 401
-    const badSig = await app.request("https://starling.codes/webhooks/github", {
-      method: "POST",
-      headers: {
-        "x-github-event": "pull_request",
-        "x-github-delivery": "del_bad_1",
-        "x-hub-signature-256": `sha256=${"0".repeat(64)}`,
-      },
-      body: payload,
-    });
-    expect(badSig.status).toBe(401);
+  it("rejects unsigned/tampered webhooks, routes only by a signed user param, and deduplicates replays", async () => {
+    const { cp, app, world: w } = createTestControlPlane();
+    await seed(w, "local:alice");
+    await seed(w, "local:bob");
+    const payload = prPayload();
+    const validSig = `sha256=${await hmacSha256Hex(WEBHOOK_SECRET, payload)}`;
+    const aliceUrl = await buildSignedWebhookCallbackUrl({ appOrigin: cp.appOrigin, clerkUserId: "local:alice", webhookSecret: WEBHOOK_SECRET });
+    const post = (url: string, headers: Record<string, string>, body = payload) => app.request(url, { method: "POST", headers, body });
+    const hdr = (delivery: string, sig = validSig) => ({ "x-github-event": "pull_request", "x-github-delivery": delivery, "x-hub-signature-256": sig });
 
-    // Tampered payload with original signature -> 401
-    const tampered = await app.request("https://starling.codes/webhooks/github", {
-      method: "POST",
-      headers: {
-        "x-github-event": "pull_request",
-        "x-github-delivery": "del_tampered",
-        "x-hub-signature-256": validSig,
-      },
-      body: `${payload} `,
-    });
-    expect(tampered.status).toBe(401);
+    expect((await post("https://starling.codes/webhooks/github", {})).status).toBe(400);
+    expect((await post(aliceUrl, hdr("del_bad_1", `sha256=${"0".repeat(64)}`))).status).toBe(401);
+    expect((await post(aliceUrl, hdr("del_tampered"), `${payload} `)).status).toBe(401);
 
-    // Valid signed webhook -> 200 & settles thread!
-    const validRes = await app.request("https://starling.codes/webhooks/github", {
-      method: "POST",
-      headers: {
-        "x-github-event": "pull_request",
-        "x-github-delivery": "del_valid_99",
-        "x-hub-signature-256": validSig,
-      },
-      body: payload,
-    });
-    expect(validRes.status).toBe(200);
-    expect(await validRes.json()).toEqual({
-      ok: true,
-      deliveredThreads: 1,
-      deduplicated: false,
-    });
-    expect((await cp.getThread("local:alice", "thr_wh_99"))?.lifecycle.section).toBe("settled");
+    // Valid signature but no signed routing param: nobody's thread is touched.
+    const unrouted = await post("https://starling.codes/webhooks/github", hdr("del_unrouted"));
+    expect(await unrouted.json()).toEqual({ ok: true, deliveredThreads: 0, deduplicated: false });
+    // A forged routing param (valid payload signature, wrong routing signature) is ignored too.
+    const forged = await post("https://starling.codes/webhooks/github?u=local%3Abob&sig=" + "0".repeat(64), hdr("del_forged"));
+    expect(await forged.json()).toEqual({ ok: true, deliveredThreads: 0, deduplicated: false });
+    expect(section(w, "local:alice")).not.toBe("settled");
+    expect(section(w, "local:bob")).not.toBe("settled");
 
-    // Exact replay with same deliveryId -> deduplicated!
-    const replayRes = await app.request("https://starling.codes/webhooks/github", {
-      method: "POST",
-      headers: {
-        "x-github-event": "pull_request",
-        "x-github-delivery": "del_valid_99",
-        "x-hub-signature-256": validSig,
-      },
-      body: payload,
-    });
-    expect(replayRes.status).toBe(200);
-    expect(await replayRes.json()).toEqual({
-      ok: true,
-      deliveredThreads: 0,
-      deduplicated: true,
-    });
+    // Signed for Alice: only Alice's thread settles.
+    const ok = await post(aliceUrl, hdr("del_valid_99"));
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ ok: true, deliveredThreads: 1, deduplicated: false });
+    expect(section(w, "local:alice")).toBe("settled");
+    expect(section(w, "local:bob")).not.toBe("settled");
+
+    // Exact replay by delivery id is deduplicated.
+    const replay = await post(aliceUrl, hdr("del_valid_99"));
+    expect(await replay.json()).toEqual({ ok: true, deliveredThreads: 0, deduplicated: true });
   });
 });
 
@@ -655,66 +536,17 @@ describe("Security: CSRF cross-site & origin-mismatch rejection", () => {
   it("rejects cross-site and origin-mismatched state-changing API requests over HTTP", async () => {
     const { app } = createTestControlPlane();
     const cookie = await loginAs(app, "alice");
+    const post = (path: string, headers: Record<string, string>, body?: unknown) =>
+      app.request(`https://starling.codes${path}`, { method: "POST", headers: { cookie, "content-type": "application/json", ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
 
-    // Cross-site POST rejected with 403
-    const crossSite = await app.request("https://starling.codes/api/sync/mutate", {
-      method: "POST",
-      headers: {
-        cookie,
-        "sec-fetch-site": "cross-site",
-        origin: "https://starling.codes",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        mutationId: "mut_csrf_1",
-        name: "createThread",
-        input: { threadId: "thr_csrf_1", title: "CSRF attempt" },
-      }),
-    });
-    expect(crossSite.status).toBe(403);
+    expect((await post("/api/sync/mutate", { "sec-fetch-site": "cross-site", origin: "https://starling.codes" }, { mutationId: "mut_csrf_1", name: "createThread", input: { threadId: "thr_csrf_1" } })).status).toBe(403);
+    expect((await post("/api/sync/mutate", { origin: "https://attacker.evil" }, { mutationId: "mut_csrf_2", name: "updatePreferences", input: { theme: "dark" } })).status).toBe(403);
+    expect((await post("/api/threads/thr_1/sandbox/sleep", { origin: "https://attacker.evil" })).status).toBe(403);
+    expect((await post("/api/compute/machines", { origin: "https://attacker.evil" }, { name: "evil" })).status).toBe(403);
+    expect((await post("/api/automation/credentials", { origin: "https://attacker.evil" }, { label: "evil" })).status).toBe(403);
 
-    // Mismatched Origin POST to sync mutate rejected with 403
-    const badOrigin = await app.request("https://starling.codes/api/sync/mutate", {
-      method: "POST",
-      headers: {
-        cookie,
-        origin: "https://attacker.evil",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        mutationId: "mut_csrf_2",
-        name: "updatePreferences",
-        input: { theme: "dark" },
-      }),
-    });
-    expect(badOrigin.status).toBe(403);
-
-    // Mismatched Origin POST to sandbox control rejected with 403
-    const badSandboxPost = await app.request("https://starling.codes/api/sandboxes/sbx_1/sleep", {
-      method: "POST",
-      headers: {
-        cookie,
-        origin: "https://attacker.evil",
-      },
-    });
-    expect(badSandboxPost.status).toBe(403);
-
-    // Same-origin POST succeeds
-    const validPost = await app.request("https://starling.codes/api/sync/mutate", {
-      method: "POST",
-      headers: {
-        cookie,
-        origin: "https://starling.codes",
-        "sec-fetch-site": "same-origin",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        mutationId: "mut_valid_1",
-        name: "updatePreferences",
-        input: { theme: "dark" },
-      }),
-    });
-    expect(validPost.status).toBe(200);
+    const valid = await post("/api/sync/mutate", { origin: "https://starling.codes", "sec-fetch-site": "same-origin" }, { mutationId: "mut_valid_1", name: "updatePreferences", input: { theme: "dark" } });
+    expect(valid.status).toBe(200);
   });
 });
 
@@ -814,34 +646,39 @@ describe("Security: Isolated preview ticket signing & scope enforcement", () => 
     });
   });
 
-  it("never accepts IDE session cookies for /preview/* and requires valid scoped preview tickets", async () => {
-    const { cp, app, previewProxyCalls } = createTestControlPlane();
+  it("never accepts IDE session cookies for previews and requires a valid scoped ticket; a sleeping sandbox is never woken", async () => {
+    const { cp, app, world: w, previewCalls } = createTestControlPlane();
     const ideCookie = await loginAs(app, "alice");
+    await w.mutate("local:alice", "createThread", { threadId: "thr_p" });
+    const lease = w.user("local:alice").applyThreadOp(op({ kind: "acquire_lease", threadId: "thr_p" })) as { sandboxId: string };
+    const target = { sandboxId: lease.sandboxId, port: 3000 };
+    const req = (headers: Record<string, string>, query = "") =>
+      new Request(`https://${target.sandboxId}-3000.preview.starling.codes/index.html${query}`, { headers });
 
-    // IDE session cookie alone MUST be rejected with 401!
-    const cookieOnly = await app.request("https://starling.codes/preview/sbx_1/3000/index.html", {
-      headers: { cookie: ideCookie },
-    });
-    expect(cookieOnly.status).toBe(401);
-    expect(previewProxyCalls).toHaveLength(0);
+    // The IDE session cookie alone must never authorize a preview origin.
+    expect((await handlePreviewRequest(cp, req({ cookie: ideCookie }), target)).status).toBe(401);
+    expect(previewCalls).toHaveLength(0);
 
-    // Valid scoped ticket succeeds and omits X-Frame-Options: DENY so preview can render
-    const ticket = await signPreviewTicket(
-      { userId: "local:alice", sandboxId: "sbx_1", port: 3000, expMs: Date.now() + 60_000 },
-      cp.previewSigningSecret,
-    );
-    const allowed = await app.request(
-      `https://starling.codes/preview/sbx_1/3000/index.html?ticket=${encodeURIComponent(ticket)}`,
-    );
-    expect(allowed.status).toBe(200);
-    expect(await allowed.text()).toBe("proxied:sbx_1:3000");
-    expect(allowed.headers.get("x-frame-options")).toBeNull();
+    // A valid ticket for another port/sandbox is rejected.
+    const wrongPort = await signPreviewTicket({ userId: "local:alice", sandboxId: target.sandboxId, port: 5173, expMs: Date.now() + 60_000 }, PREVIEW_SECRET);
+    expect((await handlePreviewRequest(cp, req({}, `?ticket=${encodeURIComponent(wrongPort)}`), target)).status).toBe(401);
 
-    // Same ticket for different port is rejected with 401
-    const wrongPort = await app.request(
-      `https://starling.codes/preview/sbx_1/5173/index.html?ticket=${encodeURIComponent(ticket)}`,
-    );
-    expect(wrongPort.status).toBe(401);
+    // A valid ticket exchanges to a Secure/HttpOnly host cookie, then serves the current compute.
+    const ticket = await signPreviewTicket({ userId: "local:alice", ...target, expMs: Date.now() + 60_000 }, PREVIEW_SECRET);
+    const exchange = await handlePreviewRequest(cp, req({}, `?ticket=${encodeURIComponent(ticket)}`), target);
+    expect(exchange.status).toBe(302);
+    expect(exchange.headers.get("location")).not.toContain("ticket=");
+    expect(exchange.headers.get("set-cookie")).toMatch(/HttpOnly.*Secure|Secure.*HttpOnly/);
+    const served = await handlePreviewRequest(cp, req({ cookie: `starling_preview=${ticket}` }), target);
+    expect(await served.text()).toBe(`proxied:${target.sandboxId}:3000`);
+    expect(served.headers.get("x-frame-options")).toBeNull();
+
+    // After release the same URL answers 503 and allocates nothing.
+    const before = w.allocations.length;
+    const grant = w.userStore("local:alice").resolveSandboxTarget(target.sandboxId)!;
+    w.user("local:alice").applyThreadOp(op({ kind: "release_lease", sandboxId: target.sandboxId, generation: grant.generation, reason: "idle" }));
+    expect((await handlePreviewRequest(cp, req({ cookie: `starling_preview=${ticket}` }), target)).status).toBe(503);
+    expect(w.allocations.length).toBe(before);
   });
 });
 

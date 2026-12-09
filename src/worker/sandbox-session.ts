@@ -12,11 +12,10 @@ import type { ThreadStore } from "./thread-store.ts";
 import type { ObjectStorePort } from "./storage.ts";
 
 export class ComputeDeniedError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
+  readonly code: string;
+  constructor(code: string, message: string) {
     super(message);
+    this.code = code;
     this.name = "ComputeDeniedError";
   }
 }
@@ -162,6 +161,15 @@ export class SandboxSession {
       this.#grant = { ...g, expiresAtMs: expires };
       return;
     }
+    if (res.status === "denied" && res.code === "PREFERENCE_CHANGED" && this.#port) {
+      // The user no longer allows this backend: save the workspace, give the compute back, move on.
+      const port = this.#port;
+      await this.#checkpointWith(port, g).catch(() => undefined);
+      await port.destroy().catch(() => undefined);
+      await this.#d
+        .callUser({ kind: "release_lease", opId: `release:${g.sandboxId}:${g.generation}:moved`, sandboxId: g.sandboxId, generation: g.generation, reason: "completed" })
+        .catch(() => undefined);
+    }
     // Fenced out (stale generation / lease no longer active): drop everything and re-acquire.
     this.#port = null;
     this.#grant = null;
@@ -217,7 +225,10 @@ export class SandboxSession {
     const session = this.#d.store.getSandboxSession();
     if (!session || !session.dirty) return "clean";
     const port = await this.#ensure();
-    const g = this.#grant!;
+    return this.#checkpointWith(port, this.#grant!);
+  }
+
+  async #checkpointWith(port: ExecutionPort, g: LeaseGrant): Promise<"clean" | "unchanged" | "committed" | "fenced"> {
     const parent = this.#latestManifest ?? (g.checkpoint ? await this.#loadManifest(g.checkpoint.manifestKey) : null);
     const out = await port.exportState({
       userId: this.#d.userId,

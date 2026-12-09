@@ -139,6 +139,8 @@ export type ThreadToUserResult =
   | LeaseGrant
   | OpDenied;
 
+export const LEGACY_CONVERSATION_TABLES = ["messages", "timeline_items", "runs", "queued_commands", "approvals"] as const;
+
 /** User → Thread commands, delivered from the User DO's durable outbox. */
 export const UserToThreadCommandSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -158,6 +160,14 @@ export const UserToThreadCommandSchema = z.discriminatedUnion("kind", [
     threadId: z.string(),
     sandboxId: z.string(),
     generation: z.number().int().positive(),
+  }),
+  /** One-time cutover: conversation rows that lived in the legacy single-DO layout move to their Thread DO. */
+  z.object({
+    kind: z.literal("import_legacy"),
+    opId,
+    threadId: z.string(),
+    table: z.enum(LEGACY_CONVERSATION_TABLES),
+    rows: z.array(z.record(z.string(), z.unknown())).max(500),
   }),
 ]);
 

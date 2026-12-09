@@ -111,11 +111,10 @@ export interface ExecutionPort extends RawExecutionPort {
 
 /** Thrown by adapters when the physical environment is gone (container exited, machine offline). */
 export class ComputeUnavailableError extends Error {
-  constructor(
-    message: string,
-    readonly code: "ENVIRONMENT_GONE" | "MACHINE_UNREACHABLE" | "UNAUTHORIZED" | "TIMEOUT" = "ENVIRONMENT_GONE",
-  ) {
+  readonly code: "ENVIRONMENT_GONE" | "MACHINE_UNREACHABLE" | "UNAUTHORIZED" | "TIMEOUT";
+  constructor(message: string, code: "ENVIRONMENT_GONE" | "MACHINE_UNREACHABLE" | "UNAUTHORIZED" | "TIMEOUT" = "ENVIRONMENT_GONE") {
     super(message);
+    this.code = code;
     this.name = "ComputeUnavailableError";
   }
 }
