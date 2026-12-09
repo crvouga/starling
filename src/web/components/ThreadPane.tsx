@@ -118,7 +118,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     const ta = textareaRef.current;
     if (!ta) return;
     ta.style.height = "auto";
-    const clamped = Math.min(Math.max(ta.scrollHeight, 44), 192);
+    const clamped = Math.min(Math.max(ta.scrollHeight, 48), 192);
     ta.style.height = `${clamped}px`;
   }, [props.draft]);
 
@@ -450,7 +450,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                               target="_blank"
                               rel="noopener noreferrer"
                               aria-label={`Open ${linkedRes.displayName}`}
-                              className="inline-flex size-9 items-center justify-center rounded-lg text-muted transition-colors hover:bg-default hover:text-foreground md:size-8"
+                              className="inline-flex size-11 items-center justify-center rounded-xl text-muted transition-colors hover:bg-default hover:text-foreground md:size-8"
                             >
                               <ArrowUpRight className="size-5 md:size-4" />
                             </a>
@@ -504,7 +504,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               variant="default"
               role="listbox"
               aria-label="Resource mention suggestions"
-              className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-72 overflow-y-auto rounded-2xl border border-border p-1.5 shadow-lg"
+              className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-[40dvh] overflow-y-auto md:max-h-72 rounded-2xl border border-border p-1.5 shadow-lg"
             >
               {mentionSuggestions.map((item, idx) => {
                 const selected = idx === mentionIndex;
@@ -592,7 +592,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   }
                 }
               }}
-              rows={2}
+              rows={1}
               className="resize-none border-0 bg-transparent p-0 text-base leading-relaxed text-foreground shadow-none outline-none placeholder:text-muted focus:ring-0 focus-visible:outline-none md:text-sm"
             />
 

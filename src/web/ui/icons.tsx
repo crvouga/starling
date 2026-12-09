@@ -1,4 +1,4 @@
-import type { ComponentType, ReactNode } from "react";
+import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { Button, Tooltip } from "@heroui/react";
 import {
   AlarmClock,
@@ -36,6 +36,20 @@ export type IconComponent = ComponentType<LucideProps>;
 export const ICON_BUTTON_CLASS =
   "inline-flex size-11 shrink-0 items-center justify-center rounded-xl text-muted transition-colors hover:bg-default hover:text-foreground md:size-10 [&>svg]:size-[1.375rem] md:[&>svg]:size-5";
 
+/** Tooltips are for pointers that can hover; on touch they only get stuck open after a tap. */
+function useCanHover(): boolean {
+  const [canHover, setCanHover] = useState(
+    () => typeof window === "undefined" || window.matchMedia("(hover: hover)").matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia("(hover: hover)");
+    const onChange = (e: MediaQueryListEvent) => setCanHover(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return canHover;
+}
+
 /** Large, labeled icon-only button with a tooltip. The label is also the accessible name. */
 export function IconButton(props: {
   readonly label: string;
@@ -48,8 +62,9 @@ export function IconButton(props: {
   readonly className?: string;
 }) {
   const Icon = props.icon;
+  const canHover = useCanHover();
   return (
-    <Tooltip>
+    <Tooltip isDisabled={!canHover}>
       <Button
         size="lg"
         variant={props.active ? "secondary" : "ghost"}
@@ -145,6 +160,12 @@ export function humanizeState(state: string): string {
     .trim();
   if (words.length === 0) return state;
   return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** Raw agent tool ids use domain words too: `mockingbird_fleet_control` → `Emulator control`. */
+export function humanizeToolName(name: string): string {
+  if (/\s/.test(name)) return name;
+  return humanizeState(name.replace(/mockingbird_fleet|mockingbird/g, "emulator"));
 }
 
 /**

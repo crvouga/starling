@@ -2,6 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Alert, Button, Chip, Disclosure, Spinner, Surface } from "@heroui/react";
 import { Ban, Bird, Check, ChevronRight, CircleCheck, ShieldAlert, Terminal } from "lucide-react";
 import { MarkdownView } from "../components/MarkdownView.tsx";
+import { humanizeToolName } from "./icons.tsx";
 
 /**
  * HeroUI v3 composition kit used when `@heroui-pro/react` is not authenticated.
@@ -99,7 +100,7 @@ export function ToolStepCard(props: {
               className="flex min-h-11 w-full min-w-0 items-center gap-2.5 text-left text-sm text-foreground/90 md:min-h-9 md:text-[0.8125rem]"
             >
               <Terminal aria-hidden="true" className="size-4 shrink-0 text-muted" />
-              <span className="truncate font-medium">{props.title}</span>
+              <span className="truncate font-medium">{humanizeToolName(props.title)}</span>
               {hasDetails && (
                 <ChevronRight
                   aria-hidden="true"

@@ -200,6 +200,7 @@ export function SettingsModal(props: SettingsModalProps) {
                             key={id}
                             size="lg"
                             variant="secondary"
+                            fullWidth
                             aria-pressed={selected}
                             onPress={() => props.onThemeChange(id)}
                             className={`whitespace-nowrap ${
