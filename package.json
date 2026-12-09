@@ -21,6 +21,7 @@
     "bench": "node scripts/run-benchmarks.ts",
     "verify": "npm run arch:check && npm run check && npm test && npm run build",
     "deploy": "wrangler deploy",
+    "setup:github-auth": "node scripts/setup-github-auth.ts",
     "demo:test": "vitest run tests/commerce-demo.test.ts"
   },
   "dependencies": {
