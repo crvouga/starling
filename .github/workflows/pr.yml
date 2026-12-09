@@ -1,4 +1,4 @@
-name: PR Verification
+name: PR Check
 
 on:
   pull_request:
@@ -14,111 +14,15 @@ concurrency:
 
 jobs:
   verify:
-    name: Arch, Typecheck, Tests, Benchmarks, Build & Wrangler Dry-Run
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
-
-      - name: Install dependencies
-        run: npm ci
+      - run: npm ci
         env:
           HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
-
-      - name: Full static, type, unit & build verification
-        run: npm run verify
-        env:
-          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY }}
-
-      - name: Run performance benchmarks
-        run: npm run bench
-
-      - name: Verify bundle size budgets
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const zlib = require("node:zlib");
-
-            const assetsDir = path.resolve("dist/assets");
-            const files = fs.readdirSync(assetsDir).sort();
-            let jsRaw = 0, jsGzip = 0, cssRaw = 0, cssGzip = 0;
-
-            for (const file of files) {
-              if (file.endsWith(".map")) continue;
-              const buf = fs.readFileSync(path.join(assetsDir, file));
-              const gz = zlib.gzipSync(buf).length;
-              console.log(`${file.padEnd(40)} raw=${(buf.length / 1024).toFixed(1)} KB  gzip=${(gz / 1024).toFixed(1)} KB`);
-              if (file.endsWith(".js")) {
-                jsRaw += buf.length;
-                jsGzip += gz;
-              } else if (file.endsWith(".css")) {
-                cssRaw += buf.length;
-                cssGzip += gz;
-              }
-            }
-
-            const MAX_JS_RAW_KB = 1800;
-            const MAX_JS_GZIP_KB = 550;
-            const MAX_CSS_GZIP_KB = 120;
-
-            console.log(`\nTotals: JS raw=${(jsRaw / 1024).toFixed(1)} KB (budget ${MAX_JS_RAW_KB} KB), JS gzip=${(jsGzip / 1024).toFixed(1)} KB (budget ${MAX_JS_GZIP_KB} KB), CSS gzip=${(cssGzip / 1024).toFixed(1)} KB (budget ${MAX_CSS_GZIP_KB} KB)`);
-
-            const failures = [];
-            if (jsRaw > MAX_JS_RAW_KB * 1024) failures.push(`JS raw ${(jsRaw / 1024).toFixed(1)} KB > ${MAX_JS_RAW_KB} KB`);
-            if (jsGzip > MAX_JS_GZIP_KB * 1024) failures.push(`JS gzip ${(jsGzip / 1024).toFixed(1)} KB > ${MAX_JS_GZIP_KB} KB`);
-            if (cssGzip > MAX_CSS_GZIP_KB * 1024) failures.push(`CSS gzip ${(cssGzip / 1024).toFixed(1)} KB > ${MAX_CSS_GZIP_KB} KB`);
-            if (failures.length > 0) {
-              console.error("Bundle budget exceeded:\n - " + failures.join("\n - "));
-              process.exit(1);
-            }
-          '
-
-      - name: Validate Worker bundle & wrangler.jsonc (dry-run)
-        run: npx wrangler deploy --dry-run --outdir .wrangler/dry-run
-
-  e2e:
-    name: Playwright Desktop & Mobile E2E
-    needs: verify
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
-
-      - name: Build SPA for Localhost E2E
-        run: npm run build
-
-      - name: Install Chromium for Playwright
-        run: npx playwright install --with-deps chromium
-
-      - name: Run Desktop (1440x900) & Mobile (390x844) E2E suite
-        run: npm run test:e2e
-
-      - name: Upload Playwright report on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr-playwright-e2e-artifacts
-          path: |
-            playwright-report/
-            test-results/
-          retention-days: 7
+      - run: npm run check

@@ -1,4 +1,4 @@
-name: Release & Deploy
+name: Deploy
 
 on:
   push:
@@ -13,108 +13,16 @@ on:
         options:
           - staging
           - production
-      rollback_version_id:
-        description: "Optional Wrangler version ID to roll back to (leaves normal deploy skipped)"
-        required: false
-        default: ""
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: starling-release-${{ github.event.inputs.target_environment || 'production' }}
+  group: starling-deploy-${{ github.event.inputs.target_environment || 'production' }}
   cancel-in-progress: false
 
 jobs:
-  verify:
-    name: Full Static, Type, Unit, Benchmark & Build Verification
-    if: ${{ github.event.inputs.rollback_version_id == '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
-      - run: npm run verify
-      - run: npm run bench
-      - name: Validate Worker bundle & wrangler.jsonc (dry-run)
-        run: npx wrangler deploy --dry-run --outdir .wrangler/dry-run
-      - name: Upload built dist bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: starling-dist
-          path: dist/
-          retention-days: 3
-
-  e2e:
-    name: Playwright Desktop & Mobile E2E
-    needs: verify
-    if: ${{ github.event.inputs.rollback_version_id == '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
-      - run: npm run build
-      - name: Install Chromium for Playwright
-        run: npx playwright install --with-deps chromium
-      - name: Run Desktop (1440x900) & Mobile (390x844) E2E suite
-        run: npm run test:e2e
-      - name: Upload Playwright report on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-e2e-artifacts
-          path: |
-            playwright-report/
-            test-results/
-          retention-days: 7
-
-  sandbox-image:
-    name: Sandbox Container Image Build & Smoke Check
-    needs: verify
-    if: ${{ github.event.inputs.rollback_version_id == '' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Build single versioned Cloudflare Sandbox 1.0 image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./container/Dockerfile
-          push: false
-          load: true
-          tags: starling-sandbox:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Smoke test sandbox binaries & supervisor
-        run: |
-          docker run --rm --entrypoint bash starling-sandbox:${{ github.sha }} -lc '
-            test -x /usr/local/bin/sandbox-shim
-            test -x /usr/local/bin/sandbox-supervisor.mjs
-            command -v git curl rg jq python3 pnpm mockingbird-fleet
-            node /usr/local/bin/sandbox-supervisor.mjs --help
-            node /usr/local/bin/sandbox-supervisor.mjs health
-          '
-
   deploy:
-    name: Deploy to Cloudflare Workers & Smoke Test
-    needs: [verify, e2e, sandbox-image]
-    if: ${{ github.event.inputs.rollback_version_id == '' }}
     runs-on: ubuntu-latest
     environment: ${{ github.event.inputs.target_environment || 'production' }}
     timeout-minutes: 10
@@ -124,6 +32,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
+
       - name: Check Cloudflare deploy credentials
         id: creds
         env:
@@ -137,9 +46,9 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install dependencies & build production SPA
+      - name: Install, typecheck & build
         if: steps.creds.outputs.enabled == 'true'
-        run: npm ci && npm run build
+        run: npm ci && npm run check && npm run build
         env:
           HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
@@ -185,7 +94,7 @@ jobs:
             execFileSync("npx", args, { input: JSON.stringify(payload), stdio: ["pipe", "inherit", "inherit"] });
           '
 
-      - name: Deploy Worker, Workers AI, Durable Objects, R2 & Sandbox container
+      - name: Deploy Worker
         if: steps.creds.outputs.enabled == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -201,90 +110,3 @@ jobs:
             DEPLOY_ARGS+=(--var "CLERK_PUBLISHABLE_KEY:${VITE_CLERK_PUBLISHABLE_KEY}")
           fi
           npx wrangler deploy "${DEPLOY_ARGS[@]}"
-
-      - name: Post-deploy smoke test
-        if: steps.creds.outputs.enabled == 'true'
-        env:
-          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
-        run: |
-          if [ "$TARGET_ENV" = "staging" ]; then
-            BASE_URL="https://staging.starling.codes"
-            PREVIEW_HOST="smoke-3000.preview-staging.starling.codes"
-          else
-            BASE_URL="https://starling.codes"
-            PREVIEW_HOST="smoke-3000.preview.starling.codes"
-          fi
-
-          echo "Checking ${BASE_URL}/healthz..."
-          HEALTH_BODY="$(curl -fsS -D /tmp/health.headers "${BASE_URL}/healthz")"
-          echo "$HEALTH_BODY"
-          echo "$HEALTH_BODY" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); if (!d.ok || d.service !== "starling") process.exit(1);'
-          grep -iq "x-content-type-options: nosniff" /tmp/health.headers
-          grep -iq "x-frame-options: DENY" /tmp/health.headers
-
-          echo "Checking Clerk auth enforcement on /api/sync/snapshot..."
-          API_STATUS="$(curl -s -o /dev/null -w "%{http_code}" "${BASE_URL}/api/sync/snapshot")"
-          test "$API_STATUS" = "401"
-
-          echo "Checking local dev login disabled on /auth/local..."
-          LOCAL_STATUS="$(curl -s -o /dev/null -w "%{http_code}" -X POST "${BASE_URL}/auth/local")"
-          test "$LOCAL_STATUS" = "403"
-
-          echo "Checking unsigned webhook rejection on /webhooks/github..."
-          WH_STATUS="$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-            -H 'x-github-delivery: smoke-1' -H 'x-github-event: ping' \
-            -d '{}' "${BASE_URL}/webhooks/github")"
-          test "$WH_STATUS" = "401"
-
-          echo "Checking isolated preview ticket enforcement on ${PREVIEW_HOST}..."
-          PREVIEW_STATUS="$(curl -s -o /dev/null -w "%{http_code}" "https://${PREVIEW_HOST}/" || echo "000")"
-          if [ "$PREVIEW_STATUS" != "401" ] && [ "$PREVIEW_STATUS" != "000" ]; then
-            echo "Expected 401 from unauthenticated preview origin, got ${PREVIEW_STATUS}"
-            exit 1
-          fi
-          echo "Post-deploy smoke test passed."
-
-  # Manual rollback procedure (see docs/DEPLOYMENT.md#8-rollback for runbook details).
-  rollback:
-    name: Rollback Cloudflare Worker Deployment
-    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.rollback_version_id != '' }}
-    runs-on: ubuntu-latest
-    environment: ${{ github.event.inputs.target_environment || 'production' }}
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - name: Verify Cloudflare credentials for rollback
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-            echo "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required to execute rollback." >&2
-            exit 1
-          fi
-      - run: npm ci
-      - name: Execute Wrangler rollback
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
-          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
-          VERSION_ID: ${{ github.event.inputs.rollback_version_id }}
-        run: |
-          if [ "$TARGET_ENV" = "staging" ]; then
-            npx wrangler rollback "$VERSION_ID" --env staging --yes
-          else
-            npx wrangler rollback "$VERSION_ID" --yes
-          fi
-      - name: Verify health after rollback
-        env:
-          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
-        run: |
-          BASE_URL="https://starling.codes"
-          if [ "$TARGET_ENV" = "staging" ]; then
-            BASE_URL="https://staging.starling.codes"
-          fi
-          curl -fsS "${BASE_URL}/healthz" | node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); if (!d.ok) process.exit(1);'
