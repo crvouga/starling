@@ -48,6 +48,8 @@ export interface StarlingWorkerEnv {
   USERS: DurableObjectNamespace<UserDO>;
   SANDBOXES: DurableObjectNamespace<SandboxDO>;
   APP_ORIGIN: string;
+  /** Comma-separated extra trusted browser origins (e.g. the workers.dev URL). */
+  ADDITIONAL_APP_ORIGINS?: string;
   PREVIEW_DOMAIN: string;
   CLERK_APPLICATION_ID?: string;
   CLERK_PUBLISHABLE_KEY?: string;
@@ -70,12 +72,21 @@ interface OutboundProps {
   readonly sandboxId: string;
 }
 
+export function parseOriginList(raw: string | undefined): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter((o) => o.startsWith("https://"));
+}
+
 function getClerkConfigFromEnv(env: StarlingWorkerEnv): ClerkAuthConfig {
   return {
     publishableKey: env.CLERK_PUBLISHABLE_KEY ?? null,
     secretKey: env.CLERK_SECRET_KEY ?? null,
     jwtKey: env.CLERK_JWT_KEY ?? null,
-    authorizedParties: env.APP_ORIGIN ? [env.APP_ORIGIN] : undefined,
+    authorizedParties: env.APP_ORIGIN
+      ? [env.APP_ORIGIN, ...parseOriginList(env.ADDITIONAL_APP_ORIGINS)]
+      : undefined,
   };
 }
 

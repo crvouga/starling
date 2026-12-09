@@ -110,6 +110,13 @@ jobs:
           fi
           npx wrangler deploy "${DEPLOY_ARGS[@]}"
 
+      - name: Ensure Cloudflare zone, DNS records and registrar delegation
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
+        run: node scripts/ensure-dns.ts
+
       - name: Post-deploy smoke test
         env:
           TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}

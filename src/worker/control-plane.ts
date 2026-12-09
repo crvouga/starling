@@ -59,6 +59,8 @@ export type RequestAuthResult =
  */
 export interface StarlingControlPlane {
   readonly appOrigin: string;
+  /** Extra trusted browser origins (CSRF + Clerk authorized parties), e.g. workers.dev. */
+  readonly additionalOrigins?: readonly string[];
   readonly previewOrigin: string;
   readonly workersAiModel: string;
   readonly previewSigningSecret: string;

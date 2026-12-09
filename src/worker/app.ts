@@ -89,7 +89,16 @@ export function createStarlingApp(cp: StarlingControlPlane) {
 
   // CSRF check on state-changing API routes (webhooks use HMAC-SHA256 signatures).
   app.use("/api/*", async (c, next) => {
-    const check = verifyCsrfOrigin({
+    const check = [cp.appOrigin, ...(cp.additionalOrigins ?? [])]
+      .map((expectedOrigin) =>
+        verifyCsrfOrigin({
+          method: c.req.method,
+          originHeader: c.req.header("origin") ?? null,
+          secFetchSite: c.req.header("sec-fetch-site") ?? null,
+          expectedOrigin,
+        }),
+      )
+      .find((r) => r.ok) ?? verifyCsrfOrigin({
       method: c.req.method,
       originHeader: c.req.header("origin") ?? null,
       secFetchSite: c.req.header("sec-fetch-site") ?? null,
@@ -161,6 +170,7 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     if (!auth.authenticated) {
       return c.json({
         authenticated: false,
+        authError: auth.reason ?? null,
         workersAiModel: cp.workersAiModel,
         authMode,
         clerkPublishableKey: cp.clerkPublishableKey,
