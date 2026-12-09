@@ -4,7 +4,6 @@ import {
   Button,
   Card,
   Checkbox,
-  Chip,
   Dropdown,
   EmptyState,
   Modal,
@@ -15,27 +14,21 @@ import {
   TextArea,
 } from "@heroui/react";
 import {
-  AlertTriangle,
+  AlarmClock,
+  AlarmClockOff,
   ArrowUp,
-  CheckCheck,
-  CircleDot,
-  Clock,
+  ArrowUpRight,
+  AtSign,
+  CircleAlert,
+  CircleCheck,
   Cpu,
-  ExternalLink,
-  FileText,
-  FolderGit2,
-  GitPullRequest,
-  Globe,
-  Layers,
-  Link2,
+  Gauge,
   ListPlus,
   PanelLeft,
+  Layers,
   RotateCcw,
   Send,
-  Server,
   Square,
-  Terminal,
-  Zap,
 } from "lucide-react";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
 import {
@@ -51,6 +44,13 @@ import type { ThreadSnapshot } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { useThreadSubscription } from "../../sync/react.tsx";
 import { ApprovalPromptCard, MessageCard, ToolStepCard } from "#ui-kit";
+import {
+  ICON_BUTTON_CLASS,
+  IconButton,
+  ResourceStateGlyph,
+  ResourceTypeIcon,
+  SectionIcon,
+} from "../ui/icons.tsx";
 
 interface ThreadPaneProps {
   readonly thread: ThreadSnapshot | null;
@@ -125,7 +125,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     const ta = textareaRef.current;
     if (!ta) return;
     ta.style.height = "auto";
-    const clamped = Math.min(Math.max(ta.scrollHeight, 44), 192);
+    const clamped = Math.min(Math.max(ta.scrollHeight, 48), 192);
     ta.style.height = `${clamped}px`;
   }, [props.draft]);
 
@@ -208,6 +208,15 @@ export function ThreadPane(props: ThreadPaneProps) {
     });
   };
 
+  const insertMentionTrigger = () => {
+    const current = props.draft;
+    const spacer = current.length > 0 && !/\s$/.test(current) ? " " : "";
+    const nextDraft = `${current}${spacer}@`;
+    props.onDraftChange(nextDraft);
+    setMentionDismissed(false);
+    focusComposerAtEnd(nextDraft);
+  };
+
   const applyMentionSuggestion = (suggestion: MentionSuggestion) => {
     if (!activeMention) return;
     const before = props.draft.slice(0, activeMention.startIndex);
@@ -251,46 +260,31 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   return (
     <main aria-label="Thread" className="flex h-full min-w-0 flex-1 flex-col bg-background">
-      {/* Aligned h-10 Thread Sub-Header (NO duplicate resource strip below it!) */}
-      <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background px-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <Button
-            size="sm"
-            variant={props.threadsPaneOpen ? "secondary" : "ghost"}
-            onPress={props.onToggleThreadsPane}
-            aria-label="Toggle threads sidebar"
-            className="h-7 shrink-0 rounded-lg px-2 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <PanelLeft className="size-3.5 shrink-0" />
-            <span className="hidden sm:inline">Threads</span>
-          </Button>
-          <h1 className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+      <header className="flex h-14 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 md:h-12">
+        <IconButton
+          label="Toggle threads sidebar"
+          icon={PanelLeft}
+          tooltip="Threads (⌘B)"
+          active={props.threadsPaneOpen}
+          onPress={props.onToggleThreadsPane}
+        />
+
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 px-1">
+          {thread && <SectionIcon section={threadSection} className="size-5 md:size-4" />}
+          <h1 className="truncate text-base font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
             {thread ? thread.title : "New thread"}
           </h1>
-          {thread && <LifecycleStatusPill section={threadSection} />}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center">
           {thread && threadSection === "snoozed" && (
-            <Button
-              size="sm"
-              variant="secondary"
-              onPress={props.onUnsnooze}
-              className="h-7 rounded-lg px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Clock className="size-3.5 shrink-0" />
-              <span>Wake</span>
-            </Button>
+            <IconButton label="Wake" icon={AlarmClockOff} onPress={props.onUnsnooze} />
           )}
 
           {thread && threadSection !== "settled" && (
             <Dropdown>
-              <Dropdown.Trigger
-                aria-label="Snooze thread"
-                className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs font-medium text-muted transition-colors hover:bg-default/70 hover:text-foreground"
-              >
-                <Clock className="size-3.5 shrink-0" />
-                <span className="hidden sm:inline">Snooze</span>
+              <Dropdown.Trigger aria-label="Snooze thread" className={ICON_BUTTON_CLASS}>
+                <AlarmClock />
               </Dropdown.Trigger>
               <Dropdown.Popover>
                 <Dropdown.Menu
@@ -324,66 +318,50 @@ export function ThreadPane(props: ThreadPaneProps) {
                     }
                   }}
                 >
-                  <Dropdown.Item id="1h">For 1 hour</Dropdown.Item>
-                  <Dropdown.Item id="tomorrow">Until tomorrow</Dropdown.Item>
-                  <Dropdown.Item id="ci">Until CI finishes</Dropdown.Item>
-                  <Dropdown.Item id="review">Until PR is reviewed</Dropdown.Item>
+                  <Dropdown.Item id="1h" className="min-h-11 text-base md:min-h-0 md:text-sm">
+                    For 1 hour
+                  </Dropdown.Item>
+                  <Dropdown.Item id="tomorrow" className="min-h-11 text-base md:min-h-0 md:text-sm">
+                    Until tomorrow
+                  </Dropdown.Item>
+                  <Dropdown.Item id="ci" className="min-h-11 text-base md:min-h-0 md:text-sm">
+                    Until CI finishes
+                  </Dropdown.Item>
+                  <Dropdown.Item id="review" className="min-h-11 text-base md:min-h-0 md:text-sm">
+                    Until PR is reviewed
+                  </Dropdown.Item>
                 </Dropdown.Menu>
               </Dropdown.Popover>
             </Dropdown>
           )}
 
           {thread && threadSection === "settled" ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              onPress={props.onReactivate}
-              className="h-7 rounded-lg px-2.5 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <RotateCcw className="size-3.5 shrink-0" />
-              <span>Reopen</span>
-            </Button>
+            <IconButton label="Reopen" icon={RotateCcw} onPress={props.onReactivate} />
           ) : thread ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label="Settle thread"
-              onPress={handleOpenSettle}
-              className="h-7 rounded-lg px-2 text-xs font-medium text-muted hover:text-foreground inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <CheckCheck className="size-3.5 shrink-0" />
-              <span className="hidden sm:inline">Settle</span>
-            </Button>
+            <IconButton label="Settle thread" icon={CircleCheck} tooltip="Settle" onPress={handleOpenSettle} />
           ) : null}
 
-          <Button
-            size="sm"
-            variant={props.resourcesPaneOpen ? "secondary" : "ghost"}
+          <IconButton
+            label="Toggle resources pane"
+            icon={Layers}
+            tooltip="Resources (⌘.)"
+            active={props.resourcesPaneOpen}
+            badge={thread?.resources.length}
             onPress={props.onToggleResourcesPane}
-            aria-label="Toggle resources pane"
-            className="h-7 rounded-lg px-2 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-          >
-            <Layers className="size-3.5 shrink-0" />
-            <span className="hidden sm:inline">Resources</span>
-            {thread && thread.resources.length > 0 && (
-              <Chip size="sm" variant="soft" className="h-4 min-w-4 px-1 text-[10px] font-semibold tabular-nums">
-                {thread.resources.length}
-              </Chip>
-            )}
-          </Button>
+          />
         </div>
       </header>
 
-      {/* Conversation Timeline (HeroUI ScrollShadow) */}
-      <ScrollShadow ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
-        <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4">
+      {/* Conversation Timeline */}
+      <ScrollShadow ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-6 md:px-6">
+        <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-5">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
               {loadingConversation ? (
                 <Spinner size="sm" aria-label="Loading conversation" />
               ) : (
                 <EmptyState className="items-center text-center">
-                  <h2 className="text-xl font-medium tracking-tight text-foreground">
+                  <h2 className="text-2xl font-medium tracking-tight text-foreground md:text-xl">
                     What are we working on?
                   </h2>
                 </EmptyState>
@@ -392,15 +370,15 @@ export function ThreadPane(props: ThreadPaneProps) {
           ) : (
             <>
               {thread.providerFailure && (
-                <Alert status="danger" className="rounded-xl">
+                <Alert status="danger" className="rounded-2xl">
                   <Alert.Indicator>
-                    <AlertTriangle className="size-4" />
+                    <CircleAlert className="size-5" />
                   </Alert.Indicator>
                   <Alert.Content>
-                    <Alert.Title className="text-xs font-semibold">
+                    <Alert.Title className="text-sm font-semibold">
                       Workers AI issue ({thread.providerFailure.code})
                     </Alert.Title>
-                    <Alert.Description className="text-xs">
+                    <Alert.Description className="text-sm">
                       {thread.providerFailure.message}
                     </Alert.Description>
                   </Alert.Content>
@@ -408,15 +386,15 @@ export function ThreadPane(props: ThreadPaneProps) {
               )}
 
               {thread.executionFailure && !thread.executionFailure.recovered && (
-                <Alert status="warning" className="rounded-xl">
+                <Alert status="warning" className="rounded-2xl">
                   <Alert.Indicator>
-                    <AlertTriangle className="size-4" />
+                    <CircleAlert className="size-5" />
                   </Alert.Indicator>
                   <Alert.Content>
-                    <Alert.Title className="text-xs font-semibold">
+                    <Alert.Title className="text-sm font-semibold">
                       Execution interrupted ({thread.executionFailure.code})
                     </Alert.Title>
-                    <Alert.Description className="text-xs">
+                    <Alert.Description className="text-sm">
                       {thread.executionFailure.message}
                     </Alert.Description>
                   </Alert.Content>
@@ -447,14 +425,12 @@ export function ThreadPane(props: ThreadPaneProps) {
                               href={resolveResourceDestinationUrl(res, thread.id)}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 bg-surface px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-default/60"
+                              className="inline-flex min-h-10 max-w-full items-center gap-2 rounded-xl border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-default/60 md:min-h-8 md:text-xs"
                             >
                               <ResourceTypeIcon type={res.type} />
-                              <span>{res.displayName}</span>
-                              <Chip size="sm" variant="soft" className="h-4 px-1.5 text-[10px] font-medium">
-                                {res.state}
-                              </Chip>
-                              <ExternalLink className="size-2.5 text-muted" />
+                              <span className="truncate">{res.displayName}</span>
+                              <ResourceStateGlyph resource={res} />
+                              <ArrowUpRight aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
                             </a>
                           ))}
                         </>
@@ -484,10 +460,10 @@ export function ThreadPane(props: ThreadPaneProps) {
                               href={resolveResourceDestinationUrl(linkedRes, thread.id)}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent-soft"
+                              aria-label={`Open ${linkedRes.displayName}`}
+                              className="inline-flex size-11 items-center justify-center rounded-xl text-muted transition-colors hover:bg-default hover:text-foreground md:size-8"
                             >
-                              <span>Open</span>
-                              <ExternalLink className="size-2.5" />
+                              <ArrowUpRight className="size-5 md:size-4" />
                             </a>
                           ) : undefined
                         }
@@ -512,13 +488,15 @@ export function ThreadPane(props: ThreadPaneProps) {
 
               {thread.queuedCommands.length > 0 && (
                 <Card variant="secondary" className="border border-border/80">
-                  <Card.Content className="px-3 py-2 text-xs text-muted space-y-0.5">
-                    <div className="font-medium text-foreground">
-                      Queued ({thread.queuedCommands.length})
+                  <Card.Content className="space-y-1.5 px-4 py-3 text-sm text-muted">
+                    <div className="flex items-center gap-2 font-medium text-foreground">
+                      <ListPlus className="size-4 text-muted" />
+                      <span>Queued</span>
+                      <span className="tabular-nums text-muted">{thread.queuedCommands.length}</span>
                     </div>
                     {thread.queuedCommands.map((cmd) => (
                       <div key={cmd.id} className="truncate">
-                        • {cmd.text}
+                        {cmd.text}
                       </div>
                     ))}
                   </Card.Content>
@@ -529,15 +507,15 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </ScrollShadow>
 
-      {/* HeroUI Surface + TextArea Floating Composer (no dropdowns or file pickers — use @model:, @effort:, @repo:, @file:, @emulator:) */}
-      <div className="shrink-0 bg-background px-4 pt-2 pb-[max(0.875rem,env(safe-area-inset-bottom))]">
+      {/* Composer — type @ for @model:, @effort:, @repo:, @file:, @emulator: */}
+      <div className="shrink-0 bg-background px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6">
         <div className="relative mx-auto w-full max-w-3xl">
           {mentionSuggestions.length > 0 && (
             <Surface
               variant="default"
               role="listbox"
               aria-label="Resource mention suggestions"
-              className="absolute right-0 bottom-full left-0 z-30 mb-1.5 overflow-hidden rounded-xl border border-border p-1 shadow-lg"
+              className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-[40dvh] overflow-y-auto md:max-h-72 rounded-2xl border border-border p-1.5 shadow-lg"
             >
               {mentionSuggestions.map((item, idx) => {
                 const selected = idx === mentionIndex;
@@ -552,19 +530,17 @@ export function ThreadPane(props: ThreadPaneProps) {
                       applyMentionSuggestion(item);
                     }}
                     onMouseEnter={() => setMentionIndex(idx)}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                      selected
-                        ? "bg-default/90 text-foreground"
-                        : "text-foreground/85 hover:bg-default/50"
+                    className={`flex min-h-11 w-full items-center justify-between gap-3 rounded-xl px-3 text-left transition-colors md:min-h-9 ${
+                      selected ? "bg-default text-foreground" : "text-foreground/85 hover:bg-default/60"
                     }`}
                   >
-                    <span className="inline-flex min-w-0 items-center gap-2">
+                    <span className="inline-flex min-w-0 items-center gap-2.5">
                       <MentionKindIcon kind={item.kind} />
-                      <span className="truncate font-mono text-[11px] font-medium">
+                      <span className="truncate font-mono text-sm font-medium md:text-xs">
                         {item.label}
                       </span>
                     </span>
-                    <span className="shrink-0 text-[11px] text-muted">{item.detail}</span>
+                    <span className="hidden shrink-0 text-xs text-muted sm:inline">{item.detail}</span>
                   </button>
                 );
               })}
@@ -573,7 +549,7 @@ export function ThreadPane(props: ThreadPaneProps) {
 
           <Surface
             variant="default"
-            className="rounded-2xl border border-border px-3.5 py-2.5 shadow-sm transition-colors focus-within:border-accent/60"
+            className="rounded-3xl border border-border px-4 pt-3 pb-2 shadow-sm transition-colors focus-within:border-foreground/40"
           >
             <TextArea
               ref={textareaRef}
@@ -581,9 +557,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               fullWidth
               variant="secondary"
               placeholder={
-                activeRun
-                  ? "Steer or queue — type @model:, @effort:high, @repo:, @file:, @emulator:…"
-                  : "Message — type @model:, @effort:high, @repo:, @file:, or @emulator:…"
+                activeRun ? "Steer or queue — @ to add a resource" : "Message — @ to add a resource"
               }
               value={props.draft}
               onChange={(e) => {
@@ -629,77 +603,76 @@ export function ThreadPane(props: ThreadPaneProps) {
                   }
                 }
               }}
-              rows={2}
-              className="resize-none border-0 bg-transparent p-0 text-sm leading-relaxed text-foreground shadow-none placeholder:text-muted/80 outline-none focus:ring-0 focus-visible:outline-none"
+              rows={1}
+              className="resize-none border-0 bg-transparent p-0 text-base leading-relaxed text-foreground shadow-none outline-none placeholder:text-muted focus:ring-0 focus-visible:outline-none md:text-sm"
             />
 
-            <div className="mt-2 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-wrap items-center gap-1">
-                {parsedMentions.mentions.length > 0 ? (
-                  parsedMentions.mentions.map((m, idx) => (
-                    <Chip
+            <div className="mt-1 flex items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1">
+                <IconButton
+                  label="Add mention"
+                  icon={AtSign}
+                  tooltip="Mention a resource, model, or effort"
+                  onPress={insertMentionTrigger}
+                />
+                <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+                  {parsedMentions.mentions.map((m, idx) => (
+                    <span
                       key={`${m.raw}-${idx}`}
-                      size="sm"
-                      variant="soft"
-                      color={m.kind === "model" ? "accent" : "default"}
-                      className="h-5 px-1.5 font-mono text-[10px] font-medium inline-flex items-center gap-1"
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-default px-2.5 font-mono text-xs text-foreground"
                     >
                       <MentionKindIcon kind={m.kind} />
                       <span>{m.raw}</span>
-                    </Chip>
-                  ))
-                ) : (
-                  <span className="truncate font-mono text-[10px] text-muted/75">
-                    @model:deepseek-v4-flash · @effort:high · @repo: · @file: · @emulator:
-                  </span>
-                )}
+                    </span>
+                  ))}
+                </div>
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
                 {activeRun ? (
                   <>
                     <Button
-                      size="sm"
+                      size="lg"
                       variant="secondary"
                       isDisabled={!props.draft.trim() || props.sending}
                       onPress={() => props.onSendMessage("steer")}
-                      className="h-7 rounded-full px-2.5 text-xs inline-flex items-center gap-1 whitespace-nowrap"
+                      className="rounded-full px-4"
                     >
-                      <Send className="size-3 shrink-0" />
+                      <Send />
                       <span>Steer</span>
                     </Button>
                     <Button
-                      size="sm"
+                      size="lg"
                       variant="secondary"
                       isDisabled={!props.draft.trim() || props.sending}
                       onPress={() => props.onSendMessage("queue")}
-                      className="h-7 rounded-full px-2.5 text-xs inline-flex items-center gap-1 whitespace-nowrap"
+                      className="rounded-full px-4"
                     >
-                      <ListPlus className="size-3 shrink-0" />
+                      <ListPlus />
                       <span>Queue</span>
                     </Button>
                     <Button
-                      size="sm"
-                      variant="danger-soft"
+                      size="lg"
+                      variant="secondary"
+                      isIconOnly
                       aria-label="Stop active run"
                       onPress={props.onInterrupt}
-                      className="h-7 rounded-full px-2.5 text-xs inline-flex items-center gap-1 whitespace-nowrap"
+                      className="rounded-full"
                     >
-                      <Square className="size-3 shrink-0" />
-                      <span>Stop</span>
+                      <Square className="fill-current" />
                     </Button>
                   </>
                 ) : (
                   <Button
-                    size="sm"
+                    size="lg"
                     variant="primary"
+                    isIconOnly
                     aria-label="Send"
                     isDisabled={!props.draft.trim() || props.sending}
                     onPress={() => props.onSendMessage("send")}
-                    className="h-7.5 rounded-full px-3 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
+                    className="btn-solid rounded-full"
                   >
-                    <ArrowUp className="size-3.5 shrink-0" />
-                    <span>Send</span>
+                    <ArrowUp />
                   </Button>
                 )}
               </div>
@@ -708,22 +681,21 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </div>
 
-      {/* Manual settlement obligation acknowledgement modal */}
+      {/* Manual settlement: acknowledge each open obligation */}
       <Modal isOpen={settleModalOpen} onOpenChange={setSettleModalOpen}>
         <Modal.Backdrop>
           <Modal.Container>
             <Modal.Dialog className="max-w-md">
               <Modal.Header>
-                <Modal.Heading>Settle thread with open obligations</Modal.Heading>
+                <Modal.Heading className="text-lg md:text-base">Settle with open obligations</Modal.Heading>
               </Modal.Header>
               <Modal.Body className="space-y-3">
-                <p className="text-xs leading-relaxed text-muted">
-                  Threads normally settle automatically once all required resources and checks
-                  resolve. Acknowledge each remaining obligation below to settle manually (the
-                  thread will automatically reactivate if a resource reopens).
+                <p className="text-sm leading-relaxed text-muted">
+                  Acknowledge each obligation to settle manually. The thread reactivates if a
+                  resource reopens.
                 </p>
                 <Separator />
-                <div className="space-y-2">
+                <div className="space-y-3">
                   {unresolved.map((ob) => {
                     const checked = acknowledged.includes(ob.id);
                     return (
@@ -740,7 +712,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                           <Checkbox.Indicator />
                         </Checkbox.Control>
                         <Checkbox.Content>
-                          <span className="text-xs">{ob.label}</span>
+                          <span className="text-base md:text-sm">{ob.label}</span>
                         </Checkbox.Content>
                       </Checkbox>
                     );
@@ -748,19 +720,20 @@ export function ThreadPane(props: ThreadPaneProps) {
                 </div>
               </Modal.Body>
               <Modal.Footer>
-                <Button size="sm" variant="ghost" onPress={() => setSettleModalOpen(false)}>
+                <Button size="lg" variant="ghost" onPress={() => setSettleModalOpen(false)}>
                   Cancel
                 </Button>
                 <Button
-                  size="sm"
+                  size="lg"
                   variant="primary"
                   isDisabled={acknowledged.length < unresolved.length}
                   onPress={() => {
                     props.onSettle(acknowledged);
                     setSettleModalOpen(false);
                   }}
+                  className="btn-solid"
                 >
-                  Confirm settle
+                  Settle
                 </Button>
               </Modal.Footer>
             </Modal.Dialog>
@@ -774,72 +747,21 @@ export function ThreadPane(props: ThreadPaneProps) {
 function MentionKindIcon({ kind }: { kind: MentionKind }) {
   switch (kind) {
     case "model":
-      return <Cpu className="size-3 shrink-0 text-accent" />;
+      return <Cpu aria-hidden="true" className="size-4 shrink-0 text-muted" />;
     case "effort":
-      return <Zap className="size-3 shrink-0 text-muted" />;
+      return <Gauge aria-hidden="true" className="size-4 shrink-0 text-muted" />;
     case "repo":
-      return <FolderGit2 className="size-3 shrink-0 text-muted" />;
+      return <ResourceTypeIcon type="github_repo" />;
     case "pr":
-      return <GitPullRequest className="size-3 shrink-0 text-accent" />;
+      return <ResourceTypeIcon type="github_pr" />;
     case "issue":
-      return <CircleDot className="size-3 shrink-0 text-success" />;
+      return <ResourceTypeIcon type="github_issue" />;
     case "file":
-      return <FileText className="size-3 shrink-0 text-muted" />;
+      return <ResourceTypeIcon type="artifact" />;
     case "emulator":
     case "service":
-      return <Server className="size-3 shrink-0 text-success" />;
+      return <ResourceTypeIcon type="mockingbird_fleet" />;
     case "url":
-      return <Link2 className="size-3 shrink-0 text-muted" />;
-  }
-}
-
-function LifecycleStatusPill({ section }: { section: ThreadSection }) {
-  const needsAttention = section === "attention";
-  const label = {
-    attention: "Attention",
-    working: "Working",
-    snoozed: "Snoozed",
-    settled: "Settled",
-  }[section];
-
-  return (
-    <Chip
-      size="sm"
-      variant="soft"
-      color={needsAttention ? "accent" : "default"}
-      className="h-5 shrink-0 px-2 text-[11px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
-    >
-      {section === "working" ? (
-        <Spinner size="sm" className="size-2.5" />
-      ) : (
-        <span className={`size-1.5 rounded-full ${needsAttention ? "bg-accent" : "bg-muted/70"}`} />
-      )}
-      <span>{label}</span>
-    </Chip>
-  );
-}
-
-export function ResourceTypeIcon({ type }: { type: ResourceAssociation["type"] }) {
-  switch (type) {
-    case "preview":
-      return <Globe className="size-3.5 text-accent" />;
-    case "mockingbird_fleet":
-      return <Server className="size-3.5 text-success" />;
-    case "github_pr":
-      return <GitPullRequest className="size-3.5 text-accent" />;
-    case "github_issue":
-      return <CircleDot className="size-3.5 text-success" />;
-    case "github_repo":
-    case "github_branch":
-      return <FolderGit2 className="size-3.5 text-muted" />;
-    case "artifact":
-      return <FileText className="size-3.5 text-muted" />;
-    case "url":
-      return <Link2 className="size-3.5 text-muted" />;
-    case "sandbox":
-    case "agent_session":
-      return <Terminal className="size-3.5 text-muted" />;
-    default:
-      return <Layers className="size-3.5 text-muted" />;
+      return <ResourceTypeIcon type="url" />;
   }
 }

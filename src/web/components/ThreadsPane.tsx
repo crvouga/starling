@@ -1,18 +1,10 @@
 import { useState } from "react";
-import { Button, Chip, ScrollShadow, Separator, Spinner, Tooltip } from "@heroui/react";
-import {
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  CircleDot,
-  Clock,
-  Loader2,
-  Plus,
-  X,
-} from "lucide-react";
+import { Chip, ScrollShadow, Separator } from "@heroui/react";
+import { ChevronDown, ChevronLeft, ChevronRight, SquarePen } from "lucide-react";
 import type { ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
+import { IconButton, SectionIcon } from "../ui/icons.tsx";
 
 interface ThreadsPaneProps {
   readonly threads: ThreadsBySectionResult;
@@ -56,82 +48,66 @@ export function ThreadsPane(props: ThreadsPaneProps) {
   return (
     <aside
       aria-label="Threads"
-      className="flex h-full w-full flex-col bg-surface text-foreground select-none"
+      className="safe-top flex h-full w-full flex-col bg-surface text-foreground select-none"
     >
-      {/* Aligned Sub-Header (h-10, exact same level as Thread & Resources headers) */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+      <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 pr-2 pl-4 md:h-12">
+        <div className="flex min-w-0 items-baseline gap-2">
+          <span className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
             Threads
           </span>
-          <Chip size="sm" variant="soft" className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums">
-            {props.threads.total}
-          </Chip>
+          <span className="text-sm tabular-nums text-muted md:text-xs">{props.threads.total}</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
-          <Tooltip>
-            <Button
-              size="sm"
-              variant="ghost"
-              isIconOnly
-              aria-label="New thread"
-              onPress={props.onCreateThread}
-              className="size-7 rounded-md text-muted hover:text-foreground"
-            >
-              <Plus className="size-3.5" />
-            </Button>
-            <Tooltip.Content>New thread (⌘⇧N)</Tooltip.Content>
-          </Tooltip>
-          <Button
-            size="sm"
-            variant="ghost"
-            isIconOnly
-            aria-label="Close threads pane"
-            onPress={props.onClose}
-            className="size-7 rounded-md text-muted hover:text-foreground"
-          >
-            <X className="size-4" />
-          </Button>
+        <div className="flex shrink-0 items-center">
+          <IconButton
+            label="New thread"
+            icon={SquarePen}
+            tooltip="New thread (⌘⇧N)"
+            onPress={props.onCreateThread}
+          />
+          <IconButton label="Close threads pane" icon={ChevronLeft} onPress={props.onClose} />
         </div>
       </div>
 
-      {/* Pure Threads Navigation: Attention (only colored section — blue) on top, Working/Snoozed/Settled neutral & collapsed at bottom */}
+      {/* Attention (the only colored section) on top; Working/Snoozed/Settled neutral & collapsed at the bottom */}
       <nav aria-label="Thread sections" className="flex min-h-0 flex-1 flex-col">
-        {/* Upper scrollable area: Attention only */}
         <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-          <section aria-label={ATTENTION_SECTION.label} className="space-y-0.5">
+          <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
             <button
               type="button"
               onClick={() => toggleSection("attention")}
               aria-expanded={!attentionCollapsed}
-              className="flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-foreground/90 transition-colors hover:bg-default/50"
+              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
             >
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                <CircleDot className="size-3.5 shrink-0 text-accent" />
-                <span className="truncate">{ATTENTION_SECTION.label}</span>
+              <span className="inline-flex min-w-0 items-center gap-2.5">
+                <SectionIcon section="attention" className="size-5 md:size-4" />
+                <span className="truncate text-base font-semibold text-foreground md:text-sm">
+                  {ATTENTION_SECTION.label}
+                </span>
               </span>
-              <span className="inline-flex shrink-0 items-center gap-1">
-                <Chip
-                  size="sm"
-                  variant="soft"
-                  color="accent"
-                  className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums"
-                >
-                  {attentionItems.length}
-                </Chip>
+              <span className="inline-flex shrink-0 items-center gap-2">
+                {attentionItems.length > 0 && (
+                  <Chip
+                    size="sm"
+                    variant="soft"
+                    color="accent"
+                    className="h-5 min-w-5 justify-center px-1.5 text-xs font-semibold tabular-nums"
+                  >
+                    {attentionItems.length}
+                  </Chip>
+                )}
                 {attentionCollapsed ? (
-                  <ChevronRight className="size-3 shrink-0 text-muted" />
+                  <ChevronRight className="size-4 shrink-0 text-muted" />
                 ) : (
-                  <ChevronDown className="size-3 shrink-0 text-muted" />
+                  <ChevronDown className="size-4 shrink-0 text-muted" />
                 )}
               </span>
             </button>
 
             {!attentionCollapsed && (
-              <div className="space-y-0.5 pt-0.5">
+              <div className="space-y-0.5">
                 {attentionItems.length === 0 ? (
-                  <p className="px-2.5 py-1.5 text-[11px] text-muted/80">
+                  <p className="px-3 py-2 text-sm text-muted md:text-xs">
                     {ATTENTION_SECTION.emptyText}
                   </p>
                 ) : (
@@ -150,9 +126,9 @@ export function ThreadsPane(props: ThreadsPaneProps) {
           </section>
         </ScrollShadow>
 
-        {/* Bottom-anchored strictly neutral dock: Working, Snoozed, Settled (all collapsed by default) */}
+        {/* Bottom-anchored strictly neutral dock */}
         <Separator />
-        <div className="shrink-0 space-y-0.5 px-2 py-1.5">
+        <div className="safe-bottom shrink-0 space-y-0.5 px-2 py-2">
           {NEUTRAL_DOCK_SECTIONS.map((section) => {
             const items = props.threads[section.key];
             const isCollapsed = collapsed[section.key];
@@ -163,26 +139,26 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                   type="button"
                   onClick={() => toggleSection(section.key)}
                   aria-expanded={!isCollapsed}
-                  className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs font-medium text-muted transition-colors hover:bg-default/50 hover:text-foreground"
+                  className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <NeutralSectionIcon section={section.key} />
+                  <span className="inline-flex min-w-0 items-center gap-2.5">
+                    <SectionIcon section={section.key} className="size-5 md:size-4" />
                     <span className="truncate">{section.label}</span>
                   </span>
-                  <span className="inline-flex shrink-0 items-center gap-1 tabular-nums text-[11px] text-muted">
-                    <span>{items.length}</span>
+                  <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                    <span className="text-sm md:text-xs">{items.length}</span>
                     {isCollapsed ? (
-                      <ChevronRight className="size-3.5 opacity-70" />
+                      <ChevronRight className="size-4 shrink-0 opacity-70" />
                     ) : (
-                      <ChevronDown className="size-3.5 opacity-70" />
+                      <ChevronDown className="size-4 shrink-0 opacity-70" />
                     )}
                   </span>
                 </button>
 
                 {!isCollapsed && (
-                  <div className="mt-0.5 max-h-40 space-y-0.5 overflow-y-auto pb-1">
+                  <div className="mt-0.5 max-h-48 space-y-0.5 overflow-y-auto pb-1">
                     {items.length === 0 ? (
-                      <p className="px-2.5 py-1 text-[11px] text-muted/80">{section.emptyText}</p>
+                      <p className="px-3 py-2 text-sm text-muted md:text-xs">{section.emptyText}</p>
                     ) : (
                       items.map((thread) => (
                         <ThreadRow
@@ -222,49 +198,36 @@ function ThreadRow(props: {
       type="button"
       onClick={props.onSelect}
       aria-current={selected ? "page" : undefined}
-      className={`group w-full rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+      className={`group w-full rounded-xl px-3 py-2.5 text-left transition-colors md:py-2 ${
         selected
-          ? "bg-default/90 text-foreground"
-          : "text-foreground/85 hover:bg-default/50 hover:text-foreground"
+          ? "bg-default text-foreground"
+          : "text-foreground/85 hover:bg-default/60 hover:text-foreground"
       }`}
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-3">
         <span
-          className={`truncate text-[13px] leading-snug ${
+          className={`truncate text-base leading-snug md:text-sm ${
             selected || colored ? "font-semibold text-foreground" : "font-normal text-foreground/85"
           }`}
         >
           {thread.title}
         </span>
-        <span className="shrink-0 tabular-nums text-[11px] text-muted">
+        <span className="shrink-0 tabular-nums text-sm text-muted md:text-xs">
           {formatRelativeTime(thread.updatedAtMs)}
         </span>
       </div>
       <div className="mt-0.5 flex items-center justify-between gap-2">
-        <span className="truncate text-[11px] text-muted">{secondaryText}</span>
+        <span className="truncate text-sm text-muted md:text-xs">{secondaryText}</span>
         {colored && thread.hasPendingApproval ? (
-          <Chip size="sm" variant="soft" color="accent" className="h-4 shrink-0 px-1.5 text-[10px] font-medium">
+          <Chip size="sm" variant="soft" color="accent" className="h-5 shrink-0 px-2 text-xs font-medium">
             Approve
           </Chip>
         ) : !colored && thread.hasActiveAgent ? (
-          <Spinner size="sm" className="size-3 shrink-0" />
+          <SectionIcon section="working" className="size-4" />
         ) : null}
       </div>
     </button>
   );
-}
-
-function NeutralSectionIcon({ section }: { section: ThreadSection }) {
-  switch (section) {
-    case "working":
-      return <Loader2 className="size-3.5 text-muted" />;
-    case "snoozed":
-      return <Clock className="size-3.5 text-muted" />;
-    case "settled":
-      return <CheckCircle2 className="size-3.5 text-muted" />;
-    case "attention":
-      return <CircleDot className="size-3.5 text-muted" />;
-  }
 }
 
 function formatRelativeTime(timestampMs: number): string {

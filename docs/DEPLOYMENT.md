@@ -42,7 +42,7 @@ Create GitHub Environments `production` and `staging` (secrets/vars below may be
 
 | Name | Kind | Purpose |
 | --- | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | secret | Deploy + provisioning token (1.1). Deploy is skipped cleanly when unset. |
+| `CLOUDFLARE_API_TOKEN` | secret | Deploy + provisioning token (1.1). `main.yml` fails the run (it never silently skips) when this, `CLOUDFLARE_ACCOUNT_ID`, `CLERK_SECRET_KEY` or `VITE_CLERK_PUBLISHABLE_KEY` is missing. |
 | `CLOUDFLARE_ACCOUNT_ID` | secret or var | Target account. |
 | `MACHINES_CF_API_TOKEN` | secret | Worker-only Tunnel + DNS token (1.1). Synced to the Worker. |
 | `CLERK_SECRET_KEY`, `CLERK_JWT_KEY` | secrets | Clerk backend API and networkless JWT verification. Synced to the Worker. |
@@ -61,6 +61,12 @@ The runtime image (`RUNTIME_IMAGE_REF`) is produced by `main.yml` and injected w
 Nothing else is required: the first `main.yml` run creates the R2 bucket, the Access service token and Access application, syncs secrets, applies Durable Object migrations, and deploys.
 
 ---
+
+### 1.4 Registrar delegation (required once)
+
+Worker routes only receive traffic when the registrar delegates `starling.codes` to Cloudflare. `main.yml` runs [`scripts/ensure-dns.ts`](../scripts/ensure-dns.ts) after `wrangler deploy`: it finds (or creates) the Cloudflare zone, ensures proxied placeholder records for the control-plane host and the preview wildcard (replacing stale registrar parking records), and **fails with the exact nameservers to set** while delegation is missing. Set those nameservers at the registrar, then re-run the workflow. The API token needs Zone:Read and DNS:Edit (Zone:Edit only if the zone must be created).
+
+Until delegation propagates, the Worker is reachable at its `workers.dev` URL. `ADDITIONAL_APP_ORIGINS` in `wrangler.jsonc` lists that origin so Clerk tokens and CSRF checks are accepted there too (comma-separated, `https://` only).
 
 ## 2. What the pipeline creates and manages
 
@@ -122,14 +128,17 @@ npx wrangler deploy --env staging \
 
 ## 5. Smoke test
 
-`main.yml` retries `GET /healthz` (expects `"ok":true`) for about a minute. Further manual checks (adjust origin for staging):
+`main.yml` retries `GET /healthz` (expects `"service":"starling"` and `"authMode":"clerk"`) for about two minutes, then checks the gates below. Run the same checks by hand (adjust the origin for staging):
 
 ```bash
 BASE_URL="https://starling.codes"
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 curl -fsS -D - "${BASE_URL}/healthz"
-test "$(curl -s -o /dev/null -w '%{http_code}' "${BASE_URL}/api/sync/snapshot")" = "401"
-test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE_URL}/auth/local")" = "403"
-test "$(curl -s -o /dev/null -w '%{http_code}' "${BASE_URL}/enroll/ste_bogus.bogus")" = "404"
+test "$(status "${BASE_URL}/api/sync/user/snapshot")" = "401"          # sync requires Clerk auth
+case "$(status -X POST "${BASE_URL}/auth/local")" in 403|404|405) ;; *) false;; esac   # no local dev login
+test "$(status "${BASE_URL}/enroll/ste_bogus.bogus")" = "404"            # bad enrollment tokens look identical
+test "$(status -X POST -H 'x-github-delivery: smoke-1' -H 'x-github-event: ping' -d '{}' "${BASE_URL}/webhooks/github")" = "401"
+test "$(status "${BASE_URL}/")" = "200"
 ```
 
 ## 6. Rollback

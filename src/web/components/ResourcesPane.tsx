@@ -1,34 +1,20 @@
 import { useMemo, useState } from "react";
+import { Chip, Dropdown, ScrollShadow, Separator, Surface } from "@heroui/react";
 import {
-  Button,
-  Chip,
-  Dropdown,
-  ScrollShadow,
-  Separator,
-  Surface,
-} from "@heroui/react";
-import {
-  CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
-  CircleDot,
+  ChevronUp,
+  CircleAlert,
+  CircleCheck,
   ExternalLink,
-  FileText,
-  FolderGit2,
   GitMerge,
-  GitPullRequest,
-  Globe,
-  Link2,
-  Loader2,
   Moon,
   MoreHorizontal,
   Plus,
-  Server,
   ShieldCheck,
   Terminal,
   Trash2,
-  X,
-  XCircle,
 } from "lucide-react";
 import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
 import {
@@ -40,7 +26,14 @@ import {
 } from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { api, type SimulateWebhookParams } from "../api.ts";
-import { ResourceTypeIcon } from "./ThreadPane.tsx";
+import {
+  humanizeState,
+  ICON_BUTTON_CLASS,
+  IconButton,
+  ResourceStateGlyph,
+  ResourceTypeIcon,
+  SectionIcon,
+} from "../ui/icons.tsx";
 
 interface ResourcesPaneProps {
   readonly thread: ThreadSnapshot | null;
@@ -163,10 +156,16 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       {items.map((resource) => {
         const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
         const isSignedPreview = resource.type === "preview" && !resource.url && Boolean(resource.metadata.port);
+        const subtitle = [
+          humanizeState(resource.state),
+          colored && resource.role === "blocking" ? "Required" : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
         return (
           <li
             key={resource.id}
-            className="group flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors hover:bg-default/50"
+            className="group flex items-center gap-1 rounded-xl pr-1 pl-3 transition-colors hover:bg-default/60"
           >
             <a
               href={href}
@@ -180,39 +179,29 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                     }
                   : undefined
               }
-              className="flex min-w-0 flex-1 items-center gap-2 text-left"
+              className="flex min-h-14 min-w-0 flex-1 items-center gap-3 py-2 text-left md:min-h-12"
             >
-              <span className="shrink-0">
-                <ResourceTypeIcon type={resource.type} />
-              </span>
+              <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
               <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1.5">
-                  <span
-                    className={`truncate text-xs ${
-                      colored ? "font-semibold text-foreground" : "font-medium text-foreground/85"
-                    }`}
-                  >
-                    {resource.displayName}
-                  </span>
-                  <ExternalLink className="size-2.5 shrink-0 text-muted opacity-0 transition-opacity group-hover:opacity-100" />
+                <span
+                  className={`block truncate text-base leading-snug md:text-sm ${
+                    colored ? "font-semibold text-foreground" : "font-medium text-foreground/85"
+                  }`}
+                >
+                  {resource.displayName}
                 </span>
-                <span className="flex items-center gap-1.5 text-[10px] text-muted">
-                  <span className="truncate">{resource.subtitle}</span>
-                  {colored && resource.role === "blocking" && (
-                    <span className="shrink-0 font-medium text-accent">· required</span>
-                  )}
-                </span>
+                <span className="block truncate text-sm text-muted md:text-xs">{subtitle}</span>
               </span>
-              <ResourceStatusChip resource={resource} colored={colored} />
+              <ResourceStateGlyph resource={resource} />
             </a>
 
             <Dropdown>
               <Dropdown.Trigger
                 aria-label={`Actions for ${resource.displayName}`}
                 isDisabled={busy}
-                className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted opacity-70 transition-opacity hover:bg-default hover:text-foreground group-hover:opacity-100"
+                className={ICON_BUTTON_CLASS}
               >
-                <MoreHorizontal className="size-3.5" />
+                <MoreHorizontal />
               </Dropdown.Trigger>
               <Dropdown.Popover>
                 <Dropdown.Menu
@@ -287,36 +276,22 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   }}
                 >
                   <Dropdown.Item id="open">
-                    <span className="inline-flex items-center gap-2 text-xs">
-                      <ExternalLink className="size-3.5 text-muted" />
-                      <span>Open in new tab</span>
-                    </span>
+                    <MenuLabel icon={<ExternalLink />}>Open in new tab</MenuLabel>
                   </Dropdown.Item>
                   <Dropdown.Item id="toggle_role">
-                    <span className="inline-flex items-center gap-2 text-xs">
-                      <ShieldCheck className="size-3.5 text-muted" />
-                      <span>
-                        {resource.role === "blocking"
-                          ? "Make informational"
-                          : "Require for settlement"}
-                      </span>
-                    </span>
+                    <MenuLabel icon={<ShieldCheck />}>
+                      {resource.role === "blocking" ? "Make informational" : "Require for settlement"}
+                    </MenuLabel>
                   </Dropdown.Item>
                   {resource.resolution === "failed" && (
                     <Dropdown.Item id="fix_ci">
-                      <span className="inline-flex items-center gap-2 text-xs">
-                        <Terminal className="size-3.5 text-accent" />
-                        <span>Ask agent to fix</span>
-                      </span>
+                      <MenuLabel icon={<Terminal />}>Ask agent to fix</MenuLabel>
                     </Dropdown.Item>
                   )}
                   {(resource.type === "sandbox" ||
                     resource.availableActions.some((a) => a.kind === "sleep_sandbox")) && (
                     <Dropdown.Item id="sleep_sandbox">
-                      <span className="inline-flex items-center gap-2 text-xs">
-                        <Moon className="size-3.5 text-muted" />
-                        <span>Checkpoint &amp; sleep</span>
-                      </span>
+                      <MenuLabel icon={<Moon />}>Checkpoint &amp; sleep</MenuLabel>
                     </Dropdown.Item>
                   )}
                   {props.emulatorMode &&
@@ -326,30 +301,18 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                     resource.metadata.number && (
                       <>
                         <Dropdown.Item id="sim_ci_fail">
-                          <span className="inline-flex items-center gap-2 text-xs">
-                            <XCircle className="size-3.5 text-danger" />
-                            <span>Simulate CI Fail</span>
-                          </span>
+                          <MenuLabel icon={<CircleAlert />}>Simulate CI Fail</MenuLabel>
                         </Dropdown.Item>
                         <Dropdown.Item id="sim_ci_pass">
-                          <span className="inline-flex items-center gap-2 text-xs">
-                            <CheckCircle2 className="size-3.5 text-success" />
-                            <span>Simulate CI Pass</span>
-                          </span>
+                          <MenuLabel icon={<CircleCheck />}>Simulate CI Pass</MenuLabel>
                         </Dropdown.Item>
                         <Dropdown.Item id="sim_merge">
-                          <span className="inline-flex items-center gap-2 text-xs">
-                            <GitMerge className="size-3.5 text-accent" />
-                            <span>Merge PR (webhook)</span>
-                          </span>
+                          <MenuLabel icon={<GitMerge />}>Merge PR (webhook)</MenuLabel>
                         </Dropdown.Item>
                       </>
                     )}
                   <Dropdown.Item id="remove" variant="danger">
-                    <span className="inline-flex items-center gap-2 text-xs">
-                      <Trash2 className="size-3.5" />
-                      <span>Remove from thread</span>
-                    </span>
+                    <MenuLabel icon={<Trash2 />}>Remove from thread</MenuLabel>
                   </Dropdown.Item>
                 </Dropdown.Menu>
               </Dropdown.Popover>
@@ -366,26 +329,20 @@ export function ResourcesPane(props: ResourcesPaneProps) {
   return (
     <aside
       aria-label="Resources"
-      className="flex h-full w-full flex-col bg-surface text-foreground select-none"
+      className="safe-top flex h-full w-full flex-col bg-surface text-foreground select-none"
     >
-      {/* Aligned h-10 Sub-Header (exact same level as Threads & Thread headers) */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+      <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 pr-2 pl-4 md:h-12">
+        <div className="flex min-w-0 items-baseline gap-2">
+          <span className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
             Resources
           </span>
-          <Chip size="sm" variant="soft" className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums">
-            {resources.length}
-          </Chip>
+          <span className="text-sm tabular-nums text-muted md:text-xs">{resources.length}</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center">
           <Dropdown>
-            <Dropdown.Trigger
-              aria-label="Add resource"
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-default/70 hover:text-foreground"
-            >
-              <Plus className="size-3.5" />
+            <Dropdown.Trigger aria-label="Add resource" className={ICON_BUTTON_CLASS}>
+              <Plus />
             </Dropdown.Trigger>
             <Dropdown.Popover>
               <Dropdown.Menu
@@ -401,138 +358,81 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   }
                 }}
               >
-                <Dropdown.Item id="mention:@repo:">
-                  <span className="inline-flex w-full items-center gap-2 text-xs">
-                    <FolderGit2 className="size-3.5 text-muted" />
-                    <span>Repository</span>
-                    <span className="ml-auto font-mono text-[10px] text-muted">@repo:</span>
-                  </span>
-                </Dropdown.Item>
-                <Dropdown.Item id="mention:@file:">
-                  <span className="inline-flex w-full items-center gap-2 text-xs">
-                    <FileText className="size-3.5 text-muted" />
-                    <span>File</span>
-                    <span className="ml-auto font-mono text-[10px] text-muted">@file:</span>
-                  </span>
-                </Dropdown.Item>
-                <Dropdown.Item id="mention:@pr:">
-                  <span className="inline-flex w-full items-center gap-2 text-xs">
-                    <GitPullRequest className="size-3.5 text-accent" />
-                    <span>Pull Request</span>
-                    <span className="ml-auto font-mono text-[10px] text-muted">@pr:</span>
-                  </span>
-                </Dropdown.Item>
-                <Dropdown.Item id="mention:@issue:">
-                  <span className="inline-flex w-full items-center gap-2 text-xs">
-                    <CircleDot className="size-3.5 text-success" />
-                    <span>Issue</span>
-                    <span className="ml-auto font-mono text-[10px] text-muted">@issue:</span>
-                  </span>
-                </Dropdown.Item>
-                <Dropdown.Item id="mention:@emulator:">
-                  <span className="inline-flex w-full items-center gap-2 text-xs">
-                    <Server className="size-3.5 text-success" />
-                    <span>Emulator</span>
-                    <span className="ml-auto font-mono text-[10px] text-muted">@emulator:</span>
-                  </span>
-                </Dropdown.Item>
-                <Dropdown.Item id="mention:@url:">
-                  <span className="inline-flex w-full items-center gap-2 text-xs">
-                    <Link2 className="size-3.5 text-muted" />
-                    <span>URL</span>
-                    <span className="ml-auto font-mono text-[10px] text-muted">@url:</span>
-                  </span>
-                </Dropdown.Item>
+                {ADD_RESOURCE_MENTIONS.map((item) => (
+                  <Dropdown.Item key={item.prefix} id={`mention:${item.prefix}`}>
+                    <MenuLabel icon={<ResourceTypeIcon type={item.type} />} hint={item.prefix}>
+                      {item.label}
+                    </MenuLabel>
+                  </Dropdown.Item>
+                ))}
                 <Dropdown.Item id="intent:start_preview">
-                  <span className="inline-flex items-center gap-2 text-xs">
-                    <Globe className="size-3.5 text-accent" />
-                    <span>Start Preview</span>
-                  </span>
+                  <MenuLabel icon={<ResourceTypeIcon type="preview" />}>Start Preview</MenuLabel>
                 </Dropdown.Item>
                 <Dropdown.Item id="intent:add_service">
-                  <span className="inline-flex items-center gap-2 text-xs">
-                    <Server className="size-3.5 text-muted" />
-                    <span>Configure Emulator</span>
-                  </span>
+                  <MenuLabel icon={<ResourceTypeIcon type="mockingbird_fleet" />}>
+                    Configure Emulator
+                  </MenuLabel>
                 </Dropdown.Item>
                 <Dropdown.Item id="intent:add_script">
-                  <span className="inline-flex items-center gap-2 text-xs">
-                    <Terminal className="size-3.5 text-muted" />
-                    <span>Add Script</span>
-                  </span>
+                  <MenuLabel icon={<Terminal />}>Add Script</MenuLabel>
                 </Dropdown.Item>
               </Dropdown.Menu>
             </Dropdown.Popover>
           </Dropdown>
 
-          <Button
-            size="sm"
-            variant="ghost"
-            isIconOnly
-            aria-label="Close resources pane"
-            onPress={props.onClose}
-            className="size-7 rounded-md text-muted hover:text-foreground"
-          >
-            <X className="size-4" />
-          </Button>
+          <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />
         </div>
       </div>
 
       {notice && (
         <Surface
           variant="secondary"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-3 py-1.5 text-[11px] text-muted"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 py-1 pr-1 pl-4 text-sm text-muted md:text-xs"
         >
           <span className="truncate">{notice}</span>
-          <Button
-            size="sm"
-            variant="ghost"
-            isIconOnly
-            aria-label="Dismiss notice"
-            onPress={() => setNotice(null)}
-            className="size-5 min-w-5 shrink-0 text-muted hover:text-foreground"
-          >
-            <X className="size-3" />
-          </Button>
+          <IconButton label="Dismiss notice" icon={ChevronUp} onPress={() => setNotice(null)} />
         </Surface>
       )}
 
-      {/* Symmetric 3-Section Resource Navigation: Attention (blue, top) | Working & Settled (neutral, bottom dock) */}
+      {/* Attention (colored, top) | Working & Settled (neutral, bottom dock) */}
       <nav aria-label="Resource sections" className="flex min-h-0 flex-1 flex-col">
-        {/* Upper scrollable area: Attention only */}
         <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-          <section aria-label={ATTENTION_SECTION.label} className="space-y-0.5">
+          <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
             <button
               type="button"
               onClick={() => toggleSection("attention")}
               aria-expanded={!attentionCollapsed}
-              className="flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-foreground/90 transition-colors hover:bg-default/50"
+              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
             >
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                <CircleDot className="size-3.5 shrink-0 text-accent" />
-                <span className="truncate">{ATTENTION_SECTION.label}</span>
+              <span className="inline-flex min-w-0 items-center gap-2.5">
+                <SectionIcon section="attention" className="size-5 md:size-4" />
+                <span className="truncate text-base font-semibold text-foreground md:text-sm">
+                  {ATTENTION_SECTION.label}
+                </span>
               </span>
-              <span className="inline-flex shrink-0 items-center gap-1">
-                <Chip
-                  size="sm"
-                  variant="soft"
-                  color="accent"
-                  className="h-4 min-w-4 px-1.5 text-[10px] font-semibold tabular-nums"
-                >
-                  {attentionItems.length}
-                </Chip>
+              <span className="inline-flex shrink-0 items-center gap-2">
+                {attentionItems.length > 0 && (
+                  <Chip
+                    size="sm"
+                    variant="soft"
+                    color="accent"
+                    className="h-5 min-w-5 justify-center px-1.5 text-xs font-semibold tabular-nums"
+                  >
+                    {attentionItems.length}
+                  </Chip>
+                )}
                 {attentionCollapsed ? (
-                  <ChevronRight className="size-3 shrink-0 text-muted" />
+                  <ChevronRight className="size-4 shrink-0 text-muted" />
                 ) : (
-                  <ChevronDown className="size-3 shrink-0 text-muted" />
+                  <ChevronDown className="size-4 shrink-0 text-muted" />
                 )}
               </span>
             </button>
 
             {!attentionCollapsed && (
-              <div className="space-y-0.5 pt-0.5">
+              <div className="space-y-0.5">
                 {attentionItems.length === 0 ? (
-                  <p className="px-2.5 py-1.5 text-[11px] text-muted/80">
+                  <p className="px-3 py-2 text-sm text-muted md:text-xs">
                     {ATTENTION_SECTION.emptyText}
                   </p>
                 ) : (
@@ -545,7 +445,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
 
         {/* Bottom-anchored strictly neutral dock: Working & Settled (collapsed by default) */}
         <Separator />
-        <div className="shrink-0 space-y-0.5 px-2 py-1.5">
+        <div className="safe-bottom shrink-0 space-y-0.5 px-2 py-2">
           {NEUTRAL_DOCK_SECTIONS.map((section) => {
             const items = grouped[section.key];
             const isCollapsed = collapsed[section.key];
@@ -556,26 +456,26 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   type="button"
                   onClick={() => toggleSection(section.key)}
                   aria-expanded={!isCollapsed}
-                  className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-xs font-medium text-muted transition-colors hover:bg-default/50 hover:text-foreground"
+                  className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <NeutralResourceSectionIcon section={section.key} />
+                  <span className="inline-flex min-w-0 items-center gap-2.5">
+                    <SectionIcon section={section.key} className="size-5 md:size-4" />
                     <span className="truncate">{section.label}</span>
                   </span>
-                  <span className="inline-flex shrink-0 items-center gap-1 tabular-nums text-[11px] text-muted">
-                    <span>{items.length}</span>
+                  <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                    <span className="text-sm md:text-xs">{items.length}</span>
                     {isCollapsed ? (
-                      <ChevronRight className="size-3.5 opacity-70" />
+                      <ChevronRight className="size-4 shrink-0 opacity-70" />
                     ) : (
-                      <ChevronDown className="size-3.5 opacity-70" />
+                      <ChevronDown className="size-4 shrink-0 opacity-70" />
                     )}
                   </span>
                 </button>
 
                 {!isCollapsed && (
-                  <div className="mt-0.5 max-h-48 overflow-y-auto pb-1">
+                  <div className="mt-0.5 max-h-64 overflow-y-auto pb-1">
                     {items.length === 0 ? (
-                      <p className="px-2.5 py-1 text-[11px] text-muted/80">{section.emptyText}</p>
+                      <p className="px-3 py-2 text-sm text-muted md:text-xs">{section.emptyText}</p>
                     ) : (
                       renderResourceList(items, false)
                     )}
@@ -590,32 +490,26 @@ export function ResourcesPane(props: ResourcesPaneProps) {
   );
 }
 
-function NeutralResourceSectionIcon({ section }: { section: ResourceSection }) {
-  switch (section) {
-    case "working":
-      return <Loader2 className="size-3.5 text-muted" />;
-    case "settled":
-      return <CheckCircle2 className="size-3.5 text-muted" />;
-    case "attention":
-      return <CircleDot className="size-3.5 text-muted" />;
-  }
-}
+const ADD_RESOURCE_MENTIONS: readonly {
+  readonly prefix: string;
+  readonly label: string;
+  readonly type: ResourceAssociation["type"];
+}[] = [
+  { prefix: "@repo:", label: "Repository", type: "github_repo" },
+  { prefix: "@file:", label: "File", type: "artifact" },
+  { prefix: "@pr:", label: "Pull Request", type: "github_pr" },
+  { prefix: "@issue:", label: "Issue", type: "github_issue" },
+  { prefix: "@emulator:", label: "Emulator", type: "mockingbird_fleet" },
+  { prefix: "@url:", label: "URL", type: "url" },
+];
 
-function ResourceStatusChip(props: { resource: ResourceAssociation; colored: boolean }) {
-  const color = !props.colored
-    ? "default"
-    : props.resource.resolution === "failed"
-      ? "danger"
-      : "accent";
-
+/** Menu row: neutral leading icon, label, optional mono hint. Sized for touch. */
+function MenuLabel(props: { icon: React.ReactNode; hint?: string; children: React.ReactNode }) {
   return (
-    <Chip
-      size="sm"
-      variant="soft"
-      color={color}
-      className="h-5 shrink-0 px-1.5 text-[10px] font-medium whitespace-nowrap"
-    >
-      {props.resource.state}
-    </Chip>
+    <span className="flex w-full items-center gap-3 py-1 text-base md:gap-2.5 md:py-0 md:text-sm [&>svg]:size-5 [&>svg]:shrink-0 [&>svg]:text-muted md:[&>svg]:size-4">
+      {props.icon}
+      <span className="min-w-0 flex-1 truncate">{props.children}</span>
+      {props.hint && <span className="font-mono text-xs text-muted">{props.hint}</span>}
+    </span>
   );
 }

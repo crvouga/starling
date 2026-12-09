@@ -13,7 +13,7 @@ import { mutationTarget } from "../sync/mutations.ts";
 import { createStarlingApp, handlePreviewRequest, parsePreviewHost, readLocalDevCookie } from "./app.ts";
 import { ComputeHost, Outbound } from "./compute-host.ts";
 import type { StarlingControlPlane } from "./control-plane.ts";
-import { clerkConfigFromEnv, threadObjectName, type StarlingWorkerEnv } from "./env.ts";
+import { clerkConfigFromEnv, parseOriginList, threadObjectName, type StarlingWorkerEnv } from "./env.ts";
 import { MachineProvisioningError } from "./machines.ts";
 import { ThreadDO } from "./thread-do.ts";
 import { UserDO } from "./user-do.ts";
@@ -25,6 +25,7 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
   const previewDomain = env.PREVIEW_DOMAIN || "preview.starling.codes";
   const previewSigningSecret = env.PREVIEW_SIGNING_SECRET ?? "dev-ephemeral-preview-secret-configure-in-production";
   const allowLocalDevLogin = env.ALLOW_LOCAL_DEV_LOGIN === "true";
+  const additionalOrigins = parseOriginList(env.ADDITIONAL_APP_ORIGINS);
   const clerkConfig = clerkConfigFromEnv(env);
   const clerkActive = isClerkConfigured(clerkConfig);
   const user = (userId: string) => env.USERS.getByName(userId);
@@ -40,6 +41,7 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
 
   return {
     appOrigin,
+    additionalOrigins,
     previewOrigin: `https://${previewDomain}`,
     workersAiModel: env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL,
     previewSigningSecret,

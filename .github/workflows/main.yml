@@ -89,18 +89,21 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Check Cloudflare deploy credentials
-        id: creds
+      - name: Require deploy credentials
+        env:
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
         run: |
-          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-            echo "Cloudflare credentials are not configured; skipping deployment."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          missing=()
+          for k in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLERK_SECRET_KEY VITE_CLERK_PUBLISHABLE_KEY; do
+            [ -n "${!k:-}" ] || missing+=("$k")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Deploy is not configured. Missing: ${missing[*]} (see docs/DEPLOYMENT.md)."
+            exit 1
           fi
 
       - name: Resolve target
-        if: steps.creds.outputs.enabled == 'true'
         id: target
         run: |
           if [ "$TARGET_ENV" = "staging" ]; then
@@ -112,7 +115,6 @@ jobs:
           fi
 
       - name: Require digest-pinned machine images
-        if: steps.creds.outputs.enabled == 'true'
         env:
           OPENSANDBOX_IMAGE_REF: ${{ vars.OPENSANDBOX_IMAGE_REF }}
           CLOUDFLARED_IMAGE_REF: ${{ vars.CLOUDFLARED_IMAGE_REF }}
@@ -126,18 +128,15 @@ jobs:
           done
 
       - name: Install and build
-        if: steps.creds.outputs.enabled == 'true'
         run: npm ci && npm run build
         env:
           HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
 
       - name: Provision Cloudflare resources (idempotent)
-        if: steps.creds.outputs.enabled == 'true'
         run: npm run provision
 
       - name: Sync Worker secrets
-        if: steps.creds.outputs.enabled == 'true'
         env:
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
           CLERK_JWT_KEY: ${{ secrets.CLERK_JWT_KEY }}
@@ -161,7 +160,6 @@ jobs:
           '
 
       - name: Deploy Worker
-        if: steps.creds.outputs.enabled == 'true'
         env:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
           RUNTIME_IMAGE_REF: ${{ needs.runtime-image.outputs.ref }}
@@ -183,21 +181,31 @@ jobs:
           fi
           npx wrangler deploy "${ARGS[@]}"
 
+      - name: Ensure Cloudflare zone, DNS records and registrar delegation
+        run: node scripts/ensure-dns.ts
+
       - name: Smoke test
-        if: steps.creds.outputs.enabled == 'true'
         id: smoke
         env:
           ORIGIN: ${{ steps.target.outputs.origin }}
         run: |
+          status() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$@"; }
+          fail() { echo "::error::smoke: $1"; exit 1; }
+          healthy=""
           for attempt in $(seq 1 12); do
-            if body="$(curl -fsS --max-time 10 "$ORIGIN/healthz")" && printf '%s' "$body" | grep -q '"ok":true'; then
+            if body="$(curl -fsS --max-time 10 "$ORIGIN/healthz")" && printf '%s' "$body" | grep -q '"service":"starling"'; then
+              healthy=1
+              printf '%s' "$body" | grep -q '"authMode":"clerk"' || fail "Clerk auth is not active"
               echo "healthz ok (attempt $attempt)"
-              exit 0
+              break
             fi
-            sleep 5
+            sleep 10
           done
-          echo "::error::smoke test failed for $ORIGIN"
-          exit 1
+          [ -n "$healthy" ] || fail "healthz did not return the starling service for $ORIGIN"
+          [ "$(status "$ORIGIN/api/sync/user/snapshot")" = "401" ] || fail "sync API must require Clerk auth"
+          case "$(status -X POST "$ORIGIN/auth/local")" in 403|404|405) ;; *) fail "local dev login is reachable";; esac
+          [ "$(status -X POST -H 'x-github-delivery: smoke-1' -H 'x-github-event: ping' -d '{}' "$ORIGIN/webhooks/github")" = "401" ] || fail "unsigned webhook was not rejected"
+          [ "$(status "$ORIGIN/")" = "200" ] || fail "SPA was not served"
 
       # `wrangler rollback` without a version id reverts to the previous deployment, so no version
       # id has to be captured before deploying. Durable Object migrations are NOT reverted.
