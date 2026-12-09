@@ -1,0 +1,112 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: "Deployment environment"
+        required: true
+        default: "production"
+        type: choice
+        options:
+          - staging
+          - production
+
+permissions:
+  contents: read
+
+concurrency:
+  group: starling-deploy-${{ github.event.inputs.target_environment || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.target_environment || 'production' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check Cloudflare deploy credentials
+        id: creds
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not configured; skipping Cloudflare deployment."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install, typecheck & build
+        if: steps.creds.outputs.enabled == 'true'
+        run: npm ci && npm run check && npm run build
+        env:
+          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
+
+      - name: Provision R2 storage bucket (idempotent)
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
+        run: |
+          BUCKET="starling-storage"
+          if [ "$TARGET_ENV" = "staging" ]; then
+            BUCKET="starling-storage-staging"
+          fi
+          npx wrangler r2 bucket create "$BUCKET" 2>/dev/null || echo "R2 bucket ${BUCKET} already exists."
+
+      - name: Sync Cloudflare Worker runtime secrets from GitHub Secrets
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          CLERK_JWT_KEY: ${{ secrets.CLERK_JWT_KEY }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+          PREVIEW_SIGNING_SECRET: ${{ secrets.PREVIEW_SIGNING_SECRET }}
+          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
+        run: |
+          node -e '
+            const keys = ["CLERK_SECRET_KEY", "CLERK_JWT_KEY", "GITHUB_WEBHOOK_SECRET", "PREVIEW_SIGNING_SECRET"];
+            const payload = {};
+            for (const k of keys) {
+              if (process.env[k] && process.env[k].trim()) payload[k] = process.env[k].trim();
+            }
+            if (Object.keys(payload).length === 0) {
+              console.log("No runtime secrets configured in GitHub Secrets; preserving existing Cloudflare Worker secrets.");
+              process.exit(0);
+            }
+            console.log("Syncing Cloudflare Worker runtime secrets:", Object.keys(payload).join(", "));
+            const { execFileSync } = require("node:child_process");
+            const args = ["wrangler", "secret", "bulk"];
+            if (process.env.TARGET_ENV === "staging") args.push("--env", "staging");
+            execFileSync("npx", args, { input: JSON.stringify(payload), stdio: ["pipe", "inherit", "inherit"] });
+          '
+
+      - name: Deploy Worker
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
+          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
+        run: |
+          DEPLOY_ARGS=()
+          if [ "$TARGET_ENV" = "staging" ]; then
+            DEPLOY_ARGS+=(--env staging)
+          fi
+          if [ -n "${VITE_CLERK_PUBLISHABLE_KEY:-}" ]; then
+            DEPLOY_ARGS+=(--var "CLERK_PUBLISHABLE_KEY:${VITE_CLERK_PUBLISHABLE_KEY}")
+          fi
+          npx wrangler deploy "${DEPLOY_ARGS[@]}"

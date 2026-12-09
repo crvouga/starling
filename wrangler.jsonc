@@ -1,14 +1,107 @@
 {
-  "$schema":"node_modules/wrangler/config-schema.json",
-  "name":"starling", "main":"src/worker/index.ts", "compatibility_date":"2026-11-23",
-  "compatibility_flags":["nodejs_compat"], "workers_dev":true, "preview_urls":false,
-  "assets":{"directory":"./dist","binding":"ASSETS","not_found_handling":"single-page-application","run_worker_first":["/api/*","/auth/*","/webhooks/*"]},
-  "d1_databases":[{"binding":"DB","database_name":"starling","database_id":"d2d93630-b6a7-4eb3-9c3a-bd7f5743fa81"}],
-  "r2_buckets":[{"binding":"PRIVATE","bucket_name":"starling-private"}],
-  "durable_objects":{"bindings":[{"name":"WORKTREES","class_name":"Workspace"},{"name":"PROXIES","class_name":"ProviderProxy"}]},
-  "migrations":[{"tag":"v1","new_sqlite_classes":["Workspace","ProviderProxy"]}],
-  "containers":[{"class_name":"Workspace","scheduling_policy":"durable_object","images":{"agent":{"dockerfile":"./container/Dockerfile","build_context":"."}}},{"class_name":"ProviderProxy","scheduling_policy":"durable_object","images":{"proxy":{"dockerfile":"./container/Proxy.Dockerfile"}}}],
-  "triggers":{"crons":["*/5 * * * *"]},
-  "vars":{"ORIGIN":"https://starling.crvouga.workers.dev"},
-  "observability":{"enabled":true,"logs":{"invocation_logs":false}}
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "starling",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-11-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "limits": {
+    "cpu_ms": 50000
+  },
+  "routes": [
+    { "pattern": "starling.codes/*", "zone_name": "starling.codes" },
+    { "pattern": "*.preview.starling.codes/*", "zone_name": "starling.codes" }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/webhooks/*", "/preview/*", "/resources/*", "/healthz"]
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "r2_buckets": [
+    {
+      "binding": "STORAGE",
+      "bucket_name": "starling-storage"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "USERS", "class_name": "UserDO" },
+      { "name": "SANDBOXES", "class_name": "SandboxDO" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserDO", "SandboxDO"]
+    }
+  ],
+  "containers": [
+    {
+      "class_name": "SandboxDO",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "sandbox": {
+          "dockerfile": "./container/Dockerfile",
+          "build_context": "."
+        }
+      }
+    }
+  ],
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
+  "vars": {
+    "APP_ORIGIN": "https://starling.codes",
+    "PREVIEW_DOMAIN": "preview.starling.codes",
+    "CLERK_APPLICATION_ID": "app_3NDv5ePG46m06SIFWzAEdUqx9oY",
+    "WORKERS_AI_MODEL": "@cf/deepseek-ai/deepseek-v4-flash-0731",
+    "GITHUB_API_URL": "https://api.github.com",
+    "DEFAULT_INACTIVITY_TIMEOUT_MS": "600000",
+    "DEFAULT_MAX_CONCURRENT_SANDBOXES": "2",
+    "DEFAULT_MONTHLY_BUDGET_USD": "25",
+    "MAX_AGENT_STEPS": "12",
+    "MAX_RUN_TOKENS": "64000"
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    }
+  },
+  "env": {
+    "staging": {
+      "name": "starling-staging",
+      "routes": [
+        { "pattern": "staging.starling.codes/*", "zone_name": "starling.codes" },
+        { "pattern": "*.preview-staging.starling.codes/*", "zone_name": "starling.codes" }
+      ],
+      "ai": {
+        "binding": "AI"
+      },
+      "vars": {
+        "APP_ORIGIN": "https://staging.starling.codes",
+        "PREVIEW_DOMAIN": "preview-staging.starling.codes",
+        "WORKERS_AI_MODEL": "@cf/deepseek-ai/deepseek-v4-flash-0731",
+        "GITHUB_API_URL": "https://api.github.com",
+        "DEFAULT_INACTIVITY_TIMEOUT_MS": "300000",
+        "DEFAULT_MAX_CONCURRENT_SANDBOXES": "2",
+        "DEFAULT_MONTHLY_BUDGET_USD": "10",
+        "MAX_AGENT_STEPS": "12",
+        "MAX_RUN_TOKENS": "64000"
+      },
+      "r2_buckets": [
+        {
+          "binding": "STORAGE",
+          "bucket_name": "starling-storage-staging"
+        }
+      ]
+    }
+  }
 }

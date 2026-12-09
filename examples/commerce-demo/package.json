@@ -1,0 +1,18 @@
+{
+  "name": "@starling/commerce-demo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Representative Starling example application (Lark Goods) exercising PostgreSQL, S3, Stripe, and Email via Mockingbird.",
+  "scripts": {
+    "dev": "node src/app.ts",
+    "test": "vitest run ../../tests/commerce-demo.test.ts"
+  },
+  "dependencies": {
+    "hono": "4.13.22",
+    "pg": "^8.13.0",
+    "@aws-sdk/client-s3": "^3.700.0",
+    "stripe": "^17.0.0",
+    "resend": "^4.0.0"
+  }
+}
