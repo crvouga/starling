@@ -156,7 +156,7 @@ Authentication: `POST /api/threads/:id/preview` (Clerk-authenticated) returns a 
 
 ## Agent runtime
 
-Workers AI (`env.AI`, default `@cf/deepseek-ai/deepseek-v4-flash-0731`) is the only model provider. The agent loop runs in the `ThreadDO`, never inside a sandbox. Tools (`exec_command`, process and file tools, `sandbox_provision`, `thread_*`, `resource_*`, `github_*`, Mockingbird) are Zod-validated and tenant-authorized. Execution tools go through `SandboxSession.use`, which acquires/renews a lease and restores a checkpoint on demand, and relocates the sandbox transparently if its environment disappears. User metadata changes go through `ThreadToUserOp`s.
+Workers AI (`env.AI`, default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`) is the only model provider. The agent loop runs in the `ThreadDO`, never inside a sandbox. Tools (`exec_command`, process and file tools, `sandbox_provision`, `thread_*`, `resource_*`, `github_*`, Mockingbird) are Zod-validated and tenant-authorized. Execution tools go through `SandboxSession.use`, which acquires/renews a lease and restores a checkpoint on demand, and relocates the sandbox transparently if its environment disappears. User metadata changes go through `ThreadToUserOp`s.
 
 **Brokered Git.** Sandboxes never hold GitHub credentials. Clone downloads a tarball with the user's token inside the Worker and unpacks it into the sandbox; push reads changed files from the sandbox and commits through the GitHub Git Data API (`src/worker/git-broker.ts`; at most 300 files and 5 MiB per file per push).
 

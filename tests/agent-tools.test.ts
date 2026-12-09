@@ -306,7 +306,7 @@ describe("Agent-native intent shortcuts & minimal composable tool surface", () =
     const prompt =
       "@model:deepseek-v4-flash @effort:high @repo:crvouga/lark-goods @pr:crvouga/lark-goods#12 @issue:crvouga/lark-goods#4 @file:examples/commerce-demo/src/app.ts @emulator:postgres @url:https://larkgoods.example Fix checkout tax";
     const parsed = parseMessageMentions(prompt);
-    expect(parsed.model).toBe("@cf/deepseek-ai/deepseek-v4-flash-0731");
+    expect(parsed.model).toBe("@cf/deepseek-ai/deepseek-v4.1-flash-1017");
     expect(parsed.effort).toBe("high");
     expect(parsed.repos).toEqual([{ owner: "crvouga", repo: "lark-goods" }]);
     expect(parsed.pullRequests).toEqual([{ owner: "crvouga", repo: "lark-goods", number: 12 }]);
