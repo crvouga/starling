@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ClerkProvider, Show, SignIn, UserButton, useAuth, useClerk } from "@clerk/react";
+import {
+  AuthenticateWithRedirectCallback,
+  ClerkProvider,
+  Show,
+  UserButton,
+  useAuth,
+  useClerk,
+} from "@clerk/react";
 import { Button, Drawer, Kbd, Modal, Spinner, Tooltip } from "@heroui/react";
 import { Bird, CircleAlert, GitBranch, Lock, Moon, Search, Settings, Sun } from "lucide-react";
 import type { SnoozeRuleInput } from "../domain/lifecycle.ts";
@@ -187,6 +194,60 @@ function ResizeHandle(props: ResizeHandleProps) {
   );
 }
 
+const SSO_CALLBACK_PATH = "/sso-callback";
+
+/**
+ * GitHub is the only supported sign-in method: the button starts Clerk's GitHub OAuth
+ * flow directly (no email/password or other providers) and is styled with Starling's
+ * theme tokens so it follows light/dark mode.
+ */
+function GitHubSignInButton() {
+  const clerk = useClerk();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const start = async () => {
+    const signIn = clerk.client?.signIn;
+    if (!signIn) {
+      setError("Sign-in is still loading. Try again in a moment.");
+      return;
+    }
+    setPending(true);
+    setError(null);
+    try {
+      await signIn.authenticateWithRedirect({
+        strategy: "oauth_github",
+        redirectUrl: SSO_CALLBACK_PATH,
+        redirectUrlComplete: "/",
+      });
+    } catch (err) {
+      setPending(false);
+      setError(err instanceof Error ? err.message : "Could not start GitHub sign-in.");
+    }
+  };
+
+  return (
+    <div className="flex w-full flex-col gap-2">
+      <Button
+        size="lg"
+        variant="primary"
+        fullWidth
+        isDisabled={pending}
+        onPress={() => void start()}
+        className="btn-solid"
+      >
+        <GitBranch />
+        <span>{pending ? "Redirecting to GitHub…" : "Continue with GitHub"}</span>
+      </Button>
+      {error ? (
+        <p role="alert" className="text-sm text-danger">
+          {error}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * Mandatory blocking sign-in modal rendered over the gated Starling shell whenever
  * a user is not signed in. Users must log in with GitHub (or Localhost Dev Mode
@@ -235,26 +296,13 @@ function LoginRequiredModal(props: {
                   </Modal.Heading>
                 </div>
                 <p className="text-base leading-relaxed text-muted md:text-sm">
-                  You must log in with GitHub to use Starling. Signing in authorizes your GitHub
+                  GitHub is the only way to sign in to Starling. Signing in authorizes your GitHub
                   repositories and unlocks built-in Cloudflare Workers AI and cloud sandboxes.
                 </p>
               </Modal.Header>
               <Modal.Body className="flex flex-col items-center gap-3 pb-5">
                 {props.mode === "clerk" ? (
-                  <div className="flex w-full justify-center">
-                    <SignIn
-                      routing="hash"
-                      appearance={{
-                        elements: {
-                          rootBox: "w-full",
-                          cardBox: "w-full shadow-none border-0",
-                          card: "w-full shadow-none bg-transparent p-0",
-                          header: "hidden",
-                          footer: "hidden",
-                        },
-                      }}
-                    />
-                  </div>
+                  <GitHubSignInButton />
                 ) : props.allowLocalDevLogin && props.onLocalLogin ? (
                   <Button
                     size="lg"
@@ -271,8 +319,8 @@ function LoginRequiredModal(props: {
                   </Button>
                 ) : (
                   <div className="w-full rounded-xl border border-border bg-surface-secondary p-3 text-sm text-muted">
-                    Configure <code>CLERK_PUBLISHABLE_KEY</code> and{" "}
-                    <code>CLERK_SECRET_KEY</code> (with GitHub OAuth enabled in Clerk) to sign in.
+                    Configure <code>CLERK_PUBLISHABLE_KEY</code> and <code>CLERK_SECRET_KEY</code>{" "}
+                    (with GitHub OAuth enabled in Clerk) to sign in.
                   </div>
                 )}
               </Modal.Body>
@@ -330,12 +378,7 @@ export function App() {
   }
 
   // Localhost Dev/Emulator fallback (only when ALLOW_LOCAL_DEV_LOGIN=true and Clerk keys are unset)
-  return (
-    <LocalDevAuthShell
-      initialMe={bootstrap}
-      onMeChange={setBootstrap}
-    />
-  );
+  return <LocalDevAuthShell initialMe={bootstrap} onMeChange={setBootstrap} />;
 }
 
 function ClerkAuthenticatedShell(props: {
@@ -393,6 +436,18 @@ function ClerkAuthenticatedShell(props: {
     return (
       <div className="flex h-full items-center justify-center bg-background">
         <Spinner />
+      </div>
+    );
+  }
+
+  if (window.location.pathname === SSO_CALLBACK_PATH) {
+    return (
+      <div className="flex h-full items-center justify-center bg-background">
+        <Spinner />
+        <AuthenticateWithRedirectCallback
+          signInFallbackRedirectUrl="/"
+          signUpFallbackRedirectUrl="/"
+        />
       </div>
     );
   }
@@ -558,9 +613,11 @@ function StarlingWorkspace(props: {
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
   const [mobileResourcesOpen, setMobileResourcesOpen] = useState(false);
   const [activeDrag, setActiveDrag] = useState<"left" | "right" | null>(null);
-  const dragOriginRef = useRef<{ side: "left" | "right"; startX: number; startWidth: number } | null>(
-    null,
-  );
+  const dragOriginRef = useRef<{
+    side: "left" | "right";
+    startX: number;
+    startWidth: number;
+  } | null>(null);
 
   // Active thread read straight from local SQLite WASM (<1ms, zero network request!)
   const activeThread = useQuery(getThreadSnapshot, { threadId: selectedThreadId }, null);
@@ -586,7 +643,11 @@ function StarlingWorkspace(props: {
   useEffect(() => {
     if (selectedThreadId || userClearedSelectionRef.current) return;
     const first =
-      threads.attention[0] ?? threads.working[0] ?? threads.snoozed[0] ?? threads.settled[0] ?? null;
+      threads.attention[0] ??
+      threads.working[0] ??
+      threads.snoozed[0] ??
+      threads.settled[0] ??
+      null;
     if (first) setSelectedThreadId(first.id);
   }, [selectedThreadId, threads]);
 
@@ -896,10 +957,7 @@ function StarlingWorkspace(props: {
       {/* Main 3-Pane IDE Surface: Threads | Thread | Resources */}
       <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
         {activeDrag !== null && (
-          <div
-            aria-hidden="true"
-            className="fixed inset-0 z-50 cursor-col-resize select-none"
-          />
+          <div aria-hidden="true" className="fixed inset-0 z-50 cursor-col-resize select-none" />
         )}
 
         {/* Pane 1: Threads (Desktop resizable column) */}
@@ -966,7 +1024,11 @@ function StarlingWorkspace(props: {
           }}
           onResolveApproval={(approvalId, decision) => {
             if (!selectedThreadId) return;
-            void resolveApprovalMut.mutate({ threadId: selectedThreadId, approvalId, decision });
+            void resolveApprovalMut.mutate({
+              threadId: selectedThreadId,
+              approvalId,
+              decision,
+            });
           }}
           onSnooze={(rule: SnoozeRuleInput) => {
             if (!selectedThreadId) return;
@@ -974,7 +1036,11 @@ function StarlingWorkspace(props: {
               threadId: selectedThreadId,
               rule:
                 rule.kind === "until_time"
-                  ? { kind: "until_time", wakeAtMs: rule.wakeAtMs, reason: rule.reason }
+                  ? {
+                      kind: "until_time",
+                      wakeAtMs: rule.wakeAtMs,
+                      reason: rule.reason,
+                    }
                   : {
                       kind: "until_event",
                       eventTypes: [...rule.eventTypes],
@@ -1031,11 +1097,18 @@ function StarlingWorkspace(props: {
                 onClose={() => setRightSidebarOpen(false)}
                 onToggleRole={(resourceId: string, role: ResourceRole) => {
                   if (!activeThread) return;
-                  void setRoleMut.mutate({ threadId: activeThread.id, resourceId, role });
+                  void setRoleMut.mutate({
+                    threadId: activeThread.id,
+                    resourceId,
+                    role,
+                  });
                 }}
                 onRemoveResource={(resourceId: string) => {
                   if (!activeThread) return;
-                  void removeResourceMut.mutate({ threadId: activeThread.id, resourceId });
+                  void removeResourceMut.mutate({
+                    threadId: activeThread.id,
+                    resourceId,
+                  });
                 }}
                 onSendIntent={(text) => {
                   void handleSendMessage("send", text);
@@ -1058,11 +1131,18 @@ function StarlingWorkspace(props: {
                     onClose={() => setMobileResourcesOpen(false)}
                     onToggleRole={(resourceId: string, role: ResourceRole) => {
                       if (!activeThread) return;
-                      void setRoleMut.mutate({ threadId: activeThread.id, resourceId, role });
+                      void setRoleMut.mutate({
+                        threadId: activeThread.id,
+                        resourceId,
+                        role,
+                      });
                     }}
                     onRemoveResource={(resourceId: string) => {
                       if (!activeThread) return;
-                      void removeResourceMut.mutate({ threadId: activeThread.id, resourceId });
+                      void removeResourceMut.mutate({
+                        threadId: activeThread.id,
+                        resourceId,
+                      });
                     }}
                     onSendIntent={(text) => {
                       setMobileResourcesOpen(false);
@@ -1099,7 +1179,11 @@ function StarlingWorkspace(props: {
             threadId: selectedThreadId,
             rule:
               rule.kind === "until_time"
-                ? { kind: "until_time", wakeAtMs: rule.wakeAtMs, reason: rule.reason }
+                ? {
+                    kind: "until_time",
+                    wakeAtMs: rule.wakeAtMs,
+                    reason: rule.reason,
+                  }
                 : {
                     kind: "until_event",
                     eventTypes: [...rule.eventTypes],
