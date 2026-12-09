@@ -1,218 +1,208 @@
 # Starling Architecture
 
-Starling is a cloud-native, thread-first, agent-native IDE hosted on Cloudflare (`starling.codes` for the control plane, `*.preview.starling.codes` for isolated app previews). It uses a **2-Durable-Object Cloudflare architecture** (`UserDO` + `SandboxDO`), a **SQLite-to-SQLite reactive sync engine** replicating `UserDO` SQLite into each client's local SQLite WASM (OPFS) database, **Cloudflare Workers AI** exclusively for coding-agent inference, **Clerk + GitHub OAuth** for authentication, **Cloudflare R2** for durable sandbox checkpoints, and **Mockingbird** for hermetic service emulators.
+Starling is a thread-first, agent-native IDE on Cloudflare. The product model is three panes (**Threads | Thread | Resources**) and four thread statuses (**Attention, Working, Snoozed, Settled**). Everything below the UI is built from the smallest set of primitives that satisfies it:
+
+- **Two app-owned Durable Object types**: `UserDO` (the per-user relational database) and `ThreadDO` (one conversation each). A third class, `ComputeHost`, is the Cloudflare Containers host for managed sandboxes; it owns no application data.
+- **One browser database**: a reactive SQLite (WASM, OPFS) replica per user, fed by one sync protocol with independent per-source revisions.
+- **Logical sandboxes** (one per thread, lazily provisioned) that run on one of exactly two interchangeable compute backends.
+- **Portable checkpoints** in R2 that let a sandbox move between any two machines.
+
+`npm run arch:check` mechanically enforces the structural rules (see [Enforced invariants](#enforced-invariants)).
 
 ---
 
-## System Topology
+## Ownership
+
+| Concern | Owner | Notes |
+| --- | --- | --- |
+| Threads, hierarchy, lifecycle/status, snooze | `UserDO` | Relational source of truth; status derived deterministically from thread + resource state (no LLM). |
+| Resources and associations, deliverables | `UserDO` | Resolution of `@`-mentions and webhook state merges live here. |
+| Sandboxes (logical), machines, leases, checkpoint refs | `UserDO` | Scheduling and fencing authority. |
+| Preferences, usage, monthly budget, concurrency limits | `UserDO` | Spend is reserved here **before** inference or compute is allocated. |
+| Automation credentials, enrollment tokens, pending ops | `UserDO` | Hashes only; secrets are shown once. |
+| Messages, tool calls/timeline, runs, approvals, queued commands | `ThreadDO` | Plus agent context/compaction, execution history, cancellation/recovery, token streaming. |
+| Agent loop, token streaming | `ThreadDO` | `UserDO` never runs an agent loop or a token stream (enforced by `arch:check`). |
+| Physical compute (containers) | `ComputeHost` or a user machine | Holds no application state; identity is the logical sandbox id. |
+| Checkpoint bytes | R2 (`STORAGE`) | Tenant-prefixed keys; content-addressed layers. |
+
+Source layout:
+
+| Path | Role |
+| --- | --- |
+| `src/domain/` | Pure types and rules (lifecycle, scheduling `selectCompute`, cost, checkpoint format, security, the User↔Thread op protocol). No I/O. |
+| `src/worker/user-runtime.ts`, `user-store.ts` | Host-agnostic User DO logic over a SQL port. |
+| `src/worker/thread-runtime.ts`, `thread-store.ts`, `agent-runtime.ts`, `sandbox-session.ts` | Host-agnostic Thread DO logic, the agent tool registry, and the lease/checkpoint-aware sandbox session. |
+| `src/worker/user-do.ts`, `thread-do.ts`, `compute-host.ts`, `index.ts`, `app.ts` | Thin Cloudflare adapters (DO classes, Hono routes, preview/webhook entry). |
+| `src/compute/` | The execution port, the Cloudflare and OpenSandbox backends, bounded-output helpers. |
+| `src/sync/` | Schema allowlists, typed queries/mutations, the replica engine, SQLite WASM worker, React hooks. |
+| `src/local/` | `World`: an in-process harness that runs the production runtimes over `node:sqlite`, in-memory R2, per-environment temp dirs, a scripted AI and a virtual clock. Used by tests, benchmarks and local development. |
+
+The runtimes take every host capability as a port (SQL, R2, clock, alarms, AI, GitHub, compute `connect`, peer-object stubs), so the Durable Object classes are adapters and the same logic runs unchanged in `World`.
+
+---
+
+## Topology
 
 ```mermaid
 flowchart LR
-  subgraph Client["Browser (React 19 + HeroUI v3 + Clerk)"]
-    UI["3-Pane SPA (Threads | Thread | Resources)"]
-    SyncClient["useQuery / useMutation + StarlingSyncClient"]
-    WasmDb["SQLite WASM Worker (opfs-sahpool)"]
-    UI --> SyncClient
-    SyncClient <--> WasmDb
-  end
-
-  SyncClient -->|"HTTPS + Clerk JWT (/api/sync/*)"| Worker["Cloudflare Worker (Hono Control Plane)"]
-  SyncClient <-->|"WSS + Clerk JWT (/api/sync/ws)"| Worker
-  BrowserTab["Separate Browser Tab"] -->|"HTTPS + Signed Preview Ticket (*.preview.starling.codes)"| Worker
-  GitHub["GitHub API & Webhooks"] -->|"Signed URL + HMAC-SHA256 (/webhooks/github)"| Worker
-  Worker <-->|"JWT Verification + Server-Side GitHub OAuth Token"| Clerk["Clerk (app_3NDv5ePG46m06SIFWzAEdUqx9oY)"]
-
-  Worker --> UserDO["UserDO (Authoritative Per-User SQLite DO + Hibernating WS)"]
-  Worker --> SandboxDO["SandboxDO (SQLite DO + Cloudflare Container)"]
-
-  UserDO -->|"Native Binding (env.AI)"| WorkersAI["Cloudflare Workers AI (deepseek-v4-flash-0731)"]
-  SandboxDO -->|"8-Step Verified Checkpoints"| R2["Cloudflare R2 (STORAGE)"]
-  SandboxDO -->|"container.exec()"| Container["Single Sandbox Image (node:24-trixie-slim)"]
-
-  subgraph Container["Disposable Sandbox Container (Untrusted)"]
-    Shim["sandbox-shim 1.0.3"]
-    Sup["sandbox-supervisor.mjs"]
-    MB["Mockingbird Emulators (Postgres/Redis/AWS/Stripe/Resend)"]
-    App["User App Processes"]
-  end
-
-  Container -->|"Egress Intercepted"| Outbound["Outbound WorkerEntrypoint"]
-  Outbound -->|"HTTPS-Only GitHub Token Injection"| ExtAPI["github.com / api.github.com / registry.npmjs.org"]
+  Browser["Browser: React + SQLite WASM replica"] -->|"HTTPS + WS (Clerk JWT)"| Worker["Worker (Hono)"]
+  Tab["Resource / preview tab"] -->|"signed ticket"| Worker
+  GH["GitHub webhooks"] --> Worker
+  Auto["External automation (bearer)"] --> Worker
+  Worker --> UserDO
+  Worker --> ThreadDO
+  ThreadDO <-->|"idempotent ops / commands"| UserDO
+  ThreadDO -->|"env.AI"| AI["Workers AI"]
+  ThreadDO -->|"ExecutionPort"| CH["ComputeHost container"]
+  ThreadDO -->|"ExecutionPort via Tunnel + Access"| M["User machine (OpenSandbox)"]
+  ThreadDO --> R2[("R2: checkpoints")]
 ```
 
----
-
-## Layering & Hexagonal Boundaries
-
-Enforced on every PR by [`scripts/arch-check.ts`](../scripts/arch-check.ts):
-
-1. **`src/domain/`** — Pure, zero-I/O TypeScript core (only relative domain imports and `zod`). Contains deterministic thread lifecycle derivation (`deriveThreadLifecycle`), Workers AI model catalog & run limits (`ai-config.ts`), 7-state sandbox lifecycle & 8-step checkpoint state machine (`sandbox.ts`), resource canonicalization & destination URL resolution (`resources.ts`), `@`-directive parsing (`mentions.ts`), security primitives (`security.ts`), intent shortcuts (`intents.ts`), repository dependency discovery (`project-config.ts`), and 2026 Cloudflare cost estimation (`cost.ts`).
-2. **`src/sync/`** — SQLite-to-SQLite reactive sync protocol shared between browser and server:
-   - `schema.ts`: Identical `REPLICATED_SCHEMA_DDL`, explicit `REPLICATED_TABLES` allowlist, `PRIVATE_SERVER_TABLES`, `FORBIDDEN_REPLICATED_COLUMNS`, `assertTableReplicable`, and `sanitizeRowForReplication`.
-   - `primitives.ts`: `defineQuery` and `defineMutation` contracts.
-   - `queries.ts` & `mutations.ts`: Typed local SQLite queries (`getProfile`, `getThreads`, `getMessages`, `getResources`, `getThreadSnapshot`) and optimistic mutations (`createThread`, `sendMessage`, `interruptRun`, `resolveApproval`, `snoozeThread`, `unsnoozeThread`, `settleThread`, `reactivateThread`, `setResourceRole`, `removeResource`, `updatePreferences`).
-   - `client-engine.ts`: Runtime-agnostic `LocalReplicaEngine` (runs in browser SQLite WASM and Node `node:sqlite` tests).
-   - `sqlite-worker.ts`: Dedicated Web Worker hosting `@sqlite.org/sqlite-wasm` with `opfs-sahpool`.
-   - `react.tsx`: `SyncProvider`, `useQuery`, `useMutation`, `useSyncStatus`, `useSyncClient`.
-3. **`src/integrations/`** — External and platform protocol adapters:
-   - `clerk/auth.ts`: Clerk JWT verification (`authenticateClerkRequest`), normalized identity resolution, server-side-only `getClerkGitHubOAuthToken`, and signed webhook URL generation/verification.
-   - `workers-ai/agent.ts`: Exclusive Cloudflare Workers AI streaming agent loop (`runWorkersAiAgentTurn`), structured output helper (`runWorkersAiStructuredOutput`), deterministic context compactor (`compactConversationMessages`), and Zod-to-JSON-Schema tool schema builder.
-   - `agent/tools.ts`: 25 orthogonal, Zod-validated, tenant-authorized agent tool primitives (`AgentToolRegistry`).
-   - `github/`: Octokit REST client with typed authorization error classification (`GitHubAuthorizationError`) and pure webhook translator (`parseGitHubWebhookEvent`).
-   - `mockingbird/client.ts`: Dynamic capability-discovering Emulator fleet client (`MockingbirdFleetClient`).
-4. **`src/worker/`** — Cloudflare Workers runtime: Hono router (`app.ts`), control plane port (`control-plane.ts`), `UserDO` + `UserStore` (`durable-objects.ts`, `user-store.ts`), `SandboxDO` + `SandboxCore` (`durable-objects.ts`, `sandbox-core.ts`), `Outbound` credential broker, storage adapters (`storage.ts`), and Worker entrypoint (`index.ts`).
-5. **`src/web/`** — React 19 + HeroUI v3 + Tailwind v4 SPA implementing the 3-pane zero-viewer workspace (`ThreadsPane`, `ThreadPane`, `ResourcesPane`, `CommandPalette`, `SettingsModal`).
+There is one deployment: a single Worker (`starling`, plus `starling-staging`) with the bindings `USERS`, `THREADS`, `COMPUTE`, `STORAGE`, `AI`. No D1, KV, Queues or Hyperdrive.
 
 ---
 
-## 2-Durable-Object Cloudflare Architecture
+## Browser sync
 
-Starling deliberately avoids external databases, queues, or competing Cloudflare storage bindings (no D1, KV, Hyperdrive, Queues, Postgres, Redis, or Prisma in the control plane). All durable control-plane state lives in exactly **two** SQLite Durable Object classes plus R2:
+The browser keeps **one** SQLite database per user. It is not a cache in front of a second store: UI state comes from typed queries over it (`useQuery`) and changes go through typed mutations (`useMutation`); there are no other client stores.
 
-### 1. `UserDO` (`src/worker/durable-objects.ts` & `src/worker/user-store.ts`)
-
-Each authenticated Clerk user maps 1:1 to a single `UserDO` (`env.USERS.getByName(clerkUserId)`):
-
-- **Authoritative Replicated Tables (9 tables)**: `user_profile`, `threads`, `messages`, `timeline_items`, `runs`, `queued_commands`, `approvals`, `resources`, `deliverables`.
-- **Private Server-Only Tables (never replicated)**: `private_webhook_deliveries`, `private_active_sandboxes`, `private_usage_monthly`, `_server_revisions`, `_server_processed_mutations`.
-- **Monotonic Revision Log & Idempotency**: Every authoritative state mutation runs in a single SQLite transaction, computes deterministic lifecycle state (`recomputeThreadLifecycleInSql`), records exact `SyncRowOp[]` diffs in `_server_revisions`, and deduplicates client retries via `_server_processed_mutations`.
-- **Hibernating WebSocket Sync Hub**: Accepts browser connections via `ctx.acceptWebSocket(server)`, incurring $0 idle DO duration billing while broadcasting transactional revision patches and batched streaming token deltas.
-- **Deterministic Alarms**: Schedules DO `alarm()` callbacks for `until_time` snooze wakes and blocking-resource staleness transitions.
-- **Privileged Workers AI Agent Loop**: Executes `runWorkersAiAgentTurn` directly inside the Worker/DO control plane via `env.AI` (`ctx.waitUntil(...)`), completely isolated from untrusted sandbox containers.
-
-### 2. `SandboxDO` (`src/worker/durable-objects.ts` & `src/worker/sandbox-core.ts`)
-
-Each disposable execution sandbox maps 1:1 to a `SandboxDO` (`env.SANDBOXES.getByName(sandboxId)`):
-
-- **7-State Lifecycle**: `uninitialized` -> `restoring` -> `ready` -> `running` -> `checkpointing` -> `sleeping` / `failed`.
-- **Durable Mutation Leases**: Serializes concurrent writes and prevents sleeping during active runs unless forced.
-- **Strict 8-Step Checkpoint-Before-Sleep Protocol**:
-  1. `fence_mutations` — Reject new mutations/runs once checkpointing starts.
-  2. `establish_boundary` — Quiesce Mockingbird Emulators (`POST /__admin/fleet/wait-until-idle`).
-  3. `persist_repository` — Upload git bundle, uncommitted patch, and Cloudflare `DirectoryBackup` to tenant-scoped R2 (`STORAGE`).
-  4. `persist_agent_session` — Persist non-secret resumable session metadata to R2.
-  5. `export_mockingbird` — Export portable Emulator archive to R2.
-  6. `persist_startup_config` — Save `/workspace/starling.json` to R2.
-  7. `verify_checkpoint` — Verify every uploaded R2 object with `HEAD`, write SHA-256 `CheckpointManifest` to R2 and `SandboxDO` SQLite, and optionally capture a platform container snapshot as a warm cache.
-  8. `stop_compute` — Call `container.destroy()` only after verification succeeds (billing drops to $0/hr). If any step fails, the sandbox enters `failed` rather than destroying uncheckpointed work.
-- **R2 as Durable Source of Truth**: Tenant-scoped keys (`tenants/<userId>/<category>/...`) remain authoritative. Expiring platform container snapshots are used strictly as an optional warm accelerator (`canUsePlatformSnapshot` with a 60s safety margin); expired snapshots or crashes recover cleanly from verified R2 checkpoints and emit a `RecoveryReport`.
+- **Sources.** Rows belong to a source: `user` (`user_profile`, `threads`, `resources`, `deliverables`, `sandboxes`, `machines`; served by `UserDO`) or `thread:<id>` (`messages`, `timeline_items`, `runs`, `queued_commands`, `approvals`; served by that `ThreadDO`). Each source has its own monotonic revision (`rev:user`, `rev:thread:<id>`), so threads advance independently and never serialize on the User DO.
+- **Startup.** The client opens the `user` source only. A thread source is subscribed on demand when a thread is opened (`useThreadSubscription`) and unsubscribed when it is not needed; conversations are never bulk-downloaded.
+- **Protocol.** `GET /api/sync/user/{snapshot,pull,ws}` and `GET /api/sync/threads/:id/{snapshot,pull,ws}`. Patches are row diffs against a revision; `pull(sinceRev)` returns incremental patches when the server still has the range and a snapshot otherwise. The WebSocket is hibernating, so an idle connection costs nothing. Streaming assistant text is sent as ephemeral `stream_delta` frames (batched, about every 50 ms) that never touch SQLite; only the final message is a row.
+- **Mutations.** `POST /api/sync/mutate` (or over the socket) with `mutationId`, `name`, `input`. Each mutation declares its target source (`mutationTarget`); the Worker routes it to the owning DO, which applies it idempotently (`_server_processed_mutations`) and returns the patch.
+- **Optimistic transactions.** The client applies the mutation locally, stores it in `_sync_mutations` (a durable pending queue that survives reload), and keeps authoritative rows in `_sync_base_rows`. When a patch arrives it updates the base rows, drops acknowledged mutations and **rebases**: rebuilds materialized tables from base rows and replays the remaining pending mutations in order. A rejected mutation is removed alone; siblings survive.
+- **Multi-tab.** The tab that wins the exclusive OPFS lock persists the replica; other tabs fall back to an in-memory replica of the same sources and are told about new revisions over a `BroadcastChannel`. Sign-out wipes the persisted replica and signals every tab.
+- **Privacy boundary.** `REPLICATED_TABLES`, `PRIVATE_SERVER_TABLES` and `FORBIDDEN_REPLICATED_COLUMNS` in `src/sync/schema.ts` mechanically keep server-private tables (leases, checkpoints, secrets, outboxes, usage ledgers) and credential columns off the wire.
 
 ---
 
-## SQLite-to-SQLite Reactive Sync Protocol
+## User DO ↔ Thread DO protocol
 
-Starling eliminates frontend state/query libraries (`Redux`, `Zustand`, `TanStack Query`, `SWR`) in favor of a single local-first relational replica:
+There are no cross-object transactions. Both directions use narrow typed messages (`src/domain/ops.ts`), each **idempotent by `opId`** (the receiver records the outcome and replays it on duplicates) and **delivered at-least-once from a durable outbox** with exponential backoff until acknowledged. There is no generic workflow engine.
 
-```mermaid
-sequenceDiagram
-  participant UI as React Component (useQuery/useMutation)
-  participant W as SQLite WASM Worker (OPFS)
-  participant API as Worker (/api/sync/*)
-  participant DO as UserDO SQLite
+**Thread → User ops** (`ThreadToUserOp`): `reserve_run`, `settle_run`, `report_state` (carries a monotonic `stateSeq`, so a reordered retry cannot regress status), `set_title`, `associate_resource`, `remove_resource`, `create_child_thread`, `send_to_thread`, `acquire_lease`, `renew_lease`, `commit_checkpoint`, `release_lease`, `ack_fenced_environment`.
 
-  UI->>W: enqueueMutation (BEGIN IMMEDIATE)
-  W-->>UI: Immediate optimistic UI update (<1ms)
-  UI->>API: POST /api/sync/mutate (mutationId, name, input)
-  API->>DO: executeSyncMutation (idempotent tx + rev++)
-  DO-->>API: SyncPatch (rev, ops, ackedMutationId)
-  DO-->>UI: WSS broadcast patch to all tabs/devices
-  API-->>UI: HTTP 200 SyncPatch
-  UI->>W: applyPatch (fast path OR deterministic rebase)
-  W-->>UI: Notify subscribed tables -> useQuery re-evaluates
-```
+**User → Thread commands** (`UserToThreadCommand`): `deliver_message` (automation, webhook, parent thread), `interrupt`, `lease_fenced`, and `import_legacy` (one-time cutover from the earlier single-DO layout).
 
-### Core Primitives
+Ops that need an answer before the thread can proceed (`acquire_lease`, `renew_lease`, `commit_checkpoint`, `reserve_run`, `send_to_thread`, `create_child_thread`) are sent directly and their failure is surfaced to the caller (a run whose spend cannot be reserved fails rather than proceeding). Everything else is written to the thread's durable outbox first, then sent; a failed send is retried by the outbox with backoff. Because a thread keeps running when the User DO is briefly unreachable, a thread's own history is always consistent and only the *metadata* (status, resources, billing) catches up.
 
-- **`defineQuery({ name, tables, run })`** ([`src/sync/primitives.ts`](../src/sync/primitives.ts)): Declares a pure SQL query against the replicated schema and the exact table dependencies that invalidate it.
-- **`defineMutation({ name, inputSchema, tables, optimistic })`**: Declares a Zod-validated mutation with a deterministic optimistic SQL handler shared by both browser and server.
-- **`useQuery(query, params, fallback)`** ([`src/sync/react.tsx`](../src/sync/react.tsx)): Executes off the main thread in `sqlite-worker.ts` and automatically re-runs whenever any listed table changes (locally or via server patch).
-- **`useMutation(mutation)`**: Enqueues the mutation durably into `_sync_mutations`, applies its optimistic effect in one SQLite transaction, and submits it to `POST /api/sync/mutate`.
+Typical flow for `sendMessage`: the browser's mutation lands in the Thread DO (message + run row, one SQLite transaction) → the runner calls `reserve_run` (denied ⇒ the run fails **before any inference** with a budget/concurrency code) → tokens stream to subscribers → on completion the run and a `settle_run` (token counts) are committed and `report_state` updates the thread's status in the User DO, which re-derives `Attention/Working/Snoozed/Settled`.
 
-### Local Storage, Optimistic Rebase & Crash Recovery
-
-- **Off-Main-Thread SQLite WASM + OPFS (`src/sync/sqlite-worker.ts`)**: Uses `@sqlite.org/sqlite-wasm` with `installOpfsSAHPoolVfs` for zero-COOP/COEP OPFS persistence. Uses `navigator.locks` to prevent multi-tab OPFS contention (secondary tabs fall back seamlessly to `:memory:` SQLite and coordinate via `BroadcastChannel("starling-sync-tabs")`).
-- **Instant Cold Start**: If the persisted OPFS replica already contains synced rows (`lastRev > 0`), `StarlingSyncClient` surfaces cached threads immediately before the incremental `GET /api/sync/pull?sinceRev=N` delta completes.
-- **Deterministic Optimistic Rebase (`LocalReplicaEngine`)**: Authoritative server state is mirrored in `_sync_base_rows`. When an authoritative `SyncPatch` arrives while local unacknowledged mutations remain in `_sync_mutations`, `LocalReplicaEngine` updates `_sync_base_rows`, removes any acknowledged `mutationId`, rebuilds materialized tables from `_sync_base_rows`, and replays remaining pending mutations in `seq` order. A `4xx` server rejection removes only the rejected mutation and rebases cleanly without losing sibling edits.
-- **Offline, Crash & Corruption Recovery**:
-  - Pending mutations survive tab refreshes, crashes, and transient `5xx`/network outages in `_sync_mutations` and replay idempotently on reconnect.
-  - Missing revision gaps (`patch.rev > lastRev + 1`) automatically trigger `GET /api/sync/pull` or full snapshot resync (`GET /api/sync/snapshot`).
-  - `PRAGMA quick_check` runs on OPFS open; corrupted local files are wiped and re-bootstrapped automatically from `UserDO`.
-  - User switches or logout wipe the local OPFS pool and broadcast `"logout"` / `"auth_changed"` across tabs.
-- **High-Frequency Streaming Overlay**: Workers AI token deltas are batched every ~50ms over WebSocket (`stream_delta`) and overlaid in memory in `sqlite-worker.ts` so live typing stays smooth without churning SQLite writes; once the final assistant message commits as a transactional `SyncPatch`, the overlay clears automatically.
-- **Mechanical Replication Boundary**: `REPLICATED_TABLES`, `PRIVATE_SERVER_TABLES`, `FORBIDDEN_REPLICATED_COLUMNS`, `assertTableReplicable`, and `sanitizeRowForReplication` ([`src/sync/schema.ts`](../src/sync/schema.ts)) enforce that private server tables and secret column names can never be serialized into snapshots or patches.
+Hierarchy and resource resolution are User DO concerns: a child thread is created by `create_child_thread`, and `send_to_thread` resolves the target in the User DO and delivers a `deliver_message` command to the target's Thread DO.
 
 ---
 
-## Cloudflare Workers AI Exclusive Inference
+## Logical sandboxes and compute
 
-Starling runs **exclusively** on Cloudflare Workers AI (`env.AI` binding) with zero external AI coding agent runtimes, zero external AI SDKs, and zero user-supplied third-party API keys.
+A **sandbox** is a logical identity (`sbx-…`, DNS-safe) created for a thread only when something first needs execution. A thread that only reasons never allocates a sandbox, a lease or a container. Threads, resources and preview URLs reference only the logical id; the physical environment is `${sandboxId}-g${generation}` and changes on every new lease.
 
-### Model Selection (`src/domain/ai-config.ts`)
+**Two backends behind one interface** (`src/compute/port.ts`, `execution-port.ts`): `RawExecutionPort` is the small primitive set a backend implements (create/destroy environment, exec, read/write file, fetch a port) and `createExecutionPort` layers the canonical operations (bounded output, workspace path mapping, process supervision, checkpoint capture/restore) on top. Agents only see `ExecutionPort`.
 
-Starling configures a single centrally upgradeable default model (`DEFAULT_WORKERS_AI_MODEL` in [`src/domain/ai-config.ts`](../src/domain/ai-config.ts), overridable via `WORKERS_AI_MODEL` in `wrangler.jsonc` or per-message `@model:` directive) rather than complex multi-model routers or fallback chains:
+| Backend | Where | Reached via |
+| --- | --- | --- |
+| `cloudflare` | Managed Cloudflare Sandboxes (`ComputeHost` container DO, scheduled by the DO) | DO RPC |
+| `opensandbox` | The user's machine, running OpenSandbox | Cloudflare Tunnel hostname, protected by Access service token + a per-machine API key |
 
-| Model ID | Display Name | Context Window | Input ($/1M) | Cached Input ($/1M) | Output ($/1M) | Tool Calling | Prefix Caching | Selection Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **`@cf/deepseek-ai/deepseek-v4-flash-0731`** *(Default)* | DeepSeek V4 Flash (Workers AI) | 1,048,576 | $0.30 | $0.006 | $1.20 | Yes | Yes | **Selected default**: 1M context, native tool calling + streaming + reasoning effort, prefix caching via `x-session-affinity`, lowest cost per completed multi-step coding task. |
-| `@cf/zai-org/glm-5.3-flash` | GLM-5.3 Flash | 1,000,000 | $1.40 | $0.14 | $4.40 | Yes | Yes | Strong agentic coding and tool calling, ~4x higher token cost than DeepSeek V4 Flash. |
-| `@cf/moonshotai/kimi-k2.7-code` | Kimi K2.7 Code | 256,000 | $1.50 | $0.15 | $4.50 | Yes | Yes | Specialized coding model with fixed always-on reasoning; higher cost tier. |
-| `@cf/openai/gpt-oss-120b` | GPT-OSS 120B | 128,000 | $0.35 | $0.035 | $0.75 | Yes | No | Strong open-weight reasoning model, smaller 128K context window. |
-| `@cf/qwen/qwen3-30b-a3b-fp8` | Qwen3 30B A3B FP8 | 32,768 | $0.0509 | $0.01 | $0.335 | Yes | No | Ultra-low cost MoE model, smaller context window for complex multi-file coding. |
+### Scheduling (User DO)
 
-### Agent Loop Guarantees (`src/integrations/workers-ai/agent.ts`)
+`selectCompute` (`src/domain/compute.ts`) is intentionally tiny: filter machines to `online`, runtime-contract-compatible and under `maxConcurrent`; prefer the last machine used, then matching CPU arch, then most free capacity; otherwise fall back to cloud only if the preference and spending authorization allow it.
 
-- **Prefix Caching**: Passes `extraHeaders: { "x-session-affinity": threadId }` alongside the stable `STARLING_SYSTEM_PROMPT` prefix to maximize KV prefix cache hits ($0.006/1M cached input).
-- **Deterministic Context Compaction**: `compactConversationMessages` truncates individual tool outputs above `8,000` chars and condenses older turns once estimated context exceeds `24,000` tokens while keeping the system prefix and most recent `8` messages intact. Complete transcripts always remain persisted in `UserDO` SQLite.
-- **Hard Server-Side Quotas**: Checked strictly outside the model loop before every inference step (`WORKERS_AI_RUN_LIMITS`: `maxStepsPerRun: 12`, `maxOutputTokensPerStep: 4,096`, `maxTotalTokensPerRun: 64,000`, plus per-user monthly budget caps in `checkInferenceQuota`).
-- **Reasoning Effort Mapping**: `mapReasoningEffortToWorkersAi` maps Starling's `low | medium | high | xhigh` effort directive to Workers AI `low | high | max`.
-- **Structured Outputs**: `runWorkersAiStructuredOutput` uses native `response_format: { type: "json_schema", strict: true }` validated by Zod.
+| Preference | Behavior |
+| --- | --- |
+| `automatic` (default) | Own machine if one is usable, else managed cloud (subject to limits). |
+| `cloud_only` | Never uses machines. |
+| `own_machines_only` | Never allocates cloud compute; fails with `NO_COMPATIBLE_MACHINE` if none is usable. |
 
----
+Cloud placement is gated by the per-user concurrent-sandbox limit and the monthly budget (`CLOUD_NOT_AUTHORIZED`). Preference changes apply at the next lease renewal or placement (`PREFERENCE_CHANGED` on renewal makes the holder checkpoint and release).
 
-## Single Versioned Sandbox Image & Emulators
+### Leases and fencing
 
-Defined in [`container/Dockerfile`](../container/Dockerfile) and built by Wrangler:
+Exactly one valid lease exists per logical sandbox. A lease carries a monotonically increasing **generation** (the fencing token) and expires after `LEASE_TTL_MS` (10 minutes) unless renewed.
 
-- **Base Image**: `node:24-trixie-slim` with `COPY --from=docker.io/cloudflare/sandbox:1.0.3 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim`.
-- **Pre-Installed Toolchain**: `bash`, `ca-certificates`, `curl`, `git`, `jq`, `python3`, `ripgrep`, `pnpm`. Zero external AI coding-agent CLIs are installed in the sandbox.
-- **Pre-Installed Mockingbird Emulators** (`/opt/starling/mockingbird`, symlinked at `/usr/local/bin/mockingbird-fleet`): `@crvouga/mockingbird-fleet` plus verified emulators for `postgres`, `redis`, `aws`, `stripe`, and `resend`, exposing stable URLs for hermetic development and testing.
-- **Supervisor (`container/sandbox-supervisor.mjs`)**: Zero-dependency Node ESM supervisor invoked via `container.exec()` managing background app processes, Emulator fleet lifecycle/export/import, and git bundle+patch capture/restore with strict secret redaction.
-- **Dependency Discovery (`src/domain/project-config.ts`)**: `discoverProjectEnvironment` reads `package.json` and `.env.example` to generate portable `mockingbird.json` and `starling.json`. Unsupported dependencies (e.g., MongoDB, Kafka) return explicit compatibility errors and never silently fall back to production services.
+- `acquire_lease` is idempotent by `opId`; it reuses a valid lease when the user's preference still permits its backend, and otherwise increments the generation and returns the latest committed checkpoint to restore.
+- `commit_checkpoint` is accepted only for the **current generation** while the lease is `active` (or `expired` but not yet superseded); stale, fenced or released generations are denied, so a zombie holder can never overwrite newer state.
+- An **expired lease is not proof that compute stopped.** On expiry the User DO marks the lease expired, finalizes metering, and records the old environment in a fenced-environment list; the next grant tells its holder to destroy those environments, and a `lease_fenced` command asks the old holder to drop its session. 
+- Revoking a machine fences every lease on it, deletes its secrets and queues `lease_fenced` commands.
+- If a holder cannot reach its compute it reports `release_lease(reason: "unreachable")`; a machine is then marked `offline` and the scheduler places the sandbox elsewhere (restoring from the last checkpoint).
 
----
+### Zero idle compute
 
-## Zero-Viewer Browser-Tab Resource Model
-
-Starling intentionally avoids embedded viewers inside the IDE:
-
-- `ResourcesPane` ([`src/web/components/ResourcesPane.tsx`](../src/web/components/ResourcesPane.tsx)) renders a compact, live-synced list of associated resources with state chips and a contextual action menu (`Open in new tab`, `Require for settlement` / `Make informational`, `Ask agent to fix`, `Checkpoint & sleep`, `Reset emulator`, `Remove from thread`).
-- Clicking any resource link resolves its destination via `resolveResourceDestinationUrl` ([`src/domain/resources.ts`](../src/domain/resources.ts)) and opens it in a new browser tab (`target="_blank" rel="noopener noreferrer"`):
-  - GitHub repos, branches, PRs, issues, checks, and releases open directly on GitHub.
-  - Previews open directly on `<sandboxId>-<port>.preview.starling.codes` with a signed preview ticket.
-  - Emulators open their Mockingbird dashboard URL.
-  - Workspace files, artifacts, and sandbox logs open on `/resources/:threadId/:resourceId`, served with strict CSP (`default-src 'none'; style-src 'unsafe-inline'`).
+Nothing polls and nothing heartbeats. The only timers are Durable Object alarms, armed for a concrete deadline: lease expiry, outbox retry, snooze wake, and (while a run is active) a 60-second orphan watchdog. After the last activity the thread's alarm fires at `idleReleaseMs` (default 10 minutes, `DEFAULT_INACTIVITY_TIMEOUT_MS`), checkpoints if dirty, releases the lease and destroys the environment. A sleeping sandbox consumes no compute, and DOs hibernate. Cloud lease time is metered by duration at release/expiry.
 
 ---
 
-## Agent-Native Primitives & Repository-Owned Configuration
+## Checkpoints (`src/domain/checkpoint.ts`)
 
-Starling follows the invariant: **build primitives, not workflows; persist configuration in repositories, not proprietary databases.**
+Format v1 is provider-independent: a JSON **manifest** in R2 plus content-addressed **layers**.
 
-- **25 Composable Tool Primitives (`src/integrations/agent/tools.ts`)**: Zod-validated, tenant-authorized primitives across five fundamental domains:
-  - **Execution (7)**: `exec_command`, `process_start`, `process_stop`, `process_logs`, `fs_read`, `fs_write`, `sandbox_provision`
-  - **Threads (3)**: `thread_create_child`, `thread_send`, `thread_status`
-  - **Resources (3)**: `resource_associate`, `resource_inspect`, `resource_remove`
-  - **GitHub (10)**: `github_repos`, `github_clone`, `github_inspect`, `github_pr_create`, `github_repo_create`, `github_branch_create`, `github_issue_manage`, `github_workflow_runs`, `github_webhooks`, `github_deployments`
-  - **Emulator (2)**: `mockingbird_discover`, `mockingbird_fleet_control`
-- **Intent-Driven UI (`src/domain/intents.ts`)**: Shortcuts (`Add Emulator`, `Add Script`, `Start Preview`, `Configure CI`, `Run Tests`, `Configure Deployment`, etc.) compose visible user messages into the active **Thread** rather than hidden configuration wizards.
-- **Repository Portability**: Capabilities live in standard repository files (`package.json`, `mockingbird.json`, `.github/workflows/`, `.env.example`, `wrangler.jsonc`), keeping every repository 100% portable outside Starling.
-- **Deterministic Boundaries**: Thread navigation, lifecycle derivation (`deriveThreadLifecycle`), authorization, quotas, webhook HMAC verification, and sandbox checkpointing always execute deterministically—never via an LLM.
+- Captured: the repository including `.git` and uncommitted/untracked-but-not-ignored changes, other workspace files, the Mockingbird emulator archive, and the startup configuration (process name/command/cwd/port) to restart after restore.
+- Never captured: OS files, image contents, reconstructible dependency/build/cache directories (`node_modules`, `.cache`, `dist`, `target`, …, see `CHECKPOINT_EXCLUDED_DIRS`), temp files, process memory. There is no live migration.
+- Layers are gzip tarballs holding only files changed since the parent checkpoint (`diffFileIndex`); unchanged files are never re-uploaded. The manifest lists every file with its layer; chain length is bounded (`maxLayerChain`).
+- Keys: `tenants/<user>/checkpoints/<sandbox>/<generation>-<seq>.json` and `tenants/<user>/caches/cas/<sha256>`; content addressing dedupes only within one user's data.
+- Restore works across cloud↔cloud, cloud↔machine and machine↔machine because the manifest records only workspace content and the runtime contract version and CPU arch, never provider details. Manifests are validated on read (`parseCheckpointManifest`: version, safe relative paths, digests, layer references).
+- Limits: 50,000 files, 50 MiB per file, 512 MiB total.
+
+A checkpoint is taken at the end of a turn when the workspace is dirty, before an idle release, and on a user "checkpoint & sleep"; it is committed to the User DO with `commit_checkpoint` (fenced as above). If the pre-release checkpoint fails, the environment is left running (bounded by its lease TTL) rather than destroying uncheckpointed work. The User DO keeps the latest 3 checkpoints per sandbox; on each commit the session deletes the superseded manifests and any layers no retained manifest references. A daily cron removes `artifacts/` objects older than 30 days.
 
 ---
 
-## UI System & Optional HeroUI Pro Licensing
+## Previews
 
-- All UI surfaces consume semantic Tailwind v4 + HeroUI v3 design tokens in [`src/web/styles/theme.css`](../src/web/styles/theme.css); raw hex/rgb/hsl color literals outside `theme.css` fail `npm run arch:check`.
-- [`vite.config.ts`](../vite.config.ts) resolves `#ui-kit` at build time:
-  - **HeroUI Pro (`src/web/ui/pro-kit.tsx`)**: Enabled automatically when licensed `@heroui-pro/react` (optional dependency) is authenticated via `npx heroui-pro login` or `HEROUI_AUTH_TOKEN`.
-  - **HeroUI OSS (`src/web/ui/oss-kit.tsx`)**: License-clean automatic fallback composing MIT-licensed `@heroui/react` primitives when Pro credentials are absent.
+A preview is just another resource of the thread's sandbox. URLs name the **logical** sandbox: `https://<sandboxId>-<port>.<PREVIEW_DOMAIN>/`. On each request the Worker resolves the sandbox's *current* assignment through the User DO and forwards over the execution port (HTTP and WebSocket upgrades, so HMR works), so the URL is stable across relocation between machines or clouds. A sandbox with no active lease answers `503` and does **not** allocate compute. Each preview has its own origin; the IDE never embeds previews (no iframes) and opens them in separate tabs.
+
+Authentication: `POST /api/threads/:id/preview` (Clerk-authenticated) returns a URL carrying an HMAC ticket scoped to `(userId, sandboxId, port, expiry)`. The preview host exchanges it for a host-only `HttpOnly; Secure` cookie and strips it from the URL; the ticket is never forwarded into the sandbox.
+
+---
+
+## Agent runtime
+
+Workers AI (`env.AI`, default `@cf/deepseek-ai/deepseek-v4-flash-0731`) is the only model provider. The agent loop runs in the `ThreadDO`, never inside a sandbox. Tools (`exec_command`, process and file tools, `sandbox_provision`, `thread_*`, `resource_*`, `github_*`, Mockingbird) are Zod-validated and tenant-authorized. Execution tools go through `SandboxSession.use`, which acquires/renews a lease and restores a checkpoint on demand, and relocates the sandbox transparently if its environment disappears. User metadata changes go through `ThreadToUserOp`s.
+
+**Brokered Git.** Sandboxes never hold GitHub credentials. Clone downloads a tarball with the user's token inside the Worker and unpacks it into the sandbox; push reads changed files from the sandbox and commits through the GitHub Git Data API (`src/worker/git-broker.ts`; at most 300 files and 5 MiB per file per push).
+
+**Cost controls that sit outside the agent:** per-run token reservation (`reserve_run` before the first token, `settle_run` with actual usage), monthly budget, per-user concurrency, step and token caps (`MAX_AGENT_STEPS`, `MAX_RUN_TOKENS`), streaming batched in memory (no per-token writes), bounded tool output and log sizes.
+
+---
+
+## External automation
+
+An existing HTTP API triggers threads: `POST /api/automation/threads` with `Authorization: Bearer sta_<…>`. Credentials are created in Settings → Automation (`/api/automation/credentials`), shown once, stored hashed, revocable; the secret embeds the user id only for routing and is verified against the stored hash. GitHub issue automation via signed webhooks is allowlist-only (see [SECURITY.md](./SECURITY.md)).
+
+---
+
+## Enforced invariants
+
+`node scripts/arch-check.ts` (part of `npm run verify`) fails on:
+
+1. runtime import cycles in `src/` (type-only imports are erased and ignored);
+2. a non-pure `src/domain/` (no `node:`, `cloudflare:`, framework, network or `src/*` imports);
+3. raw colors outside the theme; competing database/queue/state/AI dependencies;
+4. exclusive Workers AI and Clerk usage; no integrated viewers;
+5. replication-boundary exports and the canonical vocabulary/glossary;
+6. any Durable Object class beyond `UserDO`, `ThreadDO`, `ComputeHost`, any wrangler binding/migration for others, and D1/KV/Hyperdrive/Queues/Vectorize/etc. bindings;
+7. Cloudflare/HTTP-framework imports inside the host-agnostic runtimes and stores, and the User DO importing agent or sandbox-session code.
+
+---
+
+## Decisions and limitations
+
+Decisions:
+
+- **Cloudflare Agents SDK is not adopted.** Its state sync and WebSocket model would compete with the single sync protocol the browser database already uses, and `ThreadRuntime`/`UserRuntime` already provide what we would use it for (hibernating sockets, alarms, durable outboxes) while staying host-agnostic and testable in `World`.
+- **No D1/Redis/queues/extra DOs.** Cross-object delivery is a durable outbox plus idempotent ops, not a workflow engine.
+- **Approvals provide gate parity only**: approval cards gate the same mutating tools as before; this architecture adds no new approval policy.
+
+Known limitations (not hidden by the tests):
+
+- Nothing here has been run against real Cloudflare, OpenSandbox, GitHub Actions or a browser; the simulation (`World`) runs the production runtimes, but containers, tunnels, Access, Workers AI and OPFS are faked or absent. See the verification section of the README.
+- The default idle-release of 10 minutes is a guess, not a measurement.
+- Legacy sandbox checkpoints from the previous single-sandbox design are not migrated; conversation rows are (via `import_legacy`).
+- A machine is marked **offline** after an unreachable release and must be re-verified manually (Settings → Compute); there is no polling or heartbeat to bring it back.
+- A long agent run is a floating promise inside the Thread DO guarded by a 60-second watchdog alarm; if the object is evicted mid-run the run is failed on recovery and the thread continues from its history.
+- Work done since the last checkpoint can be lost if the lease expires mid-run (checkpoints are taken at turn end and before release, not continuously).
+- Preference changes take effect at the next lease renewal or placement, not instantly.
+- Previews: a ticket is valid for up to one hour and there is no per-request revocation.
+- `GET /enroll/:token` is unauthenticated and not rate-limited; an invalid token cannot enroll anything, but bogus tokens can cause empty User DOs to be instantiated.
+- `ComputeUnavailableError` codes degrade across DO RPC (they surface as `ENVIRONMENT_GONE`).
+- Large checkpoint layers are held in memory (512 MiB cap) against a 128 MB Durable Object memory limit; a repository whose `.git` has more than 50,000 loose objects exceeds `maxFiles`.
+- Infrastructure limitations of machines and deployment are listed in [MACHINES.md](./MACHINES.md), [SECURITY.md](./SECURITY.md) and [DEPLOYMENT.md](./DEPLOYMENT.md).

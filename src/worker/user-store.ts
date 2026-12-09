@@ -1,15 +1,26 @@
-import { DEFAULT_WORKERS_AI_MODEL, WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
+import { WORKERS_AI_RUN_LIMITS, DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import {
   addSandboxUsage,
   checkComputeQuota,
-  checkInferenceQuota,
   CONTAINER_PROFILES,
   createEmptyUsageCounters,
   estimateMonthlyCost,
+  estimateRunReservationUsd,
+  estimateSandboxSecondsUsd,
   type CostBreakdown,
-  type QuotaDecision,
   type UsageCounters,
 } from "../domain/cost.ts";
+import {
+  environmentIdFor,
+  LEASE_TTL_MS,
+  RUNTIME_CONTRACT_VERSION,
+  selectCompute,
+  type ComputeBackend,
+  type CpuArch,
+  type MachineAccess,
+  type MachineCandidate,
+  type MachineStatus,
+} from "../domain/compute.ts";
 import {
   evaluateSnoozeWake,
   type ProviderFailureState,
@@ -17,15 +28,16 @@ import {
   type SnoozeWakeEventType,
 } from "../domain/lifecycle.ts";
 import {
-  upsertResourceAssociation,
-  type ResourceAssociation,
-} from "../domain/resources.ts";
+  outboxBackoffMs,
+  ThreadToUserOpSchema,
+  type LeaseGrant,
+  type ThreadToUserOp,
+  type ThreadToUserResult,
+  LEGACY_CONVERSATION_TABLES,
+  type UserToThreadCommand,
+} from "../domain/ops.ts";
+import { upsertResourceAssociation, type ResourceAssociation } from "../domain/resources.ts";
 import { redactSecrets } from "../domain/security.ts";
-import type {
-  ApprovalRequest,
-  ThreadSnapshot,
-  TimelineItem,
-} from "../domain/thread.ts";
 import {
   createRandomIdGenerator,
   DEFAULT_USER_PREFERENCES,
@@ -38,22 +50,21 @@ import {
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
 import {
   MUTATION_REGISTRY,
-  nextSeq,
   recomputeThreadLifecycleInSql,
   upsertResourceRowInSql,
   type SyncMutationName,
 } from "../sync/mutations.ts";
-import { getProfile, getThreadSnapshot, getThreads, mapResourceRow } from "../sync/queries.ts";
+import { getProfile, mapResourceRow } from "../sync/queries.ts";
 import {
-  REPLICATED_SCHEMA_DDL,
+  USER_SOURCE_DDL,
   REPLICATED_TABLE_SCHEMAS,
-  REPLICATED_TABLES,
   sanitizeRowForReplication,
   SYNC_SCHEMA_VERSION,
-  type ReplicatedTable,
+  USER_SOURCE_TABLES,
   type SyncPatch,
   type SyncRowOp,
   type SyncSnapshot,
+  type UserSourceTable,
 } from "../sync/schema.ts";
 import type { SqlStoragePort } from "./storage.ts";
 
@@ -62,52 +73,14 @@ export type { UserProfile };
 export interface UserUsageReport {
   readonly counters: UsageCounters;
   readonly cost: CostBreakdown;
-  readonly activeSandboxes: readonly string[];
+  readonly reservedUsd: number;
+  readonly activeCloudSandboxes: number;
   readonly maxConcurrentSandboxes: number;
   readonly monthlyBudgetUsd: number;
 }
 
-export type ThreadAgentEvent =
-  | { readonly type: "message_delta"; readonly itemId?: string; readonly delta: string }
-  | { readonly type: "reasoning_delta"; readonly itemId?: string; readonly delta: string }
-  | {
-      readonly type: "command_output_delta";
-      readonly itemId?: string;
-      readonly command?: string;
-      readonly delta: string;
-    }
-  | { readonly type: "file_change_delta"; readonly diff: string }
-  | {
-      readonly type: "approval_requested";
-      readonly requestId: string | number;
-      readonly kind: "command_execution" | "file_change" | "destructive_action";
-      readonly title: string;
-      readonly description: string;
-      readonly command?: string;
-      readonly filePaths?: readonly string[];
-    }
-  | {
-      readonly type: "token_usage_updated";
-      readonly inputTokens: number;
-      readonly cachedInputTokens?: number;
-      readonly outputTokens: number;
-    }
-  | {
-      readonly type: "provider_error";
-      readonly code: string;
-      readonly message: string;
-      readonly kind: ProviderFailureState["kind"];
-      readonly recoverable: boolean;
-    }
-  | {
-      readonly type: "turn_completed";
-      readonly status: "completed" | "failed" | "interrupted";
-      readonly error?: { readonly code: string; readonly message: string };
-    };
-
 export interface UserStoreHooks {
   onPatch?: (patch: SyncPatch) => void;
-  onScheduleAlarm?: (atMs: number) => void | Promise<void>;
 }
 
 const SERVER_PRIVATE_DDL = `
@@ -115,16 +88,94 @@ const SERVER_PRIVATE_DDL = `
     delivery_id TEXT PRIMARY KEY,
     received_at_ms INTEGER NOT NULL
   );
-  CREATE TABLE IF NOT EXISTS private_active_sandboxes (
-    sandbox_id TEXT PRIMARY KEY,
-    thread_id TEXT NOT NULL,
-    started_at_ms INTEGER NOT NULL
-  );
   CREATE TABLE IF NOT EXISTS private_usage_monthly (
     period_key TEXT PRIMARY KEY,
     counters_json TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS private_sandbox_state (
+    sandbox_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL UNIQUE,
+    generation INTEGER NOT NULL DEFAULT 0,
+    checkpoint_seq INTEGER NOT NULL DEFAULT 0,
+    arch TEXT,
+    last_machine_id TEXT,
+    created_at_ms INTEGER NOT NULL
+  );
+  -- Exactly one lease row per logical sandbox: the primary key makes concurrent valid leases unrepresentable.
+  CREATE TABLE IF NOT EXISTS private_leases (
+    sandbox_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL,
+    thread_id TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    machine_id TEXT,
+    environment_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    acquired_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    accounted_until_ms INTEGER NOT NULL,
+    released_at_ms INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_leases_status_expiry ON private_leases(status, expires_at_ms);
+  CREATE INDEX IF NOT EXISTS idx_leases_machine ON private_leases(machine_id, status);
+  CREATE TABLE IF NOT EXISTS private_fenced_environments (
+    sandbox_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    backend TEXT NOT NULL,
+    machine_id TEXT,
+    environment_id TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (sandbox_id, generation)
+  );
+  CREATE TABLE IF NOT EXISTS private_checkpoints (
+    sandbox_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    manifest_key TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    arch TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (sandbox_id, seq)
+  );
+  CREATE TABLE IF NOT EXISTS private_reservations (
+    run_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    reserved_usd REAL NOT NULL,
+    created_at_ms INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS private_machine_secrets (
+    machine_id TEXT PRIMARY KEY,
+    tunnel_id TEXT,
+    endpoint TEXT,
+    api_key TEXT
+  );
+  CREATE TABLE IF NOT EXISTS private_enrollments (
+    token_hash TEXT PRIMARY KEY,
+    machine_id TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    used_at_ms INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS private_automation_credentials (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    secret_hash TEXT NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS private_processed_ops (
+    op_id TEXT PRIMARY KEY,
+    result_json TEXT NOT NULL,
+    processed_at_ms INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS private_outbox (
+    op_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    command_json TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_outbox_due ON private_outbox(next_attempt_at_ms);
   CREATE TABLE IF NOT EXISTS _server_revisions (
     rev INTEGER PRIMARY KEY AUTOINCREMENT,
     mutation_id TEXT,
@@ -140,14 +191,24 @@ const SERVER_PRIVATE_DDL = `
 `;
 
 const MAX_RETAINED_REVISIONS = 500;
+const KEEP_CHECKPOINTS = 3;
+const OP_LEDGER_RETENTION_MS = 14 * 24 * 60 * 60 * 1_000;
+
+type Row = Record<string, unknown>;
+
+export interface MachineAccessRecord {
+  readonly machineId: string;
+  readonly tunnelId: string | null;
+  readonly access: MachineAccess | null;
+}
 
 /**
- * Single authoritative per-user SQLite store backing `UserDO` (and `npm run Localhost`).
+ * Authoritative per-user relational store backing the User Durable Object.
  *
- * Holds ALL normalized client-visible relational tables (`REPLICATED_TABLES`) plus
- * strictly private server-only tables (`private_*`). Every state transition commits
- * atomically, computes minimal row-level `SyncRowOp[]` diffs, appends a monotonic `rev`,
- * and broadcasts a transactional `SyncPatch` to connected client SQLite replicas.
+ * Owns ALL application metadata in one SQLite database so hierarchy, resource resolution,
+ * lifecycle derivation, compute scheduling and spending limits are ordinary transactions.
+ * It never runs agent loops or handles token streams (that is the Thread Durable Object's job);
+ * it only receives narrow, idempotent typed operations from threads (`applyThreadOp`).
  */
 export class UserStore {
   readonly #sql: SqlStoragePort;
@@ -170,92 +231,166 @@ export class UserStore {
     this.#ids = options?.ids ?? createRandomIdGenerator();
     this.#hooks = options?.hooks ?? {};
     this.#defaultModel = options?.defaultModel ?? DEFAULT_WORKERS_AI_MODEL;
-    this.#initSchema();
+    this.#sql.exec(USER_SOURCE_DDL);
+    this.#sql.exec(SERVER_PRIVATE_DDL);
+    this.#migrateLegacyLayout();
   }
 
-  #initSchema(): void {
-    this.#sql.exec(REPLICATED_SCHEMA_DDL);
-    this.#sql.exec(SERVER_PRIVATE_DDL);
-    // Cleanly upgrade legacy v1 local SQLite `resources` table (missing `row_id` composite PK).
-    const cols = this.#sql
-      .exec<{ name: string }>("PRAGMA table_info(resources)")
-      .toArray()
-      .map((c) => c.name);
-    if (cols.length > 0 && !cols.includes("row_id")) {
-      this.#sql.exec("DROP TABLE resources");
-      this.#sql.exec(REPLICATED_SCHEMA_DDL);
+  // ===========================================================================
+  // Cutover from the legacy single-DO layout (conversation rows lived in this database)
+  // ===========================================================================
+
+  #columnsOf(table: string): Set<string> {
+    return new Set(this.#sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map((r) => r.name));
+  }
+
+  /**
+   * Idempotent. Adds columns introduced since the legacy schema, then moves conversation rows to their Thread
+   * DOs through the durable command outbox. Rows are deleted only after the Thread DO acknowledges, so a
+   * crash at any point re-sends (the import is INSERT OR IGNORE by primary key).
+   */
+  #migrateLegacyLayout(): void {
+    const addColumns = (table: string, defs: Record<string, string>) => {
+      const have = this.#columnsOf(table);
+      for (const [column, def] of Object.entries(defs)) {
+        if (!have.has(column)) this.#sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+      }
+    };
+    addColumns("user_profile", { compute_preference: "TEXT NOT NULL DEFAULT 'automatic'" });
+    addColumns("threads", {
+      agent_run_id: "TEXT",
+      agent_run_status: "TEXT",
+      agent_error_code: "TEXT",
+      agent_error_message: "TEXT",
+      agent_state_seq: "INTEGER NOT NULL DEFAULT 0",
+      queued_count: "INTEGER NOT NULL DEFAULT 0",
+      pending_approvals: "INTEGER NOT NULL DEFAULT 0",
+      sandbox_id: "TEXT",
+    });
+    this.#sql.exec("DROP TABLE IF EXISTS private_active_sandboxes");
+
+    const existing = new Set(
+      this.#sql
+        .exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .toArray()
+        .map((r) => r.name),
+    );
+    const legacy = LEGACY_CONVERSATION_TABLES.filter((t) => existing.has(t));
+    if (legacy.length === 0) return;
+
+    // Threads whose legacy run never finished are marked failed now; the Thread DO fails the same run row.
+    if (existing.has("runs")) {
+      const nowMs = this.#clock.now();
+      const stuck = this.#sql
+        .exec<{ thread_id: string; id: string }>(
+          "SELECT thread_id, id FROM runs WHERE status IN ('running','queued','waiting_approval','waiting_input')",
+        )
+        .toArray();
+      for (const run of stuck) {
+        this.#sql.exec(
+          `UPDATE threads SET agent_run_id = ?, agent_run_status = 'failed', agent_error_code = 'RUN_INTERRUPTED',
+             agent_error_message = 'The agent run was interrupted by the platform upgrade. Send a message to continue.',
+             updated_at_ms = ? WHERE id = ? AND agent_run_id IS NULL`,
+          run.id,
+          nowMs,
+          run.thread_id,
+        );
+        recomputeThreadLifecycleInSql(this.#sql, run.thread_id, nowMs);
+      }
+    }
+
+    const MAX_CHUNK_BYTES = 256_000;
+    for (const table of legacy) {
+      const rows = this.#sql.exec<Record<string, unknown>>(`SELECT * FROM ${table} ORDER BY thread_id, seq`).toArray();
+      let chunk: Record<string, unknown>[] = [];
+      let bytes = 0;
+      const flush = () => {
+        if (chunk.length === 0) return;
+        this.#enqueueCommand({
+          kind: "import_legacy",
+          opId: `legacy:${table}:${String(chunk[0]!.id)}`,
+          threadId: String(chunk[0]!.thread_id),
+          table,
+          rows: chunk,
+        });
+        chunk = [];
+        bytes = 0;
+      };
+      for (const row of rows) {
+        const size = JSON.stringify(row).length;
+        if (chunk.length > 0 && (chunk[0]!.thread_id !== row.thread_id || chunk.length >= 200 || bytes + size > MAX_CHUNK_BYTES)) flush();
+        chunk.push(row);
+        bytes += size;
+      }
+      flush();
+      if (rows.length === 0) this.#sql.exec(`DROP TABLE ${table}`);
     }
   }
 
-  getCurrentRev(): number {
-    const row = this.#sql
-      .exec<{ m: number | null }>("SELECT MAX(rev) AS m FROM _server_revisions")
-      .toArray()[0];
-    return row?.m ?? 0;
+  /** After the Thread DO acknowledged an import chunk, its rows leave this database; empty legacy tables are dropped. */
+  #finishLegacyImport(commandJson: string): void {
+    const command = JSON.parse(commandJson) as UserToThreadCommand;
+    if (command.kind !== "import_legacy") return;
+    if (!(LEGACY_CONVERSATION_TABLES as readonly string[]).includes(command.table)) return;
+    for (const row of command.rows) this.#sql.exec(`DELETE FROM ${command.table} WHERE id = ?`, String(row.id));
+    const left = this.#sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM ${command.table}`).toArray()[0]?.c ?? 0;
+    if (left === 0) this.#sql.exec(`DROP TABLE ${command.table}`);
   }
 
-  #snapshotReplicatedState(): Map<ReplicatedTable, Map<string, string>> {
-    const state = new Map<ReplicatedTable, Map<string, string>>();
-    for (const table of REPLICATED_TABLES) {
+  // ===========================================================================
+  // Replicated change log (revision per commit; row-level diffs)
+  // ===========================================================================
+
+  getCurrentRev(): number {
+    return (
+      this.#sql.exec<{ m: number | null }>("SELECT MAX(rev) AS m FROM _server_revisions").toArray()[0]
+        ?.m ?? 0
+    );
+  }
+
+  #snapshotState(): Map<UserSourceTable, Map<string, string>> {
+    const state = new Map<UserSourceTable, Map<string, string>>();
+    for (const table of USER_SOURCE_TABLES) {
       const schema = REPLICATED_TABLE_SCHEMAS[table];
-      const rows = this.#sql
-        .exec<Record<string, unknown>>(`SELECT * FROM ${table}`)
-        .toArray();
       const map = new Map<string, string>();
-      for (const row of rows) {
+      for (const row of this.#sql.exec<Row>(`SELECT * FROM ${table}`).toArray()) {
         const clean = sanitizeRowForReplication(table, row);
-        const pk = String(clean[schema.pkColumn] ?? "");
-        map.set(pk, JSON.stringify(clean));
+        map.set(String(clean[schema.pkColumn] ?? ""), JSON.stringify(clean));
       }
       state.set(table, map);
     }
     return state;
   }
 
-  #diffReplicatedStates(
-    before: Map<ReplicatedTable, Map<string, string>>,
-    after: Map<ReplicatedTable, Map<string, string>>,
+  #diff(
+    before: Map<UserSourceTable, Map<string, string>>,
+    after: Map<UserSourceTable, Map<string, string>>,
   ): SyncRowOp[] {
     const ops: SyncRowOp[] = [];
-    for (const table of REPLICATED_TABLES) {
-      const prevMap = before.get(table)!;
-      const nextMap = after.get(table)!;
-      for (const [pk, nextJson] of nextMap.entries()) {
-        if (prevMap.get(pk) !== nextJson) {
-          ops.push({
-            table,
-            op: "upsert",
-            pk,
-            row: JSON.parse(nextJson) as Record<string, unknown>,
-          });
+    for (const table of USER_SOURCE_TABLES) {
+      const prev = before.get(table)!;
+      const next = after.get(table)!;
+      for (const [pk, json] of next) {
+        if (prev.get(pk) !== json) {
+          ops.push({ table, op: "upsert", pk, row: JSON.parse(json) as Row });
         }
       }
-      for (const pk of prevMap.keys()) {
-        if (!nextMap.has(pk)) {
-          ops.push({ table, op: "delete", pk });
-        }
-      }
+      for (const pk of prev.keys()) if (!next.has(pk)) ops.push({ table, op: "delete", pk });
     }
     return ops;
   }
 
-  /**
-   * Executes a server mutation atomically, computes exact replicated row diffs,
-   * appends a monotonic revision, and notifies connected WebSocket replicas.
-   */
-  #commitReplicatedChange<T>(
+  /** Runs `fn`, emits the exact row diff as one monotonic revision (or none if nothing changed). */
+  #commit<T>(
     options: { ackedMutationId?: string; emitEmptyForAck?: boolean },
     fn: () => T,
   ): { value: T; patch: SyncPatch | null } {
-    const before = this.#snapshotReplicatedState();
+    const before = this.#snapshotState();
     const value = fn();
-    const after = this.#snapshotReplicatedState();
-    const ops = this.#diffReplicatedStates(before, after);
-
+    const ops = this.#diff(before, this.#snapshotState());
     if (ops.length === 0 && !(options.ackedMutationId && options.emitEmptyForAck)) {
       return { value, patch: null };
     }
-
     const nowMs = this.#clock.now();
     this.#sql.exec(
       "INSERT INTO _server_revisions (mutation_id, ops_json, created_at_ms) VALUES (?, ?, ?)",
@@ -267,134 +402,60 @@ export class UserStore {
     if (rev > MAX_RETAINED_REVISIONS) {
       this.#sql.exec("DELETE FROM _server_revisions WHERE rev <= ?", rev - MAX_RETAINED_REVISIONS);
     }
-
     const patch: SyncPatch = {
+      source: "user",
       rev,
       ops,
       ackedMutationId: options.ackedMutationId,
       createdAtMs: nowMs,
     };
     this.#hooks.onPatch?.(patch);
-    this.#scheduleNextAlarmIfNeeded();
     return { value, patch };
   }
 
-  #scheduleNextAlarmIfNeeded(): void {
-    const nowMs = this.#clock.now();
-    let earliest: number | null = null;
-    const snoozed = this.#sql
-      .exec<{ snoozed_until_ms: number }>(
-        "SELECT snoozed_until_ms FROM threads WHERE snoozed_until_ms IS NOT NULL",
-      )
-      .toArray();
-    for (const row of snoozed) {
-      if (earliest === null || row.snoozed_until_ms < earliest) {
-        earliest = row.snoozed_until_ms;
-      }
-    }
-    const blocking = this.#sql
-      .exec<{ last_synced_at_ms: number; stale_after_ms: number }>(
-        "SELECT last_synced_at_ms, stale_after_ms FROM resources WHERE role = 'blocking' AND resolution != 'resolved' AND stale_after_ms IS NOT NULL",
-      )
-      .toArray();
-    for (const r of blocking) {
-      const staleAt = r.last_synced_at_ms + r.stale_after_ms;
-      if (staleAt > nowMs && (earliest === null || staleAt < earliest)) {
-        earliest = staleAt;
-      }
-    }
-    if (earliest !== null) {
-      void this.#hooks.onScheduleAlarm?.(earliest);
-    }
-  }
-
-  // =========================================================================
-  // Sync Protocol: Initial Snapshot, Delta Pull, and Authoritative Mutations
-  // =========================================================================
-
-  /**
-   * Produces an authoritative snapshot containing strictly `REPLICATED_TABLES`.
-   * Supports bounded message history per thread to prevent unbounded memory growth.
-   */
-  getSnapshot(options?: { maxMessagesPerThread?: number }): SyncSnapshot {
+  getSnapshot(): SyncSnapshot {
     const profile = this.getProfile();
-    const maxMessages = options?.maxMessagesPerThread ?? 500;
-    const tables = {} as Record<ReplicatedTable, Record<string, unknown>[]>;
-    let bounded = false;
-
-    for (const table of REPLICATED_TABLES) {
-      if (table === "messages") {
-        const rows = this.#sql
-          .exec<Record<string, unknown>>(
-            `SELECT * FROM (
-              SELECT m.*,
-                ROW_NUMBER() OVER (PARTITION BY m.thread_id ORDER BY m.seq DESC) AS rn
-              FROM messages m
-            ) WHERE rn <= ? ORDER BY thread_id ASC, seq ASC`,
-            maxMessages,
-          )
-          .toArray();
-        const totalMsgCount =
-          this.#sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM messages").toArray()[0]?.c ?? 0;
-        if (totalMsgCount > rows.length) bounded = true;
-        tables[table] = rows.map((r) => sanitizeRowForReplication(table, r));
-      } else {
-        const rows = this.#sql.exec<Record<string, unknown>>(`SELECT * FROM ${table}`).toArray();
-        tables[table] = rows.map((r) => sanitizeRowForReplication(table, r));
-      }
+    const tables: SyncSnapshot["tables"] = {};
+    for (const table of USER_SOURCE_TABLES) {
+      tables[table] = this.#sql
+        .exec<Row>(`SELECT * FROM ${table}`)
+        .toArray()
+        .map((r) => sanitizeRowForReplication(table, r));
     }
-
     return {
+      source: "user",
       schemaVersion: SYNC_SCHEMA_VERSION,
       userId: profile.userId,
       rev: this.getCurrentRev(),
-      bounded,
+      bounded: false,
       tables,
     };
   }
 
-  /**
-   * Returns incremental patches `(sinceRev..currentRev]` when revision history is available,
-   * or falls back cleanly to a full snapshot recovery when `sinceRev` predates retained history.
-   */
   pullSince(sinceRev: number):
     | { readonly mode: "patches"; readonly currentRev: number; readonly patches: SyncPatch[] }
     | { readonly mode: "snapshot"; readonly snapshot: SyncSnapshot } {
     const currentRev = this.getCurrentRev();
-    if (sinceRev < 0 || sinceRev > currentRev) {
-      return { mode: "snapshot", snapshot: this.getSnapshot() };
-    }
-    if (sinceRev === currentRev) {
-      return { mode: "patches", currentRev, patches: [] };
-    }
-
+    if (sinceRev < 0 || sinceRev > currentRev) return { mode: "snapshot", snapshot: this.getSnapshot() };
+    if (sinceRev === currentRev) return { mode: "patches", currentRev, patches: [] };
     const minRetained =
       this.#sql.exec<{ m: number | null }>("SELECT MIN(rev) AS m FROM _server_revisions").toArray()[0]
         ?.m ?? null;
-
-    if (sinceRev === 0 && (minRetained === null || minRetained > 1)) {
+    if ((sinceRev === 0 && (minRetained === null || minRetained > 1)) ||
+        (minRetained !== null && sinceRev + 1 < minRetained)) {
       return { mode: "snapshot", snapshot: this.getSnapshot() };
     }
-    if (minRetained !== null && sinceRev + 1 < minRetained) {
-      return { mode: "snapshot", snapshot: this.getSnapshot() };
-    }
-
     const rows = this.#sql
-      .exec<{
-        rev: number;
-        mutation_id: string | null;
-        ops_json: string;
-        created_at_ms: number;
-      }>(
+      .exec<{ rev: number; mutation_id: string | null; ops_json: string; created_at_ms: number }>(
         "SELECT rev, mutation_id, ops_json, created_at_ms FROM _server_revisions WHERE rev > ? ORDER BY rev ASC",
         sinceRev,
       )
       .toArray();
-
     return {
       mode: "patches",
       currentRev,
       patches: rows.map((r) => ({
+        source: "user" as const,
         rev: r.rev,
         ops: JSON.parse(r.ops_json) as SyncRowOp[],
         ackedMutationId: r.mutation_id ?? undefined,
@@ -404,127 +465,85 @@ export class UserStore {
   }
 
   /**
-   * Authoritatively executes any client mutation with idempotency (`mutationId`),
-   * Zod schema validation, tenant enforcement, and transactional `SyncPatch` emission.
+   * Executes a user-source client mutation: idempotent by `mutationId`, schema-validated, one
+   * SQLite transaction, one revision. Thread-source mutations are rejected here by construction.
    */
   executeClientMutation(params: {
     actorUserId: string;
     mutationId: string;
     name: SyncMutationName;
     input: unknown;
-    clientNowMs?: number;
-  }): {
-    deduplicated: boolean;
-    patch: SyncPatch | null;
-    result: Record<string, unknown>;
-  } {
+  }): { deduplicated: boolean; patch: SyncPatch | null; result: Record<string, unknown> } {
     const profile = this.getProfile(params.actorUserId);
-    if (profile.userId !== params.actorUserId) {
-      throw new Error("Cross-tenant mutation forbidden");
-    }
+    if (profile.userId !== params.actorUserId) throw new Error("Cross-tenant mutation forbidden");
 
     const existing = this.#sql
       .exec<{ rev: number; result_json: string }>(
         "SELECT rev, result_json FROM _server_processed_mutations WHERE mutation_id = ?",
         params.mutationId,
       )
-      .toArray();
-    if (existing.length > 0) {
+      .toArray()[0];
+    if (existing) {
       const revRow = this.#sql
         .exec<{ rev: number; mutation_id: string | null; ops_json: string; created_at_ms: number }>(
           "SELECT rev, mutation_id, ops_json, created_at_ms FROM _server_revisions WHERE rev = ?",
-          existing[0]!.rev,
+          existing.rev,
         )
         .toArray()[0];
       return {
         deduplicated: true,
         patch: revRow
           ? {
+              source: "user",
               rev: revRow.rev,
               ops: JSON.parse(revRow.ops_json) as SyncRowOp[],
               ackedMutationId: revRow.mutation_id ?? params.mutationId,
               createdAtMs: revRow.created_at_ms,
             }
           : null,
-        result: JSON.parse(existing[0]!.result_json) as Record<string, unknown>,
+        result: JSON.parse(existing.result_json) as Record<string, unknown>,
       };
     }
 
     const def = MUTATION_REGISTRY[params.name];
-    if (!def) {
-      throw new Error(`Unknown mutation '${params.name}'`);
+    if (!def) throw new Error(`Unknown mutation '${params.name}'`);
+    if (def.source !== "user") {
+      throw new Error(`Mutation '${params.name}' is owned by a Thread Durable Object`);
     }
     const parsedInput = def.inputSchema.parse(params.input);
     const nowMs = this.#clock.now();
 
-    const { value: result, patch } = this.#commitReplicatedChange(
-      { ackedMutationId: params.mutationId, emitEmptyForAck: true },
-      () => {
-        if (def.optimistic) {
-          (def.optimistic as (sql: SqlStoragePort, inp: unknown, ctx: unknown) => void)(
-            this.#sql,
-            parsedInput,
-            {
-              mutationId: params.mutationId,
-              userId: profile.userId,
-              nowMs,
-              defaultModel: this.#defaultModel,
-            },
-          );
-        }
-
-        // Return structured execution hints for server-side side effects (e.g., starting Workers AI run).
-        if (params.name === "createThread") {
-          const inp = parsedInput as { threadId: string; initialMessage?: string; runId?: string };
-          const hasInitial = Boolean(inp.initialMessage?.trim());
-          return {
-            threadId: inp.threadId,
-            action: hasInitial ? "started_run" : "created",
-            runId: hasInitial ? (inp.runId ?? `run_${params.mutationId}`) : undefined,
-          };
-        }
-        if (params.name === "sendMessage") {
-          const inp = parsedInput as {
-            threadId: string;
-            messageId: string;
-            runId?: string;
-            mode?: "send" | "queue" | "steer";
-          };
-          const runId = inp.runId ?? `run_${params.mutationId}`;
-          const runRow = this.#sql
-            .exec<{ id: string }>("SELECT id FROM runs WHERE id = ? AND thread_id = ?", runId, inp.threadId)
-            .toArray()[0];
-          const action = runRow
-            ? "started_run"
-            : inp.mode === "steer"
-              ? "steered"
-              : "queued";
-          return {
-            threadId: inp.threadId,
-            messageId: inp.messageId,
-            action,
-            runId: runRow ? runId : undefined,
-          };
-        }
-        return { ok: true };
-      },
-    );
-
-    const rev = patch?.rev ?? this.getCurrentRev();
+    const { patch } = this.#commit({ ackedMutationId: params.mutationId, emitEmptyForAck: true }, () => {
+      def.optimistic?.(this.#sql, parsedInput as never, {
+        mutationId: params.mutationId,
+        userId: profile.userId,
+        nowMs,
+        defaultModel: this.#defaultModel,
+      });
+      if (params.name === "createThread") {
+        const threadId = (parsedInput as { threadId: string }).threadId;
+        this.#sql.exec(
+          "UPDATE threads SET user_id = ? WHERE id = ? AND user_id != ?",
+          profile.userId,
+          threadId,
+          profile.userId,
+        );
+      }
+    });
+    const result = { ok: true };
     this.#sql.exec(
       "INSERT OR REPLACE INTO _server_processed_mutations (mutation_id, rev, result_json, processed_at_ms) VALUES (?, ?, ?, ?)",
       params.mutationId,
-      rev,
+      patch?.rev ?? this.getCurrentRev(),
       JSON.stringify(result),
       nowMs,
     );
-
     return { deduplicated: false, patch, result };
   }
 
-  // =========================================================================
-  // Profile, Usage, Quotas (Clerk Owns Credentials — Zero Tokens in SQLite)
-  // =========================================================================
+  // ===========================================================================
+  // Profile & usage
+  // ===========================================================================
 
   ensureProfile(params: {
     userId: string;
@@ -536,23 +555,20 @@ export class UserStore {
   }): UserProfile {
     const existing = getProfile.run(this.#sql, {});
     const nowMs = this.#clock.now();
-    const ghConnected = params.githubConnected ? 1 : 0;
-    const ghLogin = params.githubLogin ?? null;
     if (!existing) {
-      this.#commitReplicatedChange({}, () => {
+      this.#commit({}, () => {
         this.#sql.exec(
           `INSERT INTO user_profile (
-            user_id, login, name, avatar_url, github_connected, github_login,
-            theme, default_effort, inactivity_timeout_ms, max_concurrent_sandboxes,
-            monthly_budget_usd, issue_automation_repos_json, issue_automation_trusted_actors_json,
-            updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            user_id, login, name, avatar_url, github_connected, github_login, theme, default_effort,
+            inactivity_timeout_ms, max_concurrent_sandboxes, monthly_budget_usd,
+            issue_automation_repos_json, issue_automation_trusted_actors_json, compute_preference, updated_at_ms
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           params.userId,
           params.login,
           params.name ?? null,
           params.avatarUrl ?? null,
-          ghConnected,
-          ghLogin,
+          params.githubConnected ? 1 : 0,
+          params.githubLogin ?? null,
           DEFAULT_USER_PREFERENCES.theme,
           DEFAULT_USER_PREFERENCES.defaultEffort,
           DEFAULT_USER_PREFERENCES.inactivityTimeoutMs,
@@ -560,6 +576,7 @@ export class UserStore {
           DEFAULT_USER_PREFERENCES.monthlyBudgetUsd,
           JSON.stringify(DEFAULT_USER_PREFERENCES.issueAutomationRepos),
           JSON.stringify(DEFAULT_USER_PREFERENCES.issueAutomationTrustedActors),
+          DEFAULT_USER_PREFERENCES.computePreference,
           nowMs,
         );
       });
@@ -570,26 +587,14 @@ export class UserStore {
       (params.githubConnected !== undefined && existing.githubConnected !== params.githubConnected) ||
       (params.githubLogin !== undefined && existing.githubLogin !== params.githubLogin)
     ) {
-      this.#commitReplicatedChange({}, () => {
+      this.#commit({}, () => {
         this.#sql.exec(
-          `UPDATE user_profile SET
-            login = ?,
-            name = ?,
-            avatar_url = ?,
-            github_connected = ?,
-            github_login = ?,
-            updated_at_ms = ?
-           WHERE user_id = ?`,
+          `UPDATE user_profile SET login = ?, name = ?, avatar_url = ?, github_connected = ?,
+             github_login = ?, updated_at_ms = ? WHERE user_id = ?`,
           params.login || existing.login,
           params.name !== undefined ? params.name : existing.name,
           params.avatarUrl !== undefined ? params.avatarUrl : existing.avatarUrl,
-          params.githubConnected !== undefined
-            ? params.githubConnected
-              ? 1
-              : 0
-            : existing.githubConnected
-              ? 1
-              : 0,
+          (params.githubConnected ?? existing.githubConnected) ? 1 : 0,
           params.githubLogin !== undefined ? params.githubLogin : existing.githubLogin,
           nowMs,
           existing.userId,
@@ -625,13 +630,10 @@ export class UserStore {
   }
 
   recordWebhookDeliveryIfNew(deliveryId: string): boolean {
-    const existing = this.#sql
-      .exec<{ delivery_id: string }>(
-        "SELECT delivery_id FROM private_webhook_deliveries WHERE delivery_id = ?",
-        deliveryId,
-      )
-      .toArray();
-    if (existing.length > 0) return false;
+    const exists = this.#sql
+      .exec("SELECT 1 AS x FROM private_webhook_deliveries WHERE delivery_id = ?", deliveryId)
+      .toArray().length;
+    if (exists > 0) return false;
     const nowMs = this.#clock.now();
     this.#sql.exec(
       "INSERT INTO private_webhook_deliveries (delivery_id, received_at_ms) VALUES (?, ?)",
@@ -645,64 +647,8 @@ export class UserStore {
     return true;
   }
 
-  checkAndRegisterSandboxStart(sandboxId: string, threadId: string): QuotaDecision {
-    const active = this.#listActiveSandboxIds();
-    if (active.includes(sandboxId)) return { allowed: true };
-    const profile = this.getProfile();
-    const usage = this.getUsageReport();
-    const decision = checkComputeQuota({
-      activeSandboxes: active.length,
-      maxConcurrentSandboxes: profile.preferences.maxConcurrentSandboxes,
-      estimatedMonthlyUsd: usage.cost.totalVariableUsd,
-      monthlyBudgetUsd: profile.preferences.monthlyBudgetUsd,
-    });
-    if (!decision.allowed) return decision;
-    this.#sql.exec(
-      "INSERT OR REPLACE INTO private_active_sandboxes (sandbox_id, thread_id, started_at_ms) VALUES (?, ?, ?)",
-      sandboxId,
-      threadId,
-      this.#clock.now(),
-    );
-    return { allowed: true };
-  }
-
-  checkInferenceQuota(params: {
-    stepIndex: number;
-    runTokensUsed: number;
-    maxStepsPerRun?: number;
-    maxTotalTokensPerRun?: number;
-  }): QuotaDecision {
-    const profile = this.getProfile();
-    const usage = this.getUsageReport();
-    return checkInferenceQuota({
-      estimatedMonthlyUsd: usage.cost.totalVariableUsd,
-      monthlyBudgetUsd: profile.preferences.monthlyBudgetUsd,
-      runTokensUsed: params.runTokensUsed,
-      maxTotalTokensPerRun: params.maxTotalTokensPerRun ?? WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
-      stepIndex: params.stepIndex,
-      maxStepsPerRun: params.maxStepsPerRun ?? WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
-    });
-  }
-
-  recordSandboxStopped(sandboxId: string): number {
-    const rows = this.#sql
-      .exec<{ started_at_ms: number }>(
-        "SELECT started_at_ms FROM private_active_sandboxes WHERE sandbox_id = ?",
-        sandboxId,
-      )
-      .toArray();
-    this.#sql.exec("DELETE FROM private_active_sandboxes WHERE sandbox_id = ?", sandboxId);
-    if (rows.length === 0) return 0;
-    const activeSeconds = Math.max(0, (this.#clock.now() - rows[0]!.started_at_ms) / 1000);
-    this.recordUsage({ sandboxActiveSeconds: activeSeconds });
-    return activeSeconds;
-  }
-
   recordUsage(delta: {
-    workerRequests?: number;
     doRequests?: number;
-    doSqliteRowsWritten?: number;
-    doSqliteRowsRead?: number;
     sandboxActiveSeconds?: number;
     r2StorageBytesDelta?: number;
     r2ClassAOps?: number;
@@ -718,20 +664,17 @@ export class UserStore {
     }
     counters = {
       ...counters,
-      workerRequests: counters.workerRequests + (delta.workerRequests ?? 0),
       doRequests: counters.doRequests + (delta.doRequests ?? 0),
-      doSqliteRowsWritten: counters.doSqliteRowsWritten + (delta.doSqliteRowsWritten ?? 0),
-      doSqliteRowsRead: counters.doSqliteRowsRead + (delta.doSqliteRowsRead ?? 0),
       r2StorageBytes: Math.max(0, counters.r2StorageBytes + (delta.r2StorageBytesDelta ?? 0)),
       r2ClassAOps: counters.r2ClassAOps + (delta.r2ClassAOps ?? 0),
       r2ClassBOps: counters.r2ClassBOps + (delta.r2ClassBOps ?? 0),
       agentInputTokens: counters.agentInputTokens + (delta.agentInputTokens ?? 0),
-      agentCachedInputTokens:
-        (counters.agentCachedInputTokens ?? 0) + (delta.agentCachedInputTokens ?? 0),
+      agentCachedInputTokens: counters.agentCachedInputTokens + (delta.agentCachedInputTokens ?? 0),
       agentOutputTokens: counters.agentOutputTokens + (delta.agentOutputTokens ?? 0),
     };
     this.#sql.exec(
-      "INSERT INTO private_usage_monthly (period_key, counters_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(period_key) DO UPDATE SET counters_json = excluded.counters_json, updated_at_ms = excluded.updated_at_ms",
+      `INSERT INTO private_usage_monthly (period_key, counters_json, updated_at_ms) VALUES (?, ?, ?)
+       ON CONFLICT(period_key) DO UPDATE SET counters_json = excluded.counters_json, updated_at_ms = excluded.updated_at_ms`,
       periodKey,
       JSON.stringify(counters),
       this.#clock.now(),
@@ -740,321 +683,188 @@ export class UserStore {
   }
 
   getUsageReport(): UserUsageReport {
-    const periodKey = this.#currentPeriodKey();
-    const counters = this.#loadUsage(periodKey);
+    const counters = this.#loadUsage(this.#currentPeriodKey());
     const profile = this.getProfile();
-    const cost = estimateMonthlyCost(counters, CONTAINER_PROFILES.basic, false);
     return {
       counters,
-      cost,
-      activeSandboxes: this.#listActiveSandboxIds(),
+      cost: estimateMonthlyCost(counters, CONTAINER_PROFILES.basic, false),
+      reservedUsd: this.#reservedUsd(),
+      activeCloudSandboxes: this.#activeCloudLeaseCount(),
       maxConcurrentSandboxes: profile.preferences.maxConcurrentSandboxes,
       monthlyBudgetUsd: profile.preferences.monthlyBudgetUsd,
     };
   }
 
-  // =========================================================================
-  // Server-Side Thread, Agent, Resource & Webhook Operations
-  // =========================================================================
-
-  listThreads(search?: string) {
-    return getThreads.run(this.#sql, { search });
+  /** Spent-so-far plus everything already promised (run reservations, un-accounted cloud lease time). */
+  #committedUsd(): number {
+    const counters = this.#loadUsage(this.#currentPeriodKey());
+    return estimateMonthlyCost(counters, CONTAINER_PROFILES.basic, false).totalVariableUsd + this.#reservedUsd();
   }
 
-  getThread(threadId: string): ThreadSnapshot | null {
-    return getThreadSnapshot.run(this.#sql, { threadId, nowMs: this.#clock.now() });
+  #reservedUsd(): number {
+    const runs =
+      this.#sql.exec<{ s: number | null }>("SELECT SUM(reserved_usd) AS s FROM private_reservations").toArray()[0]
+        ?.s ?? 0;
+    // Active cloud leases are reserved for their remaining validity so spend can never overshoot silently.
+    const now = this.#clock.now();
+    const leases = this.#sql
+      .exec<{ accounted_until_ms: number; expires_at_ms: number }>(
+        "SELECT accounted_until_ms, expires_at_ms FROM private_leases WHERE status = 'active' AND backend = 'cloudflare'",
+      )
+      .toArray();
+    let leaseUsd = 0;
+    for (const l of leases) {
+      const pendingSeconds = (Math.max(l.expires_at_ms, now) - l.accounted_until_ms) / 1000;
+      leaseUsd += estimateSandboxSecondsUsd(pendingSeconds);
+    }
+    return runs + leaseUsd;
+  }
+
+  #activeCloudLeaseCount(): number {
+    return (
+      this.#sql
+        .exec<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM private_leases WHERE status = 'active' AND backend = 'cloudflare' AND expires_at_ms > ?",
+          this.#clock.now(),
+        )
+        .toArray()[0]?.c ?? 0
+    );
+  }
+
+  #currentPeriodKey(): string {
+    return new Date(this.#clock.now()).toISOString().slice(0, 7);
+  }
+
+  #loadUsage(periodKey: string): UsageCounters {
+    const row = this.#sql
+      .exec<{ counters_json: string }>(
+        "SELECT counters_json FROM private_usage_monthly WHERE period_key = ?",
+        periodKey,
+      )
+      .toArray()[0];
+    if (!row) return createEmptyUsageCounters(periodKey);
+    return { ...createEmptyUsageCounters(periodKey), ...(JSON.parse(row.counters_json) as Partial<UsageCounters>) };
+  }
+
+  // ===========================================================================
+  // Thread metadata queries
+  // ===========================================================================
+
+  getThreadMeta(threadId: string): {
+    id: string;
+    userId: string;
+    title: string;
+    model: string;
+    effort: "low" | "medium" | "high" | "xhigh";
+    parentThreadId: string | null;
+    sandboxId: string | null;
+    section: string;
+    reasonCode: string;
+  } | null {
+    const r = this.#sql
+      .exec<{
+        id: string;
+        user_id: string;
+        title: string;
+        model: string;
+        effort: "low" | "medium" | "high" | "xhigh";
+        parent_thread_id: string | null;
+        sandbox_id: string | null;
+        section: string;
+        reason_code: string;
+      }>(
+        "SELECT id, user_id, title, model, effort, parent_thread_id, sandbox_id, section, reason_code FROM threads WHERE id = ?",
+        threadId,
+      )
+      .toArray()[0];
+    return r
+      ? {
+          id: r.id,
+          userId: r.user_id,
+          title: r.title,
+          model: r.model,
+          effort: r.effort,
+          parentThreadId: r.parent_thread_id,
+          sandboxId: r.sandbox_id,
+          section: r.section,
+          reasonCode: r.reason_code,
+        }
+      : null;
+  }
+
+  getThreadResource(threadId: string, resourceId: string): ResourceAssociation | null {
+    return this.#loadThreadResources(threadId).find((r) => r.id === resourceId) ?? null;
   }
 
   findThreadsByResourceIds(resourceIds: readonly string[]): string[] {
-    if (resourceIds.length === 0) return [];
     const found = new Set<string>();
     for (const rid of resourceIds) {
-      const rows = this.#sql
+      for (const r of this.#sql
         .exec<{ thread_id: string }>("SELECT DISTINCT thread_id FROM resources WHERE id = ?", rid)
-        .toArray();
-      for (const r of rows) found.add(r.thread_id);
+        .toArray()) {
+        found.add(r.thread_id);
+      }
     }
-    return Array.from(found);
+    return [...found];
   }
 
-  recordAssistantMessage(params: {
+  /** Server-initiated thread creation (automation credentials, GitHub issue automation). */
+  /** Public existence check for idempotent creation paths. */
+  hasThread(threadId: string): boolean {
+    return this.#threadExists(threadId);
+  }
+
+  createAutomatedThread(params: {
+    opId: string;
     threadId: string;
-    runId: string;
-    messageId: string;
-    text: string;
-    streaming: boolean;
-    inlineResourceIds?: readonly string[];
-  }): SyncPatch | null {
+    title: string;
+    prompt: string;
+    origin: "automation" | "webhook";
+    resource?: ResourceAssociation;
+  }): { threadId: string; patch: SyncPatch | null } {
+    const profile = this.getProfile();
     const nowMs = this.#clock.now();
-    const safeText = redactSecrets(params.text);
-    const { patch } = this.#commitReplicatedChange({}, () => {
-      const existing = this.#sql
-        .exec<{ seq: number; created_at_ms: number }>(
-          "SELECT seq, created_at_ms FROM messages WHERE id = ?",
-          params.messageId,
-        )
-        .toArray()[0];
-      const seq = existing?.seq ?? nextSeq(this.#sql, "messages", params.threadId);
-      const createdAtMs = existing?.created_at_ms ?? nowMs;
-      this.#sql.exec(
-        `INSERT OR REPLACE INTO messages (
-          id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms
-        ) VALUES (?, ?, ?, 'assistant', ?, ?, ?, NULL, ?, ?)`,
-        params.messageId,
-        params.threadId,
-        seq,
-        safeText,
-        params.runId,
-        params.streaming ? 1 : 0,
-        params.inlineResourceIds ? JSON.stringify(params.inlineResourceIds) : null,
-        createdAtMs,
+    const { patch } = this.#commit({}, () => {
+      MUTATION_REGISTRY.createThread.optimistic?.(
+        this.#sql,
+        { threadId: params.threadId, title: params.title.slice(0, 120) },
+        { mutationId: params.opId, userId: profile.userId, nowMs, defaultModel: this.#defaultModel },
       );
-      this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, params.threadId);
-    });
-    return patch;
-  }
-
-  upsertTimelineItem(threadId: string, item: TimelineItem): SyncPatch | null {
-    const nowMs = this.#clock.now();
-    const { patch } = this.#commitReplicatedChange({}, () => {
-      const existing = this.#sql
-        .exec<{ seq: number }>("SELECT seq FROM timeline_items WHERE id = ?", item.id)
-        .toArray()[0];
-      const seq = existing?.seq ?? nextSeq(this.#sql, "timeline_items", threadId);
-      this.#sql.exec(
-        `INSERT OR REPLACE INTO timeline_items (
-          id, thread_id, seq, run_id, kind, title, status, summary, output, diff, file_path, resource_id, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        item.id,
-        threadId,
-        seq,
-        item.runId ?? null,
-        item.kind,
-        item.title,
-        item.status,
-        item.summary ? redactSecrets(item.summary) : null,
-        item.output ? redactSecrets(item.output) : null,
-        item.diff ?? null,
-        item.filePath ?? null,
-        item.resourceId ?? null,
-        item.createdAtMs,
-        item.updatedAtMs,
-      );
-      this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, threadId);
-    });
-    return patch;
-  }
-
-  requestApproval(
-    threadId: string,
-    request: Omit<ApprovalRequest, "status" | "createdAtMs">,
-  ): SyncPatch | null {
-    const nowMs = this.#clock.now();
-    const { patch } = this.#commitReplicatedChange({}, () => {
-      const seq = nextSeq(this.#sql, "approvals", threadId);
-      this.#sql.exec(
-        `INSERT OR REPLACE INTO approvals (
-          id, thread_id, seq, run_id, kind, title, description, command, file_paths_json, status, created_at_ms, resolved_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`,
-        request.id,
-        threadId,
-        seq,
-        request.runId,
-        request.kind,
-        request.title,
-        request.description,
-        request.command ?? null,
-        request.filePaths ? JSON.stringify(request.filePaths) : null,
-        nowMs,
-      );
-      this.#sql.exec(
-        "UPDATE runs SET status = 'waiting_approval', updated_at_ms = ? WHERE id = ? AND thread_id = ?",
-        nowMs,
-        request.runId,
-        threadId,
-      );
-      this.#maybeWakeSnoozeInTx(threadId, "approval_requested", undefined, nowMs);
-      this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, threadId);
-      recomputeThreadLifecycleInSql(this.#sql, threadId, nowMs);
-    });
-    return patch;
-  }
-
-  upsertResource(threadId: string, incoming: ResourceAssociation): SyncPatch | null {
-    const nowMs = this.#clock.now();
-    const { patch } = this.#commitReplicatedChange({}, () => {
-      const current = this.#loadThreadResources(threadId);
-      const { resources, changed } = upsertResourceAssociation(current, incoming);
-      if (!changed) return;
-      const merged = resources.find((r) => r.id === incoming.id);
-      if (!merged) return;
-      upsertResourceRowInSql(this.#sql, threadId, merged);
-      this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, threadId);
-      recomputeThreadLifecycleInSql(this.#sql, threadId, nowMs);
-    });
-    return patch;
-  }
-
-  completeRun(params: {
-    threadId: string;
-    runId: string;
-    status: "completed" | "failed" | "cancelled";
-    awaitingUserFeedback?: boolean;
-    errorCode?: string;
-    errorMessage?: string;
-  }): SyncPatch | null {
-    const nowMs = this.#clock.now();
-    const { patch } = this.#commitReplicatedChange({}, () => {
-      this.#sql.exec(
-        "UPDATE runs SET status = ?, error_code = ?, error_message = ?, updated_at_ms = ?, completed_at_ms = ? WHERE id = ? AND thread_id = ?",
-        params.status,
-        params.errorCode ?? null,
-        params.errorMessage ? redactSecrets(params.errorMessage) : null,
-        nowMs,
-        nowMs,
-        params.runId,
-        params.threadId,
-      );
-      this.#sql.exec(
-        `UPDATE threads SET
-          has_completed_work = CASE WHEN ? = 'completed' THEN 1 ELSE has_completed_work END,
-          awaiting_user_feedback = ?,
-          execution_failure_json = CASE WHEN ? = 'failed' THEN ? ELSE execution_failure_json END,
-          updated_at_ms = ?
-         WHERE id = ?`,
-        params.status,
-        params.awaitingUserFeedback ? 1 : 0,
-        params.status,
-        params.status === "failed"
-          ? JSON.stringify({
-              code: params.errorCode ?? "RUN_FAILED",
-              message: redactSecrets(params.errorMessage ?? "Agent run failed"),
-              recovered: false,
-              occurredAtMs: nowMs,
-            })
-          : null,
-        nowMs,
-        params.threadId,
-      );
-      if (params.status === "completed") {
-        this.#maybeWakeSnoozeInTx(params.threadId, "agent_completed", undefined, nowMs);
+      if (params.resource) {
+        upsertResourceRowInSql(this.#sql, params.threadId, params.resource);
+        recomputeThreadLifecycleInSql(this.#sql, params.threadId, nowMs);
       }
-      recomputeThreadLifecycleInSql(this.#sql, params.threadId, nowMs);
+      this.#enqueueCommand({
+        kind: "deliver_message",
+        opId: `${params.opId}:deliver`,
+        threadId: params.threadId,
+        messageId: `msg_${params.opId}`,
+        text: params.prompt,
+        origin: params.origin,
+      });
     });
-    return patch;
+    return { threadId: params.threadId, patch };
   }
 
-  applyAgentEvent(threadId: string, runId: string, event: ThreadAgentEvent): SyncPatch | null {
+  applyWebhookEffect(threadId: string, effect: ParsedWebhookEffect): { changed: boolean; patch: SyncPatch | null } {
     const nowMs = this.#clock.now();
-    switch (event.type) {
-      case "token_usage_updated": {
-        const { patch } = this.#commitReplicatedChange({}, () => {
-          this.#sql.exec(
-            "UPDATE threads SET input_tokens = input_tokens + ?, cached_input_tokens = cached_input_tokens + ?, output_tokens = output_tokens + ?, updated_at_ms = ? WHERE id = ?",
-            event.inputTokens,
-            event.cachedInputTokens ?? 0,
-            event.outputTokens,
-            nowMs,
-            threadId,
-          );
-        });
-        this.recordUsage({
-          agentInputTokens: event.inputTokens,
-          agentCachedInputTokens: event.cachedInputTokens ?? 0,
-          agentOutputTokens: event.outputTokens,
-        });
-        return patch;
-      }
-      case "provider_error": {
-        const failure: ProviderFailureState = {
-          code: event.code,
-          message: redactSecrets(event.message),
-          kind: event.kind,
-          recoverable: event.recoverable,
-          occurredAtMs: nowMs,
-        };
-        const { patch } = this.#commitReplicatedChange({}, () => {
-          this.#sql.exec(
-            "UPDATE threads SET provider_failure_json = ?, updated_at_ms = ? WHERE id = ?",
-            JSON.stringify(failure),
-            nowMs,
-            threadId,
-          );
-          recomputeThreadLifecycleInSql(this.#sql, threadId, nowMs);
-        });
-        return patch;
-      }
-      case "approval_requested": {
-        return this.requestApproval(threadId, {
-          id: `apr_${String(event.requestId)}`,
-          runId,
-          kind: event.kind,
-          title: event.title,
-          description: event.description,
-          command: event.command,
-          filePaths: event.filePaths,
-        });
-      }
-      case "turn_completed": {
-        return this.completeRun({
-          threadId,
-          runId,
-          status:
-            event.status === "failed"
-              ? "failed"
-              : event.status === "interrupted"
-                ? "cancelled"
-                : "completed",
-          awaitingUserFeedback: false,
-          errorCode: event.error?.code,
-          errorMessage: event.error?.message,
-        });
-      }
-      default:
-        return null;
-    }
-  }
-
-  applyWebhookEffect(threadId: string, effect: ParsedWebhookEffect): {
-    changed: boolean;
-    patch: SyncPatch | null;
-  } {
-    const nowMs = this.#clock.now();
-    let anyChanged = false;
-    const { patch } = this.#commitReplicatedChange({}, () => {
+    let changed = false;
+    const { patch } = this.#commit({}, () => {
       let current = this.#loadThreadResources(threadId);
       for (const incoming of effect.resourceUpdates) {
         const merged = upsertResourceAssociation(current, incoming);
-        if (merged.changed) {
-          anyChanged = true;
-          current = merged.resources;
-          const stored = current.find((r) => r.id === incoming.id)!;
-          upsertResourceRowInSql(this.#sql, threadId, stored);
-          this.#maybeWakeSnoozeInTx(threadId, effect.wakeEventType, stored.id, nowMs);
-        }
+        if (!merged.changed) continue;
+        changed = true;
+        current = merged.resources;
+        const stored = current.find((r) => r.id === incoming.id)!;
+        upsertResourceRowInSql(this.#sql, threadId, stored);
+        this.#maybeWakeSnooze(threadId, effect.wakeEventType, stored.id, nowMs);
       }
-      if (anyChanged) {
-        const seq = nextSeq(this.#sql, "timeline_items", threadId);
+      if (changed) {
+        const blocking = current.filter((r) => r.role === "blocking");
+        const settled = blocking.length > 0 && blocking.every((r) => r.resolution === "resolved");
         this.#sql.exec(
-          `INSERT INTO timeline_items (
-            id, thread_id, seq, run_id, kind, title, status, summary, output, diff, file_path, resource_id, created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, NULL, 'resource_event', ?, 'completed', ?, NULL, NULL, NULL, ?, ?, ?)`,
-          this.#ids.next("tl"),
-          threadId,
-          seq,
-          effect.summary,
-          `GitHub webhook (${effect.eventName})`,
-          effect.resourceUpdates[0]?.id ?? null,
-          nowMs,
-          nowMs,
-        );
-        const blockingResources = current.filter((r) => r.role === "blocking");
-        const allBlockingResolved =
-          blockingResources.length > 0 &&
-          blockingResources.every((r) => r.resolution === "resolved");
-        const clearFeedback = effect.wakeEventType === "pr_merged" && allBlockingResolved;
-        this.#sql.exec(
-          clearFeedback
+          effect.wakeEventType === "pr_merged" && settled
             ? "UPDATE threads SET awaiting_user_feedback = 0, updated_at_ms = ? WHERE id = ?"
             : "UPDATE threads SET updated_at_ms = ? WHERE id = ?",
           nowMs,
@@ -1063,51 +873,908 @@ export class UserStore {
         recomputeThreadLifecycleInSql(this.#sql, threadId, nowMs);
       }
     });
-    return { changed: anyChanged, patch };
+    return { changed, patch };
   }
 
-  dequeueNextCommand(threadId: string): {
-    id: string;
-    commandId: string;
-    text: string;
-    effort: "low" | "medium" | "high" | "xhigh";
-    runId: string;
-  } | null {
-    const nextRow = this.#sql
-      .exec<{
-        id: string;
-        command_id: string;
-        text: string;
-        effort: "low" | "medium" | "high" | "xhigh";
-      }>("SELECT id, command_id, text, effort FROM queued_commands WHERE thread_id = ? ORDER BY seq ASC LIMIT 1", threadId)
+  // ===========================================================================
+  // Thread → User operations (idempotent, typed, no cross-object transactions)
+  // ===========================================================================
+
+  /**
+   * Applies one typed operation from a Thread DO. The outcome is recorded under `opId`, so
+   * duplicate delivery replays the original result instead of re-applying side effects.
+   */
+  applyThreadOp(rawOp: ThreadToUserOp): ThreadToUserResult {
+    const op = ThreadToUserOpSchema.parse(rawOp);
+    const prior = this.#sql
+      .exec<{ result_json: string }>("SELECT result_json FROM private_processed_ops WHERE op_id = ?", op.opId)
       .toArray()[0];
-    if (!nextRow) return null;
+    if (prior) return JSON.parse(prior.result_json) as ThreadToUserResult;
+
     const nowMs = this.#clock.now();
-    const runId = this.#ids.next("run");
-    this.#commitReplicatedChange({}, () => {
-      this.#sql.exec("DELETE FROM queued_commands WHERE id = ?", nextRow.id);
-      const rSeq = nextSeq(this.#sql, "runs", threadId);
+    const { value: result } = this.#commit({}, () => {
+      const r = this.#dispatchOp(op, nowMs);
       this.#sql.exec(
-        "INSERT INTO runs (id, thread_id, seq, status, error_code, error_message, started_at_ms, updated_at_ms, completed_at_ms) VALUES (?, ?, ?, 'running', NULL, NULL, ?, ?, NULL)",
-        runId,
-        threadId,
-        rSeq,
-        nowMs,
+        "INSERT INTO private_processed_ops (op_id, result_json, processed_at_ms) VALUES (?, ?, ?)",
+        op.opId,
+        JSON.stringify(r),
         nowMs,
       );
-      this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, threadId);
-      recomputeThreadLifecycleInSql(this.#sql, threadId, nowMs);
+      return r;
     });
-    return { ...nextRow, commandId: nextRow.command_id, runId };
+    this.#sql.exec("DELETE FROM private_processed_ops WHERE processed_at_ms < ?", nowMs - OP_LEDGER_RETENTION_MS);
+    return result;
+  }
+
+  #dispatchOp(op: ThreadToUserOp, nowMs: number): ThreadToUserResult {
+    switch (op.kind) {
+      case "reserve_run":
+        return this.#reserveRun(op, nowMs);
+      case "settle_run":
+        return this.#settleRun(op, nowMs);
+      case "report_state":
+        return this.#reportState(op, nowMs);
+      case "set_title": {
+        if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
+        this.#sql.exec("UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?", op.title, nowMs, op.threadId);
+        return { status: "ok" };
+      }
+      case "associate_resource": {
+        if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
+        const merged = upsertResourceAssociation(this.#loadThreadResources(op.threadId), op.resource);
+        if (merged.changed) {
+          const stored = merged.resources.find((r) => r.id === op.resource.id)!;
+          upsertResourceRowInSql(this.#sql, op.threadId, stored);
+          this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, op.threadId);
+          recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
+        }
+        return { status: "ok" };
+      }
+      case "remove_resource": {
+        this.#sql.exec("DELETE FROM resources WHERE id = ? AND thread_id = ?", op.resourceId, op.threadId);
+        if (this.#threadExists(op.threadId)) recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
+        return { status: "ok" };
+      }
+      case "create_child_thread": {
+        const parent = this.getThreadMeta(op.parentThreadId);
+        if (!parent) return deny("THREAD_NOT_FOUND", "Unknown parent thread");
+        MUTATION_REGISTRY.createThread.optimistic?.(
+          this.#sql,
+          { threadId: op.childThreadId, parentThreadId: op.parentThreadId, title: op.title.slice(0, 120) },
+          { mutationId: op.opId, userId: parent.userId, nowMs, defaultModel: this.#defaultModel },
+        );
+        this.#enqueueCommand({
+          kind: "deliver_message",
+          opId: `${op.opId}:deliver`,
+          threadId: op.childThreadId,
+          messageId: `msg_${op.opId}`,
+          text: op.prompt,
+          origin: "parent_thread",
+          fromThreadId: op.parentThreadId,
+        });
+        return { status: "ok", value: { threadId: op.childThreadId } };
+      }
+      case "send_to_thread": {
+        if (!this.#threadExists(op.targetThreadId)) return deny("THREAD_NOT_FOUND", "Unknown target thread");
+        this.#enqueueCommand({
+          kind: "deliver_message",
+          opId: `${op.opId}:deliver`,
+          threadId: op.targetThreadId,
+          messageId: `msg_${op.opId}`,
+          text: op.text,
+          origin: "parent_thread",
+          fromThreadId: op.fromThreadId,
+        });
+        return { status: "ok" };
+      }
+      case "acquire_lease":
+        return this.#acquireLease(op.opId, op.threadId, nowMs);
+      case "renew_lease":
+        return this.#renewLease(op.sandboxId, op.generation, nowMs);
+      case "commit_checkpoint":
+        return this.#commitCheckpoint(op, nowMs);
+      case "release_lease":
+        return this.#releaseLease(op.sandboxId, op.generation, nowMs, op.reason);
+      case "ack_fenced_environment":
+        this.#sql.exec(
+          "DELETE FROM private_fenced_environments WHERE sandbox_id = ? AND generation = ?",
+          op.sandboxId,
+          op.generation,
+        );
+        return { status: "ok" };
+    }
+  }
+
+  #threadExists(threadId: string): boolean {
+    return this.#sql.exec("SELECT 1 AS x FROM threads WHERE id = ?", threadId).toArray().length > 0;
+  }
+
+  #reserveRun(op: Extract<ThreadToUserOp, { kind: "reserve_run" }>, nowMs: number): ThreadToUserResult {
+    if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    const profile = this.getProfile();
+    const maxTokens = Math.min(op.maxTokens, WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun * 4);
+    const amount = estimateRunReservationUsd(maxTokens);
+    const committed = this.#committedUsd();
+    if (committed + amount > profile.preferences.monthlyBudgetUsd) {
+      return deny(
+        "MONTHLY_BUDGET_EXCEEDED",
+        `Estimated monthly spend ($${committed.toFixed(2)}) plus this run's reservation would exceed your $${profile.preferences.monthlyBudgetUsd.toFixed(2)} budget cap.`,
+      );
+    }
+    this.#sql.exec(
+      "INSERT OR REPLACE INTO private_reservations (run_id, thread_id, reserved_usd, created_at_ms) VALUES (?, ?, ?, ?)",
+      op.runId,
+      op.threadId,
+      amount,
+      nowMs,
+    );
+    return { status: "ok", value: { reservedUsd: amount } };
+  }
+
+  #settleRun(op: Extract<ThreadToUserOp, { kind: "settle_run" }>, nowMs: number): ThreadToUserResult {
+    this.#sql.exec("DELETE FROM private_reservations WHERE run_id = ?", op.runId);
+    this.recordUsage({
+      agentInputTokens: op.inputTokens,
+      agentCachedInputTokens: op.cachedInputTokens,
+      agentOutputTokens: op.outputTokens,
+    });
+    if (this.#threadExists(op.threadId)) {
+      this.#sql.exec(
+        `UPDATE threads SET input_tokens = input_tokens + ?, cached_input_tokens = cached_input_tokens + ?,
+           output_tokens = output_tokens + ?, updated_at_ms = ? WHERE id = ?`,
+        op.inputTokens,
+        op.cachedInputTokens,
+        op.outputTokens,
+        nowMs,
+        op.threadId,
+      );
+    }
+    return { status: "ok" };
+  }
+
+  #reportState(op: Extract<ThreadToUserOp, { kind: "report_state" }>, nowMs: number): ThreadToUserResult {
+    const row = this.#sql
+      .exec<{ agent_state_seq: number }>("SELECT agent_state_seq FROM threads WHERE id = ?", op.threadId)
+      .toArray()[0];
+    if (!row) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    // Reordered or delayed retries can never regress newer state.
+    if (op.stateSeq <= row.agent_state_seq) return { status: "ok", value: { ignored: true } };
+
+    const terminal = op.runStatus === "completed" || op.runStatus === "failed" || op.runStatus === "cancelled";
+    let providerFailure: string | null = null;
+    let executionFailure: string | null = null;
+    if (op.runStatus === "failed") {
+      if (op.providerFailureKind) {
+        const f: ProviderFailureState = {
+          code: op.errorCode ?? "WORKERS_AI_ERROR",
+          message: redactSecrets(op.errorMessage ?? "Inference failed"),
+          kind: op.providerFailureKind,
+          recoverable: true,
+          occurredAtMs: nowMs,
+        };
+        providerFailure = JSON.stringify(f);
+      } else {
+        executionFailure = JSON.stringify({
+          code: op.errorCode ?? "RUN_FAILED",
+          message: redactSecrets(op.errorMessage ?? "Agent run failed"),
+          recovered: false,
+          occurredAtMs: nowMs,
+        });
+      }
+    }
+    this.#sql.exec(
+      `UPDATE threads SET
+         agent_run_id = ?, agent_run_status = ?, agent_error_code = ?, agent_error_message = ?,
+         agent_state_seq = ?, queued_count = ?, pending_approvals = ?,
+         awaiting_user_feedback = ?,
+         has_completed_work = CASE WHEN ? = 'completed' THEN 1 ELSE has_completed_work END,
+         pending_clarification = CASE WHEN ? = 'waiting_input' THEN 1 ELSE 0 END,
+         provider_failure_json = ?, execution_failure_json = ?, updated_at_ms = ?
+       WHERE id = ?`,
+      op.runId,
+      op.runStatus,
+      op.errorCode ?? null,
+      op.errorMessage ? redactSecrets(op.errorMessage) : null,
+      op.stateSeq,
+      op.queuedCount,
+      op.pendingApprovals,
+      op.awaitingUserFeedback ? 1 : 0,
+      op.runStatus,
+      op.runStatus,
+      providerFailure,
+      executionFailure,
+      nowMs,
+      op.threadId,
+    );
+    if (op.runStatus === "completed") this.#maybeWakeSnooze(op.threadId, "agent_completed", undefined, nowMs);
+    if (op.runStatus === "waiting_approval") this.#maybeWakeSnooze(op.threadId, "approval_requested", undefined, nowMs);
+    void terminal;
+    recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
+    return { status: "ok" };
+  }
+
+  // ===========================================================================
+  // Compute scheduling & fenced execution leases
+  // ===========================================================================
+
+  #machineCandidates(nowMs: number): MachineCandidate[] {
+    return this.#sql
+      .exec<{
+        id: string;
+        status: MachineStatus;
+        arch: CpuArch;
+        runtime_version: string;
+        max_concurrent: number;
+        leases: number;
+      }>(
+        `SELECT m.id, m.status, m.arch, m.runtime_version, m.max_concurrent,
+                (SELECT COUNT(*) FROM private_leases l
+                  WHERE l.machine_id = m.id AND l.status = 'active' AND l.expires_at_ms > ?) AS leases
+         FROM machines m`,
+        nowMs,
+      )
+      .toArray()
+      .map((m) => ({
+        id: m.id,
+        status: m.status,
+        arch: m.arch,
+        runtimeVersion: m.runtime_version,
+        maxConcurrent: m.max_concurrent,
+        activeLeases: m.leases,
+      }));
+  }
+
+  #machineAccess(machineId: string | null): MachineAccess | null {
+    if (!machineId) return null;
+    const s = this.#sql
+      .exec<{ endpoint: string | null; api_key: string | null }>(
+        "SELECT endpoint, api_key FROM private_machine_secrets WHERE machine_id = ?",
+        machineId,
+      )
+      .toArray()[0];
+    return s?.endpoint && s.api_key ? { endpoint: s.endpoint, apiKey: s.api_key } : null;
+  }
+
+  #ensureSandbox(threadId: string, nowMs: number): string {
+    const existing = this.#sql
+      .exec<{ sandbox_id: string }>("SELECT sandbox_id FROM private_sandbox_state WHERE thread_id = ?", threadId)
+      .toArray()[0];
+    if (existing) return existing.sandbox_id;
+    const sandboxId = this.#ids.next("sbx").replace(/_/g, "-");
+    this.#sql.exec(
+      "INSERT INTO private_sandbox_state (sandbox_id, thread_id, created_at_ms) VALUES (?, ?, ?)",
+      sandboxId,
+      threadId,
+      nowMs,
+    );
+    this.#sql.exec(
+      "INSERT INTO sandboxes (id, thread_id, status, last_checkpoint_at_ms, created_at_ms, updated_at_ms) VALUES (?, ?, 'idle', NULL, ?, ?)",
+      sandboxId,
+      threadId,
+      nowMs,
+      nowMs,
+    );
+    this.#sql.exec("UPDATE threads SET sandbox_id = ? WHERE id = ?", sandboxId, threadId);
+    return sandboxId;
+  }
+
+  /** Finalizes metering for the un-accounted window of a lease (cloud only; own machines cost nothing). */
+  #accountLease(sandboxId: string, untilMs: number): void {
+    const l = this.#sql
+      .exec<{ backend: ComputeBackend; accounted_until_ms: number }>(
+        "SELECT backend, accounted_until_ms FROM private_leases WHERE sandbox_id = ?",
+        sandboxId,
+      )
+      .toArray()[0];
+    if (!l) return;
+    const until = Math.max(untilMs, l.accounted_until_ms);
+    if (l.backend === "cloudflare") {
+      this.recordUsage({ sandboxActiveSeconds: (until - l.accounted_until_ms) / 1000 });
+    }
+    this.#sql.exec("UPDATE private_leases SET accounted_until_ms = ? WHERE sandbox_id = ?", until, sandboxId);
+  }
+
+  #fenceLease(sandboxId: string, nowMs: number): void {
+    const l = this.#sql
+      .exec<{
+        generation: number;
+        backend: ComputeBackend;
+        machine_id: string | null;
+        environment_id: string;
+        status: string;
+        expires_at_ms: number;
+      }>(
+        "SELECT generation, backend, machine_id, environment_id, status, expires_at_ms FROM private_leases WHERE sandbox_id = ?",
+        sandboxId,
+      )
+      .toArray()[0];
+    if (!l || l.status === "released") return;
+    this.#accountLease(sandboxId, Math.min(nowMs, l.status === "active" ? l.expires_at_ms : nowMs));
+    this.#sql.exec(
+      `INSERT OR REPLACE INTO private_fenced_environments
+         (sandbox_id, generation, backend, machine_id, environment_id, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)`,
+      sandboxId,
+      l.generation,
+      l.backend,
+      l.machine_id,
+      l.environment_id,
+      nowMs,
+    );
+    this.#sql.exec("UPDATE private_leases SET status = 'fenced' WHERE sandbox_id = ?", sandboxId);
+  }
+
+  #acquireLease(opId: string, threadId: string, nowMs: number): ThreadToUserResult {
+    const thread = this.getThreadMeta(threadId);
+    if (!thread) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    const profile = this.getProfile();
+    const sandboxId = this.#ensureSandbox(threadId, nowMs);
+    const state = this.#sql
+      .exec<{ generation: number; arch: CpuArch | null; last_machine_id: string | null }>(
+        "SELECT generation, arch, last_machine_id FROM private_sandbox_state WHERE sandbox_id = ?",
+        sandboxId,
+      )
+      .toArray()[0]!;
+    const lease = this.#sql
+      .exec<{
+        generation: number;
+        thread_id: string;
+        status: string;
+        expires_at_ms: number;
+        backend: ComputeBackend;
+        machine_id: string | null;
+        environment_id: string;
+      }>(
+        "SELECT generation, thread_id, status, expires_at_ms, backend, machine_id, environment_id FROM private_leases WHERE sandbox_id = ?",
+        sandboxId,
+      )
+      .toArray()[0];
+
+    // A still-valid lease is only ever reused by its own holder at the same generation.
+    if (lease && lease.status === "active" && lease.expires_at_ms > nowMs && this.#backendAllowed(profile, lease.backend)) {
+      if (lease.thread_id !== threadId) return deny("LEASE_HELD", "Sandbox is leased by another holder");
+      const expires = nowMs + LEASE_TTL_MS;
+      this.#sql.exec("UPDATE private_leases SET expires_at_ms = ? WHERE sandbox_id = ?", expires, sandboxId);
+      return this.#grant(sandboxId, lease.generation, lease.backend, lease.machine_id, lease.environment_id, expires, profile);
+    }
+
+    // An expired or fenced predecessor is never assumed stopped: fence it and queue best-effort cleanup.
+    if (lease && lease.status !== "released") this.#fenceLease(sandboxId, nowMs);
+
+    const prefs = profile.preferences;
+    const cloudAuth = checkComputeQuota({
+      activeSandboxes: this.#activeCloudLeaseCount(),
+      maxConcurrentSandboxes: prefs.maxConcurrentSandboxes,
+      estimatedMonthlyUsd: this.#committedUsd() + estimateSandboxSecondsUsd(LEASE_TTL_MS / 1000),
+      monthlyBudgetUsd: prefs.monthlyBudgetUsd,
+    });
+    const choice = selectCompute({
+      preference: prefs.computePreference,
+      machines: this.#machineCandidates(nowMs),
+      cloudAuthorized: cloudAuth.allowed,
+      affinityArch: state.arch,
+      lastMachineId: state.last_machine_id,
+    });
+    if (choice.kind === "none") {
+      const cloudDenied = !cloudAuth.allowed && prefs.computePreference !== "own_machines_only";
+      return deny(cloudDenied ? cloudAuth.code : choice.code, cloudDenied ? cloudAuth.message : choice.reason);
+    }
+
+    const generation = state.generation + 1;
+    const backend: ComputeBackend = choice.kind === "machine" ? "opensandbox" : "cloudflare";
+    const machineId = choice.kind === "machine" ? choice.machineId : null;
+    const environmentId = environmentIdFor(sandboxId, generation);
+    const expires = nowMs + LEASE_TTL_MS;
+    this.#sql.exec("UPDATE private_sandbox_state SET generation = ?, last_machine_id = ? WHERE sandbox_id = ?", generation, machineId, sandboxId);
+    this.#sql.exec(
+      `INSERT OR REPLACE INTO private_leases
+         (sandbox_id, generation, thread_id, backend, machine_id, environment_id, status,
+          acquired_at_ms, expires_at_ms, accounted_until_ms, released_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, NULL)`,
+      sandboxId,
+      generation,
+      threadId,
+      backend,
+      machineId,
+      environmentId,
+      nowMs,
+      expires,
+      nowMs,
+    );
+    this.#syncSandboxAndMachines(sandboxId, nowMs);
+    void opId;
+    return this.#grant(sandboxId, generation, backend, machineId, environmentId, expires, profile);
+  }
+
+  #grant(
+    sandboxId: string,
+    generation: number,
+    backend: ComputeBackend,
+    machineId: string | null,
+    environmentId: string,
+    expiresAtMs: number,
+    profile: UserProfile,
+  ): LeaseGrant {
+    const cp = this.#latestCheckpoint(sandboxId);
+    const fenced = this.#sql
+      .exec<{ generation: number; backend: ComputeBackend; machine_id: string | null; environment_id: string }>(
+        "SELECT generation, backend, machine_id, environment_id FROM private_fenced_environments WHERE sandbox_id = ? AND generation < ?",
+        sandboxId,
+        generation,
+      )
+      .toArray();
+    return {
+      status: "granted",
+      sandboxId,
+      generation,
+      target: { backend, environmentId, machineId },
+      access: this.#machineAccess(machineId),
+      expiresAtMs,
+      idleReleaseMs: profile.preferences.inactivityTimeoutMs,
+      checkpoint: cp ? { manifestKey: cp.manifest_key, generation: cp.generation, seq: cp.seq } : null,
+      fencedEnvironments: fenced.map((f) => ({
+        generation: f.generation,
+        target: { backend: f.backend, environmentId: f.environment_id, machineId: f.machine_id },
+        access: this.#machineAccess(f.machine_id),
+      })),
+    };
+  }
+
+  #latestCheckpoint(sandboxId: string): { manifest_key: string; generation: number; seq: number } | null {
+    return (
+      this.#sql
+        .exec<{ manifest_key: string; generation: number; seq: number }>(
+          "SELECT manifest_key, generation, seq FROM private_checkpoints WHERE sandbox_id = ? ORDER BY seq DESC LIMIT 1",
+          sandboxId,
+        )
+        .toArray()[0] ?? null
+    );
+  }
+
+  /** A compute preference change takes effect at the next renewal/placement, never silently spending where it is forbidden. */
+  #backendAllowed(profile: UserProfile, backend: ComputeBackend): boolean {
+    const pref = profile.preferences.computePreference;
+    return !((pref === "own_machines_only" && backend === "cloudflare") || (pref === "cloud_only" && backend === "opensandbox"));
+  }
+
+  #renewLease(sandboxId: string, generation: number, nowMs: number): ThreadToUserResult {
+    const state = this.#sql
+      .exec<{ generation: number }>("SELECT generation FROM private_sandbox_state WHERE sandbox_id = ?", sandboxId)
+      .toArray()[0];
+    const lease = this.#sql
+      .exec<{ status: string; generation: number }>("SELECT status, generation FROM private_leases WHERE sandbox_id = ?", sandboxId)
+      .toArray()[0];
+    if (!state || !lease || generation !== state.generation || lease.generation !== generation) {
+      return deny("STALE_FENCE", "Lease generation is stale");
+    }
+    if (lease.status === "released" || lease.status === "fenced") {
+      return deny("LEASE_NOT_ACTIVE", `Lease is ${lease.status}`);
+    }
+    const current = this.#sql
+      .exec<{ backend: ComputeBackend }>("SELECT backend FROM private_leases WHERE sandbox_id = ?", sandboxId)
+      .toArray()[0]!;
+    if (!this.#backendAllowed(this.getProfile(), current.backend)) {
+      return deny("PREFERENCE_CHANGED", "Compute preference no longer allows this backend; checkpoint and move.");
+    }
+    // An expired-but-not-superseded lease whose holder is demonstrably alive is simply renewed.
+    const expires = nowMs + LEASE_TTL_MS;
+    this.#sql.exec(
+      "UPDATE private_leases SET status = 'active', expires_at_ms = ? WHERE sandbox_id = ?",
+      expires,
+      sandboxId,
+    );
+    this.#sql.exec(
+      "DELETE FROM private_fenced_environments WHERE sandbox_id = ? AND generation = ?",
+      sandboxId,
+      generation,
+    );
+    this.#syncSandboxAndMachines(sandboxId, nowMs);
+    return { status: "ok", value: { expiresAtMs: expires } };
+  }
+
+  #commitCheckpoint(op: Extract<ThreadToUserOp, { kind: "commit_checkpoint" }>, nowMs: number): ThreadToUserResult {
+    const state = this.#sql
+      .exec<{ generation: number; checkpoint_seq: number }>(
+        "SELECT generation, checkpoint_seq FROM private_sandbox_state WHERE sandbox_id = ?",
+        op.sandboxId,
+      )
+      .toArray()[0];
+    if (!state) return deny("SANDBOX_NOT_FOUND", "Unknown sandbox");
+    // Fencing token: only the newest generation may write checkpoints; a zombie holder cannot.
+    if (op.generation !== state.generation) {
+      return deny("STALE_FENCE", `Checkpoint generation ${op.generation} is not current (${state.generation})`);
+    }
+    // A fenced (revoked machine) or released lease can no longer write, even at the current generation.
+    const lease = this.#sql
+      .exec<{ status: string }>("SELECT status FROM private_leases WHERE sandbox_id = ?", op.sandboxId)
+      .toArray()[0];
+    if (!lease || (lease.status !== "active" && lease.status !== "expired")) {
+      return deny("LEASE_NOT_ACTIVE", `Lease is ${lease?.status ?? "missing"}; checkpoint rejected`);
+    }
+    if (op.seq <= state.checkpoint_seq) return deny("STALE_CHECKPOINT", "Checkpoint sequence is not newer");
+    this.#sql.exec(
+      `INSERT INTO private_checkpoints (sandbox_id, seq, generation, manifest_key, size_bytes, arch, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      op.sandboxId,
+      op.seq,
+      op.generation,
+      op.manifestKey,
+      op.sizeBytes,
+      op.arch,
+      nowMs,
+    );
+    this.#sql.exec(
+      "UPDATE private_sandbox_state SET checkpoint_seq = ?, arch = ? WHERE sandbox_id = ?",
+      op.seq,
+      op.arch,
+      op.sandboxId,
+    );
+    this.#sql.exec(
+      "UPDATE sandboxes SET last_checkpoint_at_ms = ?, updated_at_ms = ? WHERE id = ?",
+      nowMs,
+      nowMs,
+      op.sandboxId,
+    );
+    this.recordUsage({
+      r2ClassAOps: op.uploadedObjects + 1,
+      r2StorageBytesDelta: op.uploadedBytes,
+    });
+    const stale = this.#sql
+      .exec<{ seq: number; manifest_key: string }>(
+        "SELECT seq, manifest_key FROM private_checkpoints WHERE sandbox_id = ? ORDER BY seq DESC LIMIT -1 OFFSET ?",
+        op.sandboxId,
+        KEEP_CHECKPOINTS,
+      )
+      .toArray();
+    for (const s of stale) {
+      this.#sql.exec("DELETE FROM private_checkpoints WHERE sandbox_id = ? AND seq = ?", op.sandboxId, s.seq);
+    }
+    return { status: "ok", value: { pruneManifestKeys: stale.map((s) => s.manifest_key) } };
+  }
+
+  #releaseLease(
+    sandboxId: string,
+    generation: number,
+    nowMs: number,
+    reason: "idle" | "completed" | "unreachable",
+  ): ThreadToUserResult {
+    const lease = this.#sql
+      .exec<{ generation: number; status: string; machine_id: string | null }>(
+        "SELECT generation, status, machine_id FROM private_leases WHERE sandbox_id = ?",
+        sandboxId,
+      )
+      .toArray()[0];
+    if (!lease || lease.generation !== generation) return deny("STALE_FENCE", "Lease generation is stale");
+    if (lease.status === "released") return { status: "ok" };
+    if (reason === "unreachable" && lease.machine_id) {
+      // The holder could not reach the machine: stop scheduling onto it until re-verified in Settings.
+      this.#sql.exec("UPDATE machines SET status = 'offline' WHERE id = ? AND status = 'online'", lease.machine_id);
+      this.#sql.exec(
+        `INSERT OR REPLACE INTO private_fenced_environments
+           (sandbox_id, generation, backend, machine_id, environment_id, created_at_ms)
+         SELECT sandbox_id, generation, backend, machine_id, environment_id, ? FROM private_leases WHERE sandbox_id = ?`,
+        nowMs,
+        sandboxId,
+      );
+    }
+    this.#accountLease(sandboxId, nowMs);
+    this.#sql.exec(
+      "UPDATE private_leases SET status = 'released', released_at_ms = ? WHERE sandbox_id = ?",
+      nowMs,
+      sandboxId,
+    );
+    if (reason !== "unreachable") {
+      this.#sql.exec(
+        "DELETE FROM private_fenced_environments WHERE sandbox_id = ? AND generation = ?",
+        sandboxId,
+        generation,
+      );
+    }
+    this.#syncSandboxAndMachines(sandboxId, nowMs);
+    return { status: "ok" };
+  }
+
+  #syncSandboxAndMachines(sandboxId: string, nowMs: number): void {
+    const active = this.#sql
+      .exec<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM private_leases WHERE sandbox_id = ? AND status = 'active' AND expires_at_ms > ?",
+        sandboxId,
+        nowMs,
+      )
+      .toArray()[0]!.c;
+    this.#sql.exec(
+      "UPDATE sandboxes SET status = ?, updated_at_ms = ? WHERE id = ?",
+      active > 0 ? "active" : "idle",
+      nowMs,
+      sandboxId,
+    );
+    this.#sql.exec(
+      `UPDATE machines SET active_leases = (
+         SELECT COUNT(*) FROM private_leases l
+          WHERE l.machine_id = machines.id AND l.status = 'active' AND l.expires_at_ms > ?)`,
+      nowMs,
+    );
+  }
+
+  // ===========================================================================
+  // Machines (user-owned compute): enrollment, verification, revocation
+  // ===========================================================================
+
+  beginEnrollment(params: {
+    machineId: string;
+    name: string;
+    tokenHash: string;
+    expiresAtMs: number;
+    maxConcurrent?: number;
+  }): SyncPatch | null {
+    const nowMs = this.#clock.now();
+    const { patch } = this.#commit({}, () => {
+      this.#sql.exec(
+        `INSERT INTO machines (id, name, status, arch, max_concurrent, active_leases, runtime_version, created_at_ms, last_verified_at_ms)
+         VALUES (?, ?, 'pending', 'amd64', ?, 0, ?, ?, NULL)`,
+        params.machineId,
+        params.name.slice(0, 60),
+        params.maxConcurrent ?? 2,
+        RUNTIME_CONTRACT_VERSION,
+        nowMs,
+      );
+      this.#sql.exec(
+        "INSERT INTO private_enrollments (token_hash, machine_id, expires_at_ms, used_at_ms) VALUES (?, ?, ?, NULL)",
+        params.tokenHash,
+        params.machineId,
+        params.expiresAtMs,
+      );
+    });
+    return patch;
+  }
+
+  /** Single-use: the conditional UPDATE consumes the credential atomically. */
+  redeemEnrollment(tokenHash: string): { machineId: string } | null {
+    const nowMs = this.#clock.now();
+    const row = this.#sql
+      .exec<{ machine_id: string }>(
+        "SELECT machine_id FROM private_enrollments WHERE token_hash = ? AND used_at_ms IS NULL AND expires_at_ms > ?",
+        tokenHash,
+        nowMs,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    const machine = this.#sql
+      .exec<{ status: string }>("SELECT status FROM machines WHERE id = ?", row.machine_id)
+      .toArray()[0];
+    if (!machine || machine.status === "revoked") return null;
+    this.#sql.exec("UPDATE private_enrollments SET used_at_ms = ? WHERE token_hash = ? AND used_at_ms IS NULL", nowMs, tokenHash);
+    return { machineId: row.machine_id };
+  }
+
+  attachMachineAccess(params: { machineId: string; tunnelId: string; endpoint: string; apiKey: string }): void {
+    this.#sql.exec(
+      `INSERT OR REPLACE INTO private_machine_secrets (machine_id, tunnel_id, endpoint, api_key) VALUES (?, ?, ?, ?)`,
+      params.machineId,
+      params.tunnelId,
+      params.endpoint,
+      params.apiKey,
+    );
+  }
+
+  getMachineAccess(machineId: string): MachineAccessRecord | null {
+    const row = this.#sql
+      .exec<{ tunnel_id: string | null }>("SELECT tunnel_id FROM private_machine_secrets WHERE machine_id = ?", machineId)
+      .toArray()[0];
+    const exists = this.#sql.exec("SELECT 1 AS x FROM machines WHERE id = ?", machineId).toArray().length > 0;
+    if (!exists) return null;
+    return { machineId, tunnelId: row?.tunnel_id ?? null, access: this.#machineAccess(machineId) };
+  }
+
+  /** Machines whose connectivity should be (re)verified: pending enrollments. */
+  listPendingMachines(): string[] {
+    return this.#sql
+      .exec<{ id: string }>("SELECT id FROM machines WHERE status = 'pending'")
+      .toArray()
+      .map((m) => m.id);
+  }
+
+  /** Called only after an authenticated probe through the machine's tunnel succeeded. */
+  markMachineVerified(params: {
+    machineId: string;
+    arch: CpuArch;
+    runtimeVersion: string;
+    maxConcurrent?: number;
+  }): SyncPatch | null {
+    const nowMs = this.#clock.now();
+    const { patch } = this.#commit({}, () => {
+      this.#sql.exec(
+        `UPDATE machines SET status = 'online', arch = ?, runtime_version = ?, max_concurrent = ?, last_verified_at_ms = ?
+         WHERE id = ? AND status != 'revoked'`,
+        params.arch,
+        params.runtimeVersion,
+        params.maxConcurrent ?? 2,
+        nowMs,
+        params.machineId,
+      );
+    });
+    return patch;
+  }
+
+  markMachineOffline(machineId: string): SyncPatch | null {
+    const { patch } = this.#commit({}, () => {
+      this.#sql.exec("UPDATE machines SET status = 'offline' WHERE id = ? AND status = 'online'", machineId);
+    });
+    return patch;
+  }
+
+  /**
+   * Revokes a machine independently of all others: deletes its secrets, voids unused enrollment
+   * credentials, fences every lease it holds and tells the owning threads to stop.
+   */
+  revokeMachine(machineId: string): { tunnelId: string | null; fencedThreads: string[]; patch: SyncPatch | null } {
+    const nowMs = this.#clock.now();
+    const secret = this.#sql
+      .exec<{ tunnel_id: string | null }>("SELECT tunnel_id FROM private_machine_secrets WHERE machine_id = ?", machineId)
+      .toArray()[0];
+    const held = this.#sql
+      .exec<{ sandbox_id: string; thread_id: string; generation: number }>(
+        "SELECT sandbox_id, thread_id, generation FROM private_leases WHERE machine_id = ? AND status = 'active'",
+        machineId,
+      )
+      .toArray();
+    const { patch } = this.#commit({}, () => {
+      this.#sql.exec("UPDATE machines SET status = 'revoked', active_leases = 0 WHERE id = ?", machineId);
+      this.#sql.exec("DELETE FROM private_machine_secrets WHERE machine_id = ?", machineId);
+      this.#sql.exec("UPDATE private_enrollments SET used_at_ms = ? WHERE machine_id = ? AND used_at_ms IS NULL", nowMs, machineId);
+      for (const h of held) {
+        // Cleanup of the environment is unreachable once the tunnel is gone; the fence still blocks its writes.
+        this.#sql.exec("UPDATE private_leases SET status = 'fenced' WHERE sandbox_id = ?", h.sandbox_id);
+        this.#sql.exec(
+          "UPDATE sandboxes SET status = 'idle', updated_at_ms = ? WHERE id = ?",
+          nowMs,
+          h.sandbox_id,
+        );
+        this.#enqueueCommand({
+          kind: "lease_fenced",
+          opId: `fence:${h.sandbox_id}:${h.generation}`,
+          threadId: h.thread_id,
+          sandboxId: h.sandbox_id,
+          generation: h.generation,
+        });
+      }
+    });
+    return { tunnelId: secret?.tunnel_id ?? null, fencedThreads: held.map((h) => h.thread_id), patch };
+  }
+
+  // ===========================================================================
+  // Automation credentials (external systems trigger threads through the API)
+  // ===========================================================================
+
+  createAutomationCredential(params: { id: string; label: string; secretHash: string }): void {
+    this.#sql.exec(
+      "INSERT INTO private_automation_credentials (id, label, secret_hash, created_at_ms) VALUES (?, ?, ?, ?)",
+      params.id,
+      params.label.slice(0, 80),
+      params.secretHash,
+      this.#clock.now(),
+    );
+  }
+
+  verifyAutomationCredential(secretHash: string): boolean {
+    return (
+      this.#sql
+        .exec("SELECT 1 AS x FROM private_automation_credentials WHERE secret_hash = ? AND revoked_at_ms IS NULL", secretHash)
+        .toArray().length > 0
+    );
+  }
+
+  revokeAutomationCredential(id: string): void {
+    this.#sql.exec("UPDATE private_automation_credentials SET revoked_at_ms = ? WHERE id = ?", this.#clock.now(), id);
+  }
+
+  listAutomationCredentials(): { id: string; label: string; createdAtMs: number; revoked: boolean }[] {
+    return this.#sql
+      .exec<{ id: string; label: string; created_at_ms: number; revoked_at_ms: number | null }>(
+        "SELECT id, label, created_at_ms, revoked_at_ms FROM private_automation_credentials ORDER BY created_at_ms DESC",
+      )
+      .toArray()
+      .map((r) => ({ id: r.id, label: r.label, createdAtMs: r.created_at_ms, revoked: r.revoked_at_ms !== null }));
+  }
+
+  // ===========================================================================
+  // User → Thread command outbox (durable, at-least-once, acked)
+  // ===========================================================================
+
+  #enqueueCommand(command: UserToThreadCommand): void {
+    const nowMs = this.#clock.now();
+    this.#sql.exec(
+      `INSERT OR IGNORE INTO private_outbox (op_id, thread_id, command_json, attempts, next_attempt_at_ms, created_at_ms)
+       VALUES (?, ?, ?, 0, ?, ?)`,
+      command.opId,
+      command.threadId,
+      JSON.stringify(command),
+      nowMs,
+      nowMs,
+    );
+  }
+
+  enqueueInterrupt(threadId: string, reason: string): void {
+    this.#enqueueCommand({ kind: "interrupt", opId: this.#ids.next("int"), threadId, reason });
+  }
+
+  dueCommands(limit = 20): UserToThreadCommand[] {
+    return this.#sql
+      .exec<{ command_json: string }>(
+        "SELECT command_json FROM private_outbox WHERE next_attempt_at_ms <= ? ORDER BY next_attempt_at_ms ASC LIMIT ?",
+        this.#clock.now(),
+        limit,
+      )
+      .toArray()
+      .map((r) => JSON.parse(r.command_json) as UserToThreadCommand);
+  }
+
+  /** Called with the delivery outcome; a failed attempt reschedules with exponential backoff. */
+  settleCommand(opId: string, delivered: boolean): void {
+    if (delivered) {
+      const row = this.#sql
+        .exec<{ command_json: string }>("SELECT command_json FROM private_outbox WHERE op_id = ?", opId)
+        .toArray()[0];
+      if (row && opId.startsWith("legacy:")) this.#finishLegacyImport(row.command_json);
+      this.#sql.exec("DELETE FROM private_outbox WHERE op_id = ?", opId);
+      return;
+    }
+    const row = this.#sql
+      .exec<{ attempts: number }>("SELECT attempts FROM private_outbox WHERE op_id = ?", opId)
+      .toArray()[0];
+    if (!row) return;
+    this.#sql.exec(
+      "UPDATE private_outbox SET attempts = attempts + 1, next_attempt_at_ms = ? WHERE op_id = ?",
+      this.#clock.now() + outboxBackoffMs(row.attempts + 1),
+      opId,
+    );
+  }
+
+  pendingCommandCount(): number {
+    return this.#sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM private_outbox").toArray()[0]?.c ?? 0;
+  }
+
+  // ===========================================================================
+  // Alarms: snooze wake, lease expiry, outbox retry (no polling, no heartbeats)
+  // ===========================================================================
+
+  nextAlarmAtMs(): number | null {
+    const nowMs = this.#clock.now();
+    const candidates: number[] = [];
+    const push = (v: number | null | undefined) => {
+      if (typeof v === "number") candidates.push(v);
+    };
+    push(this.#sql.exec<{ m: number | null }>("SELECT MIN(snoozed_until_ms) AS m FROM threads WHERE snoozed_until_ms IS NOT NULL").toArray()[0]?.m);
+    for (const r of this.#sql
+      .exec<{ last_synced_at_ms: number; stale_after_ms: number }>(
+        "SELECT last_synced_at_ms, stale_after_ms FROM resources WHERE role = 'blocking' AND resolution != 'resolved' AND stale_after_ms IS NOT NULL",
+      )
+      .toArray()) {
+      const staleAt = r.last_synced_at_ms + r.stale_after_ms;
+      if (staleAt > nowMs) candidates.push(staleAt);
+    }
+    push(this.#sql.exec<{ m: number | null }>("SELECT MIN(expires_at_ms) AS m FROM private_leases WHERE status = 'active'").toArray()[0]?.m);
+    push(this.#sql.exec<{ m: number | null }>("SELECT MIN(next_attempt_at_ms) AS m FROM private_outbox").toArray()[0]?.m);
+    return candidates.length === 0 ? null : Math.min(...candidates);
   }
 
   onAlarm(): SyncPatch | null {
     const nowMs = this.#clock.now();
-    const { patch } = this.#commitReplicatedChange({}, () => {
-      const threads = this.#sql
-        .exec<{ id: string; snooze_json: string | null }>("SELECT id, snooze_json FROM threads")
+    const { patch } = this.#commit({}, () => {
+      // Expired leases are NOT proof the compute stopped: mark expired, finalize metering, queue cleanup.
+      const expired = this.#sql
+        .exec<{ sandbox_id: string }>(
+          "SELECT sandbox_id FROM private_leases WHERE status = 'active' AND expires_at_ms <= ?",
+          nowMs,
+        )
         .toArray();
-      for (const t of threads) {
+      for (const e of expired) {
+        this.#fenceLease(e.sandbox_id, nowMs);
+        this.#sql.exec("UPDATE private_leases SET status = 'expired' WHERE sandbox_id = ?", e.sandbox_id);
+        this.#syncSandboxAndMachines(e.sandbox_id, nowMs);
+      }
+      for (const t of this.#sql
+        .exec<{ id: string; snooze_json: string | null }>("SELECT id, snooze_json FROM threads")
+        .toArray()) {
         if (t.snooze_json) {
           const snooze = JSON.parse(t.snooze_json) as SnoozeRule;
           if (snooze.kind === "until_time" && nowMs >= snooze.wakeAtMs) {
@@ -1124,60 +1791,91 @@ export class UserStore {
     return patch;
   }
 
-  #maybeWakeSnoozeInTx(
-    threadId: string,
-    eventType: SnoozeWakeEventType,
-    resourceId: string | undefined,
-    nowMs: number,
-  ): void {
+  #maybeWakeSnooze(threadId: string, eventType: SnoozeWakeEventType, resourceId: string | undefined, nowMs: number): void {
     const row = this.#sql
       .exec<{ snooze_json: string | null }>("SELECT snooze_json FROM threads WHERE id = ?", threadId)
       .toArray()[0];
     if (!row?.snooze_json) return;
-    const snooze = JSON.parse(row.snooze_json) as SnoozeRule;
-    const wake = evaluateSnoozeWake(snooze, {
+    const wake = evaluateSnoozeWake(JSON.parse(row.snooze_json) as SnoozeRule, {
       type: eventType,
       resourceId,
       occurredAtMs: nowMs,
     });
     if (wake.shouldWake) {
-      this.#sql.exec(
-        "UPDATE threads SET snooze_json = NULL, snoozed_until_ms = NULL WHERE id = ?",
-        threadId,
-      );
+      this.#sql.exec("UPDATE threads SET snooze_json = NULL, snoozed_until_ms = NULL WHERE id = ?", threadId);
     }
   }
 
   #loadThreadResources(threadId: string): ResourceAssociation[] {
     return this.#sql
-      .exec<Parameters<typeof mapResourceRow>[0]>(
-        "SELECT * FROM resources WHERE thread_id = ?",
-        threadId,
-      )
+      .exec<Parameters<typeof mapResourceRow>[0]>("SELECT * FROM resources WHERE thread_id = ?", threadId)
       .toArray()
       .map(mapResourceRow);
   }
 
-  #listActiveSandboxIds(): string[] {
-    return this.#sql
-      .exec<{ sandbox_id: string }>("SELECT sandbox_id FROM private_active_sandboxes")
-      .toArray()
-      .map((r) => r.sandbox_id);
-  }
+  // ===========================================================================
+  // Introspection for the preview router and tests
+  // ===========================================================================
 
-  #currentPeriodKey(): string {
-    return new Date(this.#clock.now()).toISOString().slice(0, 7);
-  }
-
-  #loadUsage(periodKey: string): UsageCounters {
-    const rows = this.#sql
-      .exec<{ counters_json: string }>(
-        "SELECT counters_json FROM private_usage_monthly WHERE period_key = ?",
-        periodKey,
+  /** Current assignment for a logical sandbox (preview routing); null when not executing. */
+  resolveSandboxTarget(sandboxId: string): {
+    generation: number;
+    backend: ComputeBackend;
+    environmentId: string;
+    machineId: string | null;
+    access: MachineAccess | null;
+  } | null {
+    const nowMs = this.#clock.now();
+    const l = this.#sql
+      .exec<{
+        generation: number;
+        backend: ComputeBackend;
+        environment_id: string;
+        machine_id: string | null;
+        status: string;
+        expires_at_ms: number;
+      }>(
+        "SELECT generation, backend, environment_id, machine_id, status, expires_at_ms FROM private_leases WHERE sandbox_id = ?",
+        sandboxId,
       )
-      .toArray();
-    if (rows.length === 0) return createEmptyUsageCounters(periodKey);
-    const parsed = JSON.parse(rows[0]!.counters_json) as Partial<UsageCounters>;
-    return { ...createEmptyUsageCounters(periodKey), ...parsed };
+      .toArray()[0];
+    if (!l || l.status !== "active" || l.expires_at_ms <= nowMs) return null;
+    return {
+      generation: l.generation,
+      backend: l.backend,
+      environmentId: l.environment_id,
+      machineId: l.machine_id,
+      access: this.#machineAccess(l.machine_id),
+    };
   }
+
+  getLeaseState(sandboxId: string): {
+    generation: number;
+    status: string;
+    expiresAtMs: number;
+    machineId: string | null;
+    backend: ComputeBackend;
+  } | null {
+    const l = this.#sql
+      .exec<{ generation: number; status: string; expires_at_ms: number; machine_id: string | null; backend: ComputeBackend }>(
+        "SELECT generation, status, expires_at_ms, machine_id, backend FROM private_leases WHERE sandbox_id = ?",
+        sandboxId,
+      )
+      .toArray()[0];
+    return l
+      ? { generation: l.generation, status: l.status, expiresAtMs: l.expires_at_ms, machineId: l.machine_id, backend: l.backend }
+      : null;
+  }
+
+  sandboxIdForThread(threadId: string): string | null {
+    return (
+      this.#sql
+        .exec<{ sandbox_id: string }>("SELECT sandbox_id FROM private_sandbox_state WHERE thread_id = ?", threadId)
+        .toArray()[0]?.sandbox_id ?? null
+    );
+  }
+}
+
+function deny(code: string, message: string): ThreadToUserResult {
+  return { status: "denied", code, message };
 }

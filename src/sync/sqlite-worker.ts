@@ -3,15 +3,25 @@ import sqlite3InitModule, { type Database, type SqlValue } from "@sqlite.org/sql
 import type { SqlCursor, SqlStoragePort } from "../worker/storage.ts";
 import { LocalReplicaEngine, type StreamDeltaOverlay } from "./client-engine.ts";
 import type { SyncMutationName } from "./mutations.ts";
-import { getMessages, getProfile, getResources, getThreadSnapshot, getThreads } from "./queries.ts";
-import type { SyncPatch, SyncSnapshot } from "./schema.ts";
+import {
+  getMachines,
+  getMessages,
+  getProfile,
+  getResources,
+  getThreadSandbox,
+  getThreadSnapshot,
+  getThreads,
+} from "./queries.ts";
+import type { SyncPatch, SyncSnapshot, SyncSource } from "./schema.ts";
 
 export type WorkerQueryName =
   | "getProfile"
   | "getThreads"
   | "getMessages"
   | "getResources"
-  | "getThreadSnapshot";
+  | "getThreadSnapshot"
+  | "getMachines"
+  | "getThreadSandbox";
 
 const QUERY_MAP = {
   getProfile,
@@ -19,6 +29,8 @@ const QUERY_MAP = {
   getMessages,
   getResources,
   getThreadSnapshot,
+  getMachines,
+  getThreadSandbox,
 } as const;
 
 export type SqliteWorkerRequest =
@@ -34,7 +46,10 @@ export type SqliteWorkerRequest =
       createdAtMs: number;
     }
   | { id: number; type: "rejectMutation"; mutationId: string }
+  | { id: number; type: "acknowledgeMutation"; mutationId: string }
   | { id: number; type: "applyStreamOverlay"; delta: StreamDeltaOverlay }
+  | { id: number; type: "clearStreamOverlays"; threadId: string }
+  | { id: number; type: "getRev"; source: SyncSource }
   | { id: number; type: "query"; name: WorkerQueryName; params: unknown }
   | { id: number; type: "getPending" }
   | { id: number; type: "wipe" };
@@ -113,7 +128,12 @@ async function tryAcquireExclusiveTabLock(lockName: string): Promise<boolean> {
 async function openDatabaseForUser(
   userId: string,
   defaultModel?: string,
-): Promise<{ backend: "opfs-sahpool" | "memory"; reset: boolean; lastRev: number }> {
+): Promise<{
+  backend: "opfs-sahpool" | "memory";
+  reset: boolean;
+  lastRev: number;
+  hasUserSnapshot: boolean;
+}> {
   if (db) {
     try {
       db.close();
@@ -167,7 +187,12 @@ async function openDatabaseForUser(
 
   engine = new LocalReplicaEngine(wrapSqliteWasmDb(db), { defaultModel });
   const initRes = engine.initializeForUser(userId);
-  return { backend: storageBackend, reset: initRes.reset, lastRev: initRes.lastRev };
+  return {
+    backend: storageBackend,
+    reset: initRes.reset,
+    lastRev: initRes.lastRev,
+    hasUserSnapshot: initRes.hasUserSnapshot,
+  };
 }
 
 function mergeStreamOverlaysIfNeeded(
@@ -242,11 +267,7 @@ self.onmessage = async (event: MessageEvent<SqliteWorkerRequest>) => {
       case "applyPatch": {
         if (!engine) throw new Error("SQLite replica not initialized");
         const res = engine.applyPatch(req.patch);
-        self.postMessage({
-          id: req.id,
-          ok: true,
-          data: { ...res, lastRev: engine.getLastRev() },
-        } satisfies SqliteWorkerResponse);
+        self.postMessage({ id: req.id, ok: true, data: res } satisfies SqliteWorkerResponse);
         return;
       }
       case "enqueueMutation": {
@@ -264,6 +285,27 @@ self.onmessage = async (event: MessageEvent<SqliteWorkerRequest>) => {
         if (!engine) throw new Error("SQLite replica not initialized");
         const res = engine.rejectMutation(req.mutationId);
         self.postMessage({ id: req.id, ok: true, data: res } satisfies SqliteWorkerResponse);
+        return;
+      }
+      case "acknowledgeMutation": {
+        if (!engine) throw new Error("SQLite replica not initialized");
+        const res = engine.acknowledgeMutation(req.mutationId);
+        self.postMessage({ id: req.id, ok: true, data: res } satisfies SqliteWorkerResponse);
+        return;
+      }
+      case "clearStreamOverlays": {
+        if (!engine) throw new Error("SQLite replica not initialized");
+        const res = engine.clearStreamOverlays(req.threadId);
+        self.postMessage({ id: req.id, ok: true, data: res } satisfies SqliteWorkerResponse);
+        return;
+      }
+      case "getRev": {
+        if (!engine) throw new Error("SQLite replica not initialized");
+        self.postMessage({
+          id: req.id,
+          ok: true,
+          data: engine.getRev(req.source),
+        } satisfies SqliteWorkerResponse);
         return;
       }
       case "applyStreamOverlay": {

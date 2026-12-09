@@ -17,7 +17,7 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/webhooks/*", "/preview/*", "/resources/*", "/healthz"]
+    "run_worker_first": ["/api/*", "/webhooks/*", "/preview/*", "/resources/*", "/enroll/*", "/healthz"]
   },
   "ai": {
     "binding": "AI"
@@ -31,18 +31,24 @@
   "durable_objects": {
     "bindings": [
       { "name": "USERS", "class_name": "UserDO" },
-      { "name": "SANDBOXES", "class_name": "SandboxDO" }
+      { "name": "THREADS", "class_name": "ThreadDO" },
+      { "name": "COMPUTE", "class_name": "ComputeHost" }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
       "new_sqlite_classes": ["UserDO", "SandboxDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["ThreadDO", "ComputeHost"],
+      "deleted_classes": ["SandboxDO"]
     }
   ],
   "containers": [
     {
-      "class_name": "SandboxDO",
+      "class_name": "ComputeHost",
       "scheduling_policy": "durable_object",
       "images": {
         "sandbox": {
@@ -58,6 +64,12 @@
   "vars": {
     "APP_ORIGIN": "https://starling.codes",
     "PREVIEW_DOMAIN": "preview.starling.codes",
+    "MACHINES_DOMAIN": "machines.starling.codes",
+    "MACHINES_CF_ACCOUNT_ID": "",
+    "MACHINES_CF_ZONE_ID": "",
+    "RUNTIME_IMAGE_REF": "",
+    "OPENSANDBOX_IMAGE_REF": "",
+    "CLOUDFLARED_IMAGE_REF": "",
     "ADDITIONAL_APP_ORIGINS": "https://starling.crvouga.workers.dev",
     "CLERK_APPLICATION_ID": "app_3NDv5ePG46m06SIFWzAEdUqx9oY",
     "WORKERS_AI_MODEL": "@cf/deepseek-ai/deepseek-v4-flash-0731",
@@ -86,9 +98,46 @@
       "ai": {
         "binding": "AI"
       },
+      "durable_objects": {
+        "bindings": [
+          { "name": "USERS", "class_name": "UserDO" },
+          { "name": "THREADS", "class_name": "ThreadDO" },
+          { "name": "COMPUTE", "class_name": "ComputeHost" }
+        ]
+      },
+      "migrations": [
+        {
+          "tag": "v1",
+          "new_sqlite_classes": ["UserDO", "SandboxDO"]
+        },
+        {
+          "tag": "v2",
+          "new_sqlite_classes": ["ThreadDO", "ComputeHost"],
+          "deleted_classes": ["SandboxDO"]
+        }
+      ],
+      "containers": [
+        {
+          "class_name": "ComputeHost",
+          "scheduling_policy": "durable_object",
+          "images": {
+            "sandbox": {
+              "dockerfile": "./container/Dockerfile",
+              "build_context": "."
+            }
+          }
+        }
+      ],
       "vars": {
         "APP_ORIGIN": "https://staging.starling.codes",
         "PREVIEW_DOMAIN": "preview-staging.starling.codes",
+        "MACHINES_DOMAIN": "machines-staging.starling.codes",
+        "MACHINES_CF_ACCOUNT_ID": "",
+        "MACHINES_CF_ZONE_ID": "",
+        "RUNTIME_IMAGE_REF": "",
+        "OPENSANDBOX_IMAGE_REF": "",
+        "CLOUDFLARED_IMAGE_REF": "",
+        "CLERK_APPLICATION_ID": "app_3NDv5ePG46m06SIFWzAEdUqx9oY",
         "WORKERS_AI_MODEL": "@cf/deepseek-ai/deepseek-v4-flash-0731",
         "GITHUB_API_URL": "https://api.github.com",
         "DEFAULT_INACTIVITY_TIMEOUT_MS": "300000",

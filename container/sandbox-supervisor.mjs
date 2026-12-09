@@ -2,33 +2,37 @@
 /**
  * Starling Sandbox Supervisor (Node ESM, zero external dependencies).
  *
- * Invoked inside Cloudflare Sandbox containers via `container.exec()` to manage:
+ * Backend-agnostic: invoked inside any sandbox (Cloudflare Sandbox container or OpenSandbox
+ * container) through the execution port's `exec`, to manage:
  *  - Background application processes (start, stop, status, logs)
  *  - Mockingbird fleet startup, readiness, quiesce (`wait-idle`), and portable archive export/import
- *  - Git repository bundle + uncommitted patch capture & restore for durable R2 checkpoints
+ *  - The durable-state index (`state index`) that feeds portable, incremental checkpoints
  *
  * Security invariants:
- *  - Never persists or prints raw GitHub tokens or admin keys.
+ *  - Never persists or prints credentials; no GitHub credentials are ever present in a sandbox.
  *  - Strips sensitive parent environment variables before spawning untrusted app processes.
  *  - Redacts credential patterns from all logs, status reports, and error output.
  *  - Writes private Mockingbird connection manifests under mode 0600 inside a 0700 state directory.
  */
 
 import { execFile, spawn } from "node:child_process";
-import { closeSync, existsSync, openSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, createReadStream, existsSync, openSync, realpathSync } from "node:fs";
 import {
   chmod,
+  lstat,
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
+  readlink,
+  rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -393,6 +397,8 @@ async function handleProcessCommand(subcommand, rawArgs) {
           name: rec.name,
           pid: rec.pid,
           running: alive,
+          command: rec.command,
+          cwd: rec.cwd,
           port: rec.port,
           portOpen,
           preview: rec.preview,
@@ -720,162 +726,211 @@ async function handleMockingbirdCommand(subcommand, rawArgs) {
 }
 
 // ============================================================================
-// 3. Git Bundle + Uncommitted Patch Capture / Restore
+// 3. Durable State Index (portable checkpoint input)
 // ============================================================================
 
-async function runGit(cwd, args, envExtra = {}) {
-  return execFileAsync("git", args, {
-    cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...envExtra },
-    maxBuffer: 64 * 1024 * 1024,
-  });
+// Cached hashes are only trusted when the file's mtime is older than the moment it was hashed by
+// this margin, so a file rewritten within the same timestamp tick is never served a stale digest.
+const INDEX_CACHE_RACY_MS = 2000;
+const INDEX_CACHE_VERSION = 1;
+const HASH_CONCURRENCY = 16;
+
+export function isSafeIndexPath(rel) {
+  if (rel.length === 0 || rel.length > 4096) return false;
+  if (rel.startsWith("/") || rel.includes("\0") || rel.includes("\\")) return false;
+  return !rel.split("/").some((seg) => seg === ".." || seg === "" || seg === ".");
 }
 
-async function handleGitCommand(subcommand, rawArgs) {
-  const { flags } = parseFlags(rawArgs);
-  const cwd = path.resolve(flags.cwd ? String(flags.cwd) : WORKSPACE_DIR);
+/** True when `rel` (a directory path relative to the workspace) is a reconstructible directory. */
+export function isExcludedDir(rel, excluded) {
+  return excluded.some((name) => rel === name || rel.endsWith(`/${name}`));
+}
 
-  switch (subcommand) {
-    case "capture": {
-      if (!existsSync(path.join(cwd, ".git"))) {
-        return emitJson({
-          ok: true,
-          hasRepo: false,
-          headSha: null,
-          branch: null,
-          dirtyFilesCount: 0,
-          gitBundleBase64: null,
-          patch: null,
-        });
-      }
-
-      const tmpDir = await mkdtemp(path.join(os.tmpdir(), "starling-git-cap-"));
-      try {
-        let headSha = null;
-        let branch = null;
-        try {
-          headSha = (await runGit(cwd, ["rev-parse", "HEAD"])).stdout.trim();
-          branch = (await runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.trim();
-        } catch {
-          // Empty repo with no commits yet
-        }
-
-        let gitBundleBase64 = null;
-        if (headSha) {
-          const bundlePath = path.join(tmpDir, "repo.bundle");
-          await runGit(cwd, ["bundle", "create", bundlePath, "--all"]);
-          const bundleBuf = await readFile(bundlePath);
-          gitBundleBase64 = bundleBuf.toString("base64");
-        }
-
-        const statusOut = (await runGit(cwd, ["status", "--porcelain=v1", "-uall"])).stdout;
-        const dirtyLines = statusOut.split(/\r?\n/).filter((line) => line.length > 0);
-        const dirtyFilesCount = dirtyLines.length;
-
-        let patch = null;
-        if (dirtyFilesCount > 0) {
-          // Capture tracked + untracked changes using a temporary index copy so the real index stays untouched.
-          const tmpIndex = path.join(tmpDir, "index");
-          const realIndex = path.join(cwd, ".git", "index");
-          if (existsSync(realIndex)) {
-            await writeFile(tmpIndex, await readFile(realIndex));
-          }
-          await runGit(cwd, ["add", "-A"], { GIT_INDEX_FILE: tmpIndex });
-          const diffArgs = headSha
-            ? ["diff", "--cached", "--binary", "HEAD"]
-            : ["diff", "--cached", "--binary"];
-          const diffOut = (await runGit(cwd, diffArgs, { GIT_INDEX_FILE: tmpIndex })).stdout;
-          patch = diffOut.length > 0 ? diffOut : null;
-        }
-
-        const result = {
-          ok: true,
-          hasRepo: true,
-          headSha,
-          branch,
-          dirtyFilesCount,
-          gitBundleBase64,
-          patch,
-        };
-
-        if (flags.out) {
-          const outPath = path.resolve(String(flags.out));
-          await writePrivateJson(outPath, result);
-          return emitJson({
-            ok: true,
-            out: outPath,
-            headSha,
-            branch,
-            dirtyFilesCount,
-            hasBundle: Boolean(gitBundleBase64),
-            hasPatch: Boolean(patch),
-          });
-        }
-        return emitJson(result);
-      } finally {
-        await rm(tmpDir, { recursive: true, force: true });
-      }
-    }
-
-    case "restore": {
-      const payloadRaw = flags.in
-        ? await readFile(path.resolve(String(flags.in)), "utf8")
-        : await readStdinText();
-      const payload = JSON.parse(payloadRaw);
-      const tmpDir = await mkdtemp(path.join(os.tmpdir(), "starling-git-rst-"));
-      try {
-        await mkdir(cwd, { recursive: true });
-        if (payload.gitBundleBase64) {
-          const bundlePath = path.join(tmpDir, "repo.bundle");
-          await writeFile(bundlePath, Buffer.from(payload.gitBundleBase64, "base64"));
-          if (!existsSync(path.join(cwd, ".git"))) {
-            await runGit(cwd, ["init"]);
-          }
-          await runGit(cwd, [
-            "fetch",
-            "--force",
-            "--update-head-ok",
-            bundlePath,
-            "refs/heads/*:refs/heads/*",
-            "refs/tags/*:refs/tags/*",
-          ]);
-          const targetRef =
-            payload.branch && payload.branch !== "HEAD"
-              ? payload.branch
-              : payload.headSha || "HEAD";
-          if (targetRef && targetRef !== "HEAD") {
-            await runGit(cwd, ["checkout", "-f", targetRef]);
-          } else if (payload.headSha) {
-            await runGit(cwd, ["checkout", "-f", payload.headSha]);
-          }
-        }
-
-        if (payload.patch && String(payload.patch).trim().length > 0) {
-          const patchPath = path.join(tmpDir, "uncommitted.patch");
-          await writeFile(patchPath, String(payload.patch), "utf8");
-          try {
-            await runGit(cwd, ["apply", "--3way", "--whitespace=nowarn", patchPath]);
-          } catch {
-            await runGit(cwd, ["apply", "--whitespace=nowarn", patchPath]);
-          }
-        }
-
-        return emitJson({
-          ok: true,
-          restored: true,
-          cwd,
-          branch: payload.branch ?? null,
-          headSha: payload.headSha ?? null,
-          patchApplied: Boolean(payload.patch),
-        });
-      } finally {
-        await rm(tmpDir, { recursive: true, force: true });
-      }
-    }
-
-    default:
-      throw new Error(`Unknown git subcommand '${subcommand}'`);
+function hasExcludedAncestor(rel, excluded) {
+  const segments = rel.split("/");
+  for (let i = 1; i < segments.length; i++) {
+    if (isExcludedDir(segments.slice(0, i).join("/"), excluded)) return true;
   }
+  return false;
+}
+
+async function gitList(repoAbs, args) {
+  const { stdout } = await execFileAsync(
+    "git",
+    ["-c", "safe.directory=*", "-C", repoAbs, "ls-files", "-z", ...args],
+    {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      maxBuffer: 256 * 1024 * 1024,
+    },
+  );
+  return stdout.split("\0").filter((entry) => entry.length > 0);
+}
+
+/**
+ * Enumerates the durable files under `root` as `Map<relPath, BigIntStats>`.
+ *  - Git repositories: all of `.git/**` plus `git ls-files -co --exclude-standard` (tracked and
+ *    untracked-but-not-ignored files; ignored build output is never captured).
+ *  - Everything else: every file except reconstructible directories (`excluded`).
+ * Symlinks are recorded, never followed.
+ */
+export async function collectDurableFiles(root, { excluded, maxFiles }) {
+  const found = new Map();
+  let skippedUnsafe = 0;
+
+  const record = (rel, st) => {
+    if (!isSafeIndexPath(rel)) {
+      skippedUnsafe++;
+      return;
+    }
+    if (found.has(rel)) return;
+    if (found.size >= maxFiles) {
+      throw new Error(`Checkpoint limit exceeded: more than ${maxFiles} files in the workspace`);
+    }
+    found.set(rel, st);
+  };
+
+  const visit = async (rel) => {
+    let st;
+    try {
+      st = await lstat(path.join(root, rel), { bigint: true });
+    } catch {
+      return; // listed by git but deleted from the working tree
+    }
+    if (st.isDirectory()) {
+      if (!isExcludedDir(rel, excluded)) await walk(rel);
+    } else if (st.isFile() || st.isSymbolicLink()) {
+      record(rel, st);
+    }
+  };
+
+  const addTree = async (rel) => {
+    const st = await lstat(path.join(root, rel), { bigint: true });
+    if (!st.isDirectory()) return record(rel, st);
+    for (const entry of await readdir(path.join(root, rel))) {
+      await addTree(`${rel}/${entry}`);
+    }
+  };
+
+  const join = (dir, name) => (dir ? `${dir}/${name}` : name);
+
+  const captureRepo = async (rel) => {
+    const repoAbs = path.join(root, rel);
+    let tracked;
+    let untracked;
+    try {
+      tracked = await gitList(repoAbs, ["--cached"]);
+      untracked = await gitList(repoAbs, ["--others", "--exclude-standard"]);
+    } catch {
+      return false; // unreadable repository metadata: fall back to a plain directory walk
+    }
+    await addTree(join(rel, ".git"));
+    for (const entry of tracked) await visit(join(rel, entry));
+    for (const entry of untracked) {
+      // A trailing slash marks a nested repository that git does not descend into.
+      const clean = entry.endsWith("/") ? entry.slice(0, -1) : entry;
+      if (!hasExcludedAncestor(clean, excluded)) await visit(join(rel, clean));
+    }
+    return true;
+  };
+
+  const walk = async (rel) => {
+    const entries = await readdir(path.join(root, rel), { withFileTypes: true });
+    if (entries.some((entry) => entry.name === ".git") && (await captureRepo(rel))) return;
+    for (const entry of entries) {
+      await visit(join(rel, entry.name));
+    }
+  };
+
+  await walk("");
+  return { found, skippedUnsafe };
+}
+
+async function loadIndexCache(cachePath) {
+  const cache = await readJsonFile(cachePath);
+  return cache?.version === INDEX_CACHE_VERSION && cache.entries ? cache.entries : {};
+}
+
+async function hashFile(abs) {
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of createReadStream(abs)) {
+    hash.update(chunk);
+    size += chunk.length;
+  }
+  return { sha256: hash.digest("hex"), size };
+}
+
+async function handleStateCommand(subcommand, rawArgs) {
+  if (subcommand !== "index") throw new Error(`Unknown state subcommand '${subcommand}'`);
+  const { flags } = parseFlags(rawArgs);
+  const required = (name) => {
+    if (flags[name] === undefined || flags[name] === true) throw new Error(`state index requires --${name}`);
+    return String(flags[name]);
+  };
+  const outPath = path.resolve(required("out"));
+  const excluded = JSON.parse(required("exclude-json"));
+  const maxFiles = Number(required("max-files"));
+  const maxFileBytes = Number(required("max-file-bytes"));
+  const maxTotalBytes = Number(required("max-total-bytes"));
+  await ensureStateDirs();
+
+  const root = path.resolve(WORKSPACE_DIR);
+  const { found, skippedUnsafe } = await collectDurableFiles(root, { excluded, maxFiles });
+
+  let totalBytes = 0;
+  for (const [rel, st] of found) {
+    const size = Number(st.size);
+    if (st.isFile() && size > maxFileBytes) {
+      throw new Error(`Checkpoint limit exceeded: '${rel}' is ${size} bytes (max ${maxFileBytes})`);
+    }
+    totalBytes += size;
+    if (totalBytes > maxTotalBytes) {
+      throw new Error(`Checkpoint limit exceeded: workspace exceeds ${maxTotalBytes} bytes`);
+    }
+  }
+
+  const cachePath = path.join(STATE_DIR, "index-cache.json");
+  const previous = await loadIndexCache(cachePath);
+  const next = {};
+  let hashed = 0;
+  let cached = 0;
+  const nowMs = Date.now();
+
+  const indexOne = async ([rel, st]) => {
+    const abs = path.join(root, rel);
+    const mode = Number(st.mode) & 0o777;
+    if (st.isSymbolicLink()) {
+      const target = Buffer.from(await readlink(abs));
+      const sha256 = createHash("sha256").update(target).digest("hex");
+      return { path: rel, kind: "symlink", size: target.length, mode, sha256 };
+    }
+    const mtimeNs = String(st.mtimeNs);
+    const hit = previous[rel];
+    if (hit && hit.m === mtimeNs && hit.s === Number(st.size) && Number(st.mtimeMs) + INDEX_CACHE_RACY_MS < hit.at) {
+      cached++;
+      next[rel] = hit;
+      return { path: rel, kind: "file", size: hit.s, mode, sha256: hit.h };
+    }
+    const { sha256, size } = await hashFile(abs);
+    hashed++;
+    next[rel] = { m: mtimeNs, s: size, h: sha256, at: nowMs };
+    return { path: rel, kind: "file", size, mode, sha256 };
+  };
+
+  const items = [...found.entries()];
+  const entries = [];
+  for (let i = 0; i < items.length; i += HASH_CONCURRENCY) {
+    entries.push(...(await Promise.all(items.slice(i, i + HASH_CONCURRENCY).map(indexOne))));
+  }
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  const lines = entries.map((entry) => `${JSON.stringify(entry)}\n`).join("");
+  await writeFile(outPath, lines, { mode: 0o600 });
+  const cacheTmp = `${cachePath}.${process.pid}.tmp`;
+  await writePrivateJson(cacheTmp, { version: INDEX_CACHE_VERSION, entries: next });
+  await rename(cacheTmp, cachePath);
+
+  emitJson({ ok: true, files: entries.length, bytes: totalBytes, hashed, cached, skippedUnsafe });
 }
 
 // ============================================================================
@@ -925,7 +980,7 @@ function printHelp() {
       "  health",
       "  process     start|stop|status|logs",
       "  mockingbird start|stop|status|wait-idle|export|import",
-      "  git         capture|restore",
+      "  state       index",
       "",
     ].join("\n"),
   );
@@ -949,16 +1004,19 @@ async function main() {
     case "mockingbird":
       await handleMockingbirdCommand(subcommand, rest);
       return;
-    case "git":
-      await handleGitCommand(subcommand, rest);
+    case "state":
+      await handleStateCommand(subcommand, rest);
       return;
     default:
       throw new Error(`Unknown domain '${domain}'. Run with --help for usage.`);
   }
 }
 
-main().catch((err) => {
-  const message = redactSecrets(err instanceof Error ? err.message : String(err));
-  process.stderr.write(`${JSON.stringify({ ok: false, error: message })}\n`);
-  process.exitCode = 1;
-});
+// Importable for unit tests; only runs as a CLI when executed directly.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    const message = redactSecrets(err instanceof Error ? err.message : String(err));
+    process.stderr.write(`${JSON.stringify({ ok: false, error: message })}\n`);
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,328 @@
+import {
+  checkpointBlobKey,
+  parseCheckpointManifest,
+  unreferencedLayers,
+  type CheckpointManifest,
+} from "../domain/checkpoint.ts";
+import { LEASE_TTL_MS, type ExecutionTarget, type MachineAccess } from "../domain/compute.ts";
+import type { LeaseGrant, ThreadToUserOp, ThreadToUserResult } from "../domain/ops.ts";
+import { systemClock, type Clock } from "../domain/types.ts";
+import { ComputeUnavailableError, type ExecutionPort } from "../compute/port.ts";
+import type { ThreadStore } from "./thread-store.ts";
+import type { ObjectStorePort } from "./storage.ts";
+
+export class ComputeDeniedError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+    this.name = "ComputeDeniedError";
+  }
+}
+
+export interface SandboxSessionDeps {
+  readonly userId: string;
+  readonly threadId: string;
+  readonly store: ThreadStore;
+  readonly objects: ObjectStorePort;
+  /** Durable, idempotent call to the User DO (enqueue → deliver → ack). */
+  readonly callUser: (op: ThreadToUserOp) => Promise<ThreadToUserResult>;
+  readonly connect: (target: ExecutionTarget, access: MachineAccess | null) => ExecutionPort;
+  readonly newId: (prefix: string) => string;
+  readonly clock?: Clock;
+  /** Surfaces recovery events (restore, relocation) in the thread's timeline. */
+  readonly onEvent?: (event: { kind: "restored" | "recovered" | "checkpointed" | "released"; detail: string }) => void;
+}
+
+/**
+ * The thread's handle on its logical sandbox.
+ *
+ * Nothing here runs until execution is actually required: `ensure()` is the ONLY place a lease is
+ * acquired (and therefore the only place compute can be allocated), so threads that merely reason,
+ * talk to GitHub or are browsed never cost a container.
+ */
+export class SandboxSession {
+  readonly #d: SandboxSessionDeps;
+  readonly #clock: Clock;
+  #port: ExecutionPort | null = null;
+  #grant: LeaseGrant | null = null;
+  #latestManifest: { key: string; manifest: CheckpointManifest } | null = null;
+  #lock: Promise<unknown> = Promise.resolve();
+
+  constructor(deps: SandboxSessionDeps) {
+    this.#d = deps;
+    this.#clock = deps.clock ?? systemClock;
+  }
+
+  #serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#lock.then(fn, fn);
+    this.#lock = next.catch(() => undefined);
+    return next;
+  }
+
+  /** True when a sandbox session exists (a lease may be held); never allocates anything. */
+  hasSession(): boolean {
+    return this.#d.store.getSandboxSession() !== null;
+  }
+
+  get sandboxId(): string | null {
+    return this.#grant?.sandboxId ?? this.#d.store.getSandboxSession()?.sandboxId ?? null;
+  }
+
+  /** Run `fn` against live compute, lazily provisioning/restoring it and transparently relocating on loss. */
+  async use<T>(fn: (port: ExecutionPort) => Promise<T>, options?: { mutates?: boolean }): Promise<T> {
+    return this.#serial(async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const port = await this.#ensure();
+          const out = await fn(port);
+          this.#d.store.touchSandboxSession({ dirty: options?.mutates !== false });
+          return out;
+        } catch (err) {
+          if (!(err instanceof ComputeUnavailableError) || attempt >= 1 || err.code === "UNAUTHORIZED") throw err;
+          await this.#relocate(err);
+        }
+      }
+    });
+  }
+
+  async #ensure(): Promise<ExecutionPort> {
+    const nowMs = this.#clock.now();
+    const persisted = this.#d.store.getSandboxSession();
+    if (this.#port && this.#grant && persisted && persisted.generation === this.#grant.generation) {
+      if (persisted.leaseExpiresAtMs - nowMs < LEASE_TTL_MS / 2) await this.#renew();
+      if (this.#port) return this.#port;
+    }
+
+    const grant = await this.#acquire();
+    // Remember the lease before touching compute so a failure below can release (and fence) it.
+    this.#grant = grant;
+    const port = this.#d.connect(grant.target, grant.access);
+    await this.#cleanFenced(grant);
+
+    const sameGeneration = persisted?.generation === grant.generation;
+    if (sameGeneration && (await port.isRunning().catch(() => false))) {
+      // Reconnect after a Durable Object restart: the physical environment is still alive.
+      this.#adopt(grant, port, persisted?.dirty ?? false);
+      return port;
+    }
+
+    await port.create({ ttlMs: LEASE_TTL_MS * 2 });
+    if (grant.checkpoint) {
+      const manifestKey = grant.checkpoint.manifestKey;
+      const report = await port.restoreState({ userId: this.#d.userId, store: this.#d.objects }, manifestKey);
+      this.#latestManifest = await this.#loadManifest(manifestKey);
+      this.#d.onEvent?.({
+        kind: "restored",
+        detail: `Restored ${report.filesRestored} files${report.mockingbirdRestored ? " and emulator state" : ""}; restarted ${report.processesRestarted} process(es).`,
+      });
+    }
+    this.#adopt(grant, port, false);
+    return port;
+  }
+
+  #adopt(grant: LeaseGrant, port: ExecutionPort, dirty: boolean): void {
+    this.#grant = grant;
+    this.#port = port;
+    this.#d.store.saveSandboxSession({
+      sandboxId: grant.sandboxId,
+      generation: grant.generation,
+      leaseExpiresAtMs: grant.expiresAtMs,
+      idleReleaseMs: grant.idleReleaseMs,
+      dirty,
+    });
+  }
+
+  async #acquire(): Promise<LeaseGrant> {
+    const opId = `lease:${this.#d.threadId}:${this.#d.newId("acq")}`;
+    let res: ThreadToUserResult;
+    try {
+      res = await this.#d.callUser({ kind: "acquire_lease", opId, threadId: this.#d.threadId });
+    } catch {
+      // Same opId on retry: the User DO replays the original decision instead of leasing twice.
+      res = await this.#d.callUser({ kind: "acquire_lease", opId, threadId: this.#d.threadId });
+    }
+    if (res.status === "granted") return res;
+    if (res.status === "denied") throw new ComputeDeniedError(res.code, res.message);
+    throw new ComputeDeniedError("UNEXPECTED", "Unexpected lease response");
+  }
+
+  async #renew(): Promise<void> {
+    const g = this.#grant!;
+    const res = await this.#d.callUser({
+      kind: "renew_lease",
+      opId: `renew:${g.sandboxId}:${this.#d.newId("rn")}`,
+      sandboxId: g.sandboxId,
+      generation: g.generation,
+    });
+    if (res.status === "ok") {
+      const expires = Number(res.value?.expiresAtMs ?? this.#clock.now() + LEASE_TTL_MS);
+      this.#d.store.touchSandboxSession({ dirty: false, leaseExpiresAtMs: expires });
+      this.#grant = { ...g, expiresAtMs: expires };
+      return;
+    }
+    if (res.status === "denied" && res.code === "PREFERENCE_CHANGED" && this.#port) {
+      // The user no longer allows this backend: save the workspace, give the compute back, move on.
+      const port = this.#port;
+      await this.#checkpointWith(port, g).catch(() => undefined);
+      await port.destroy().catch(() => undefined);
+      await this.#d
+        .callUser({ kind: "release_lease", opId: `release:${g.sandboxId}:${g.generation}:moved`, sandboxId: g.sandboxId, generation: g.generation, reason: "completed" })
+        .catch(() => undefined);
+    }
+    // Fenced out (stale generation / lease no longer active): drop everything and re-acquire.
+    this.#port = null;
+    this.#grant = null;
+    this.#d.store.clearSandboxSession();
+  }
+
+  async #cleanFenced(grant: LeaseGrant): Promise<void> {
+    for (const f of grant.fencedEnvironments) {
+      try {
+        await this.#d.connect(f.target, f.access).destroy();
+        await this.#d.callUser({
+          kind: "ack_fenced_environment",
+          opId: `ackfence:${grant.sandboxId}:${f.generation}`,
+          sandboxId: grant.sandboxId,
+          generation: f.generation,
+        });
+      } catch {
+        // Unreachable environments stay recorded; their TTL bounds how long they can run.
+      }
+    }
+  }
+
+  /** The physical environment is gone or unreachable: release the lease and start over from the last checkpoint. */
+  async #relocate(err: ComputeUnavailableError): Promise<void> {
+    const g = this.#grant;
+    this.#port = null;
+    this.#grant = null;
+    if (g) {
+      await this.#d.callUser({
+        kind: "release_lease",
+        opId: `release:${g.sandboxId}:${g.generation}:lost`,
+        sandboxId: g.sandboxId,
+        generation: g.generation,
+        reason: err.code === "MACHINE_UNREACHABLE" ? "unreachable" : "completed",
+      }).catch(() => undefined);
+    }
+    this.#d.store.clearSandboxSession();
+    this.#d.onEvent?.({ kind: "recovered", detail: `Execution environment was lost (${err.code}); relocating from the last checkpoint.` });
+  }
+
+  async #loadManifest(key: string): Promise<{ key: string; manifest: CheckpointManifest } | null> {
+    const obj = await this.#d.objects.get(key);
+    if (!obj) return null;
+    return { key, manifest: parseCheckpointManifest(await obj.text()) };
+  }
+
+  /** Persist durable state to R2 and commit it under the current fencing generation. */
+  checkpointIfDirty(): Promise<"clean" | "unchanged" | "committed" | "fenced"> {
+    return this.#serial(() => this.#checkpoint());
+  }
+
+  async #checkpoint(): Promise<"clean" | "unchanged" | "committed" | "fenced"> {
+    const session = this.#d.store.getSandboxSession();
+    if (!session || !session.dirty) return "clean";
+    const port = await this.#ensure();
+    return this.#checkpointWith(port, this.#grant!);
+  }
+
+  async #checkpointWith(port: ExecutionPort, g: LeaseGrant): Promise<"clean" | "unchanged" | "committed" | "fenced"> {
+    const parent = this.#latestManifest ?? (g.checkpoint ? await this.#loadManifest(g.checkpoint.manifestKey) : null);
+    const out = await port.exportState({
+      userId: this.#d.userId,
+      sandboxId: g.sandboxId,
+      generation: g.generation,
+      store: this.#d.objects,
+      now: () => this.#clock.now(),
+      parent,
+    });
+    if (out.kind === "unchanged") {
+      this.#d.store.markSandboxClean();
+      return "unchanged";
+    }
+    const res = await this.#d.callUser({
+      kind: "commit_checkpoint",
+      opId: `ckpt:${g.sandboxId}:${out.manifest.generation}:${out.manifest.seq}`,
+      sandboxId: g.sandboxId,
+      generation: g.generation,
+      seq: out.manifest.seq,
+      manifestKey: out.manifestKey,
+      sizeBytes: out.manifest.totals.bytes,
+      arch: out.manifest.runtime.arch,
+      uploadedBytes: out.uploadedBytes,
+      uploadedObjects: out.uploadedObjects,
+    });
+    if (res.status === "denied") {
+      // A newer generation owns this sandbox: this holder is a zombie and must stop.
+      this.forget();
+      return "fenced";
+    }
+    this.#latestManifest = { key: out.manifestKey, manifest: out.manifest };
+    this.#d.store.markSandboxClean();
+    this.#d.onEvent?.({ kind: "checkpointed", detail: `Checkpoint #${out.manifest.seq} (${out.manifest.totals.fileCount} files).` });
+    const prune = (res.status === "ok" ? (res.value?.pruneManifestKeys as string[] | undefined) : undefined) ?? [];
+    await this.#gc(prune, out.manifestKey).catch(() => undefined);
+    return "committed";
+  }
+
+  async #gc(pruneKeys: readonly string[], retainedKey: string): Promise<void> {
+    if (pruneKeys.length === 0) return;
+    const retained = await this.#loadManifest(retainedKey);
+    const candidates: CheckpointManifest[] = [];
+    for (const k of pruneKeys) {
+      const m = await this.#loadManifest(k).catch(() => null);
+      if (m) candidates.push(m.manifest);
+    }
+    const retainedManifests = retained ? [retained.manifest] : [];
+    // Layers referenced by older-but-retained checkpoints are protected by walking the parent chain.
+    let cursor = retained?.manifest.parentKey ?? null;
+    for (let i = 0; cursor && i < 8; i++) {
+      const parent = await this.#loadManifest(cursor).catch(() => null);
+      if (!parent) break;
+      retainedManifests.push(parent.manifest);
+      cursor = parent.manifest.parentKey;
+    }
+    const dead = unreferencedLayers(retainedManifests, candidates);
+    await this.#d.objects.delete([...pruneKeys, ...dead.map((sha) => checkpointBlobKey(this.#d.userId, sha))]);
+  }
+
+  /**
+   * Checkpoint then give the compute back. If the checkpoint cannot be taken the environment is
+   * left running (its lease and TTL bound the cost) so uncheckpointed work is never destroyed.
+   */
+  release(reason: "idle" | "completed"): Promise<boolean> {
+    return this.#serial(async () => {
+      const session = this.#d.store.getSandboxSession();
+      if (!session) return true;
+      try {
+        if ((await this.#checkpoint()) === "fenced") return true;
+        const g = this.#grant;
+        if (this.#port) await this.#port.destroy();
+        if (g) {
+          await this.#d.callUser({
+            kind: "release_lease",
+            opId: `release:${g.sandboxId}:${g.generation}`,
+            sandboxId: g.sandboxId,
+            generation: g.generation,
+            reason,
+          });
+        }
+        this.forget();
+        this.#d.onEvent?.({ kind: "released", detail: "Compute released after checkpoint." });
+        return true;
+      } catch {
+        this.#d.store.recordReleaseFailure();
+        return false;
+      }
+    });
+  }
+
+  /** Drop in-memory handles after a fence notification from the User DO (lease revoked elsewhere). */
+  forget(): void {
+    this.#port = null;
+    this.#grant = null;
+    this.#d.store.clearSandboxSession();
+  }
+}

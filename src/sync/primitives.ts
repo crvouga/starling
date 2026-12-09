@@ -12,11 +12,20 @@ export interface QueryDefinition<TParams, TResult> {
 export interface MutationDefinition<TInput, TResult = void> {
   readonly kind: "mutation";
   readonly name: string;
+  /**
+   * Which authoritative Durable Object executes the mutation.
+   *  - `user`:   the User DO runs `optimistic` itself inside one SQLite transaction.
+   *  - `thread`: the Thread DO executes a typed handler; `optimistic` is the client-side preview only.
+   * Thread mutations carry `threadId` in their input and are routed to that thread.
+   */
+  readonly source: MutationSource;
   readonly inputSchema: z.ZodType<TInput>;
   readonly tables: readonly ReplicatedTable[];
   readonly optimistic?: (sql: SqlStoragePort, input: TInput, ctx: OptimisticMutationContext) => void;
   readonly _resultType?: TResult;
 }
+
+export type MutationSource = "user" | "thread";
 
 export interface OptimisticMutationContext {
   readonly mutationId: string;
@@ -38,6 +47,7 @@ export function defineQuery<TParams, TResult>(spec: {
 
 export function defineMutation<TInput, TResult = void>(spec: {
   name: string;
+  source: MutationSource;
   inputSchema: z.ZodType<TInput>;
   tables: readonly ReplicatedTable[];
   optimistic?: (sql: SqlStoragePort, input: TInput, ctx: OptimisticMutationContext) => void;

@@ -5,14 +5,31 @@ import { expect, test, type Page } from "@playwright/test";
  * thread switching, and right-click / keyboard context menus. Desktop only (shortcuts are a desktop affordance).
  */
 async function signIn(page: Page) {
+  // The dev server keeps all state in memory and is shared by every test, and a fresh user has no
+  // threads, so each test signs in as its own user and creates a few threads to navigate between.
+  const login = `kb-${test.info().title.replace(/[^a-z0-9]+/gi, "-").toLowerCase().slice(0, 40)}-${Date.now()}`;
+  const res = await page.request.post("/auth/local", { data: { login } });
+  expect(res.ok()).toBe(true);
+  const userSocket = page.waitForEvent("websocket", (ws) => ws.url().includes("/api/sync/user/ws"));
   await page.goto("/");
-  const loginDialog = page.getByRole("dialog");
-  await loginDialog.getByRole("button", { name: /Continue in Localhost Dev Mode/i }).click();
-  await expect(loginDialog).toBeHidden();
-  await expect(page.getByLabel("Message composer")).toBeVisible();
-  await expect(page.locator('main[aria-label="Thread"] h1')).not.toHaveText("New thread", {
-    timeout: 15_000,
-  });
+  await userSocket;
+  const composer = page.getByLabel("Message composer");
+  await expect(composer).toBeVisible();
+
+  const title = page.locator('main[aria-label="Thread"] h1');
+  const sendButton = page.getByRole("button", { name: "Send", exact: true });
+  const names = ["Alpha thread", "Beta thread", "Gamma thread"];
+  for (const [i, name] of names.entries()) {
+    if (i > 0) {
+      await page.locator('aside[aria-label="Threads"]').getByRole("button", { name: "New thread" }).click();
+      await expect(title).toHaveText("New thread");
+    }
+    await composer.fill(name);
+    await sendButton.click();
+    await expect(title).toHaveText(name);
+    // Wait for the simulated run to finish so the Send button is back.
+    await expect(sendButton).toBeVisible({ timeout: 20_000 });
+  }
 }
 
 test.describe("Keyboard-first workspace (desktop)", () => {
@@ -122,8 +139,14 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     const afterK = await threadsAside.locator(":focus").evaluate((el) => el.getAttribute("data-thread-id") ?? el.getAttribute("data-section"));
     expect(afterK).toBe(focusedId);
 
+    // End jumps to the last item (possibly an empty section header); walk back up to a thread row.
     await page.keyboard.press("End");
-    const last = threadsAside.locator(":focus");
+    await expect(threadsAside.locator(":focus")).toHaveCount(1);
+    for (let i = 0; i < 6; i++) {
+      if (await threadsAside.locator("[data-thread-id]:focus").count()) break;
+      await page.keyboard.press("ArrowUp");
+    }
+    const last = threadsAside.locator("[data-thread-id]:focus");
     const lastId = await last.getAttribute("data-thread-id");
     expect(lastId).toBeTruthy();
     const lastTitle = (await last.locator("span").first().innerText()).trim();

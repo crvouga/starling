@@ -25,6 +25,7 @@ import {
   type ThemeMode,
   type UserProfile,
 } from "../domain/types.ts";
+import type { ComputePreference, MachineStatus, CpuArch } from "../domain/compute.ts";
 import { defineQuery } from "./primitives.ts";
 
 interface UserProfileRow {
@@ -41,6 +42,7 @@ interface UserProfileRow {
   monthly_budget_usd: number;
   issue_automation_repos_json: string;
   issue_automation_trusted_actors_json: string;
+  compute_preference: ComputePreference;
   updated_at_ms: number;
 }
 
@@ -65,6 +67,14 @@ interface ThreadRow {
   has_completed_work: number;
   awaiting_user_feedback: number;
   pending_clarification: number;
+  agent_run_id: string | null;
+  agent_run_status: AgentRunSummary["status"] | null;
+  agent_error_code: string | null;
+  agent_error_message: string | null;
+  agent_state_seq: number;
+  queued_count: number;
+  pending_approvals: number;
+  sandbox_id: string | null;
   input_tokens: number;
   cached_input_tokens: number;
   output_tokens: number;
@@ -317,6 +327,7 @@ export const getProfile = defineQuery<Record<string, never>, UserProfile | null>
           row.issue_automation_trusted_actors_json,
           [],
         ),
+        computePreference: row.compute_preference ?? DEFAULT_USER_PREFERENCES.computePreference,
       },
     };
   },
@@ -557,13 +568,28 @@ export const getThreadSnapshot = defineQuery<
       null,
     );
 
-    const pendingApprovalsCount = approvals.filter((a) => a.status === "pending").length;
+    // Lifecycle is authoritative on the thread row (derived by the User DO from the Thread DO's
+    // reported agent state); the client re-derives with the identical pure function over the
+    // same user-source columns so optimistic and authoritative views agree.
+    const agentRuns: AgentRunSummary[] =
+      row.agent_run_id && row.agent_run_status
+        ? [
+            {
+              id: row.agent_run_id,
+              status: row.agent_run_status,
+              errorCode: row.agent_error_code ?? undefined,
+              errorMessage: row.agent_error_message ?? undefined,
+              startedAtMs: row.updated_at_ms,
+              updatedAtMs: row.updated_at_ms,
+            },
+          ]
+        : [];
     const lifecycle = deriveThreadLifecycle({
       nowMs: params.nowMs ?? Math.max(row.updated_at_ms, Date.now()),
       previousSection: normalizeSection(row.section),
-      runs,
-      queuedMessagesCount: queuedCommands.length,
-      pendingApprovalsCount,
+      runs: agentRuns,
+      queuedMessagesCount: row.queued_count,
+      pendingApprovalsCount: row.pending_approvals,
       pendingClarification: row.pending_clarification === 1,
       providerFailure,
       executionFailure,
@@ -602,5 +628,70 @@ export const getThreadSnapshot = defineQuery<
         outputTokens: row.output_tokens,
       },
     };
+  },
+});
+
+export interface MachineView {
+  readonly id: string;
+  readonly name: string;
+  readonly status: MachineStatus;
+  readonly arch: CpuArch;
+  readonly maxConcurrent: number;
+  readonly activeLeases: number;
+  readonly runtimeVersion: string;
+  readonly createdAtMs: number;
+  readonly lastVerifiedAtMs: number | null;
+}
+
+/** Settings → Compute: registered user-owned machines (no secrets are ever replicated). */
+export const getMachines = defineQuery<Record<string, never>, MachineView[]>({
+  name: "getMachines",
+  tables: ["machines"],
+  run(sql) {
+    return sql
+      .exec<{
+        id: string;
+        name: string;
+        status: MachineStatus;
+        arch: CpuArch;
+        max_concurrent: number;
+        active_leases: number;
+        runtime_version: string;
+        created_at_ms: number;
+        last_verified_at_ms: number | null;
+      }>("SELECT * FROM machines ORDER BY created_at_ms DESC")
+      .toArray()
+      .map((m) => ({
+        id: m.id,
+        name: m.name,
+        status: m.status,
+        arch: m.arch,
+        maxConcurrent: m.max_concurrent,
+        activeLeases: m.active_leases,
+        runtimeVersion: m.runtime_version,
+        createdAtMs: m.created_at_ms,
+        lastVerifiedAtMs: m.last_verified_at_ms,
+      }));
+  },
+});
+
+/** Whether a thread has a logical sandbox yet (never allocates one). */
+export const getThreadSandbox = defineQuery<
+  { threadId: string | null },
+  { id: string; status: string; lastCheckpointAtMs: number | null } | null
+>({
+  name: "getThreadSandbox",
+  tables: ["sandboxes"],
+  run(sql, params) {
+    if (!params.threadId) return null;
+    const row = sql
+      .exec<{ id: string; status: string; last_checkpoint_at_ms: number | null }>(
+        "SELECT id, status, last_checkpoint_at_ms FROM sandboxes WHERE thread_id = ?",
+        params.threadId,
+      )
+      .toArray()[0];
+    return row
+      ? { id: row.id, status: row.status, lastCheckpointAtMs: row.last_checkpoint_at_ms }
+      : null;
   },
 });

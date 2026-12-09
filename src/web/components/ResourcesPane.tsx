@@ -13,7 +13,6 @@ import {
   Moon,
   MoreHorizontal,
   Plus,
-  RotateCcw,
   ShieldCheck,
   Terminal,
   Trash2,
@@ -109,12 +108,17 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const runSandboxSleep = async (sandboxId: string) => {
+  const runSandboxSleep = async () => {
+    if (!thread) return;
     setBusy(true);
     setNotice(null);
     try {
-      await api.controlSandbox(sandboxId, "sleep");
-      setNotice("Sandbox checkpointed & sleeping ($0/hr)");
+      const res = await api.sleepThreadSandbox(thread.id);
+      setNotice(
+        res.released
+          ? "Workspace saved & sleeping ($0/hr)"
+          : "Workspace is busy — try again when the agent is idle",
+      );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -122,14 +126,21 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     }
   };
 
-  const runEmulatorReset = async () => {
-    if (!thread) return;
+  /** Previews are served from signed, short-lived URLs minted per click and opened in a NEW tab. */
+  const openPreview = async (resource: ResourceAssociation) => {
+    const port = resource.metadata.port;
+    if (!thread || !port) return;
+    // Open synchronously so the browser attributes the tab to the user's click.
+    const tab = window.open("about:blank", "_blank");
+    if (tab) tab.opener = null;
     setBusy(true);
     setNotice(null);
     try {
-      await api.controlEmulator(thread.id, { type: "reset" });
-      setNotice("Emulator reset cleanly");
+      const { url } = await api.createThreadPreview(thread.id, port);
+      if (tab) tab.location.href = url;
+      else window.open(url, "_blank", "noopener,noreferrer");
     } catch (err) {
+      tab?.close();
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -172,7 +183,13 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         icon: <ExternalLink />,
         shortcut: "enter",
         hotkey: "o",
-        onSelect: () => window.open(href, "_blank", "noopener,noreferrer"),
+        onSelect: () => {
+          if (resource.type === "preview" && !resource.url && resource.metadata.port) {
+            void openPreview(resource);
+          } else {
+            window.open(href, "_blank", "noopener,noreferrer");
+          }
+        },
       },
       {
         id: "copy_link",
@@ -205,21 +222,15 @@ export function ResourcesPane(props: ResourcesPaneProps) {
           props.onSendIntent(composeIntentInstruction({ intentId: "fix_ci", resource }).text),
       });
     }
-    if (resource.type === "sandbox" && resource.metadata.sandboxId) {
-      const sandboxId = resource.metadata.sandboxId;
+    if (
+      resource.type === "sandbox" ||
+      resource.availableActions.some((a) => a.kind === "sleep_sandbox")
+    ) {
       entries.push({
         id: "sleep_sandbox",
         label: "Checkpoint & sleep",
         icon: <Moon />,
-        onSelect: () => void runSandboxSleep(sandboxId),
-      });
-    }
-    if (resource.type === "mockingbird_fleet") {
-      entries.push({
-        id: "reset_emulator",
-        label: "Reset emulator",
-        icon: <RotateCcw />,
-        onSelect: () => void runEmulatorReset(),
+        onSelect: () => void runSandboxSleep(),
       });
     }
     if (
@@ -416,6 +427,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     <ul aria-label="Associated resources" className="space-y-0.5">
       {items.map((resource) => {
         const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
+        const isSignedPreview = resource.type === "preview" && !resource.url && Boolean(resource.metadata.port);
         const subtitle = [
           humanizeState(resource.state),
           colored && resource.role === "blocking" ? "Required" : null,
@@ -436,6 +448,14 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               rel="noopener noreferrer"
               data-kb-item=""
               data-resource-id={resource.id}
+              onClick={
+                isSignedPreview
+                  ? (event) => {
+                      event.preventDefault();
+                      void openPreview(resource);
+                    }
+                  : undefined
+              }
               className="flex min-h-14 min-w-0 flex-1 items-center gap-3 py-2 text-left md:min-h-12"
             >
               <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
