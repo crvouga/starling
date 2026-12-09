@@ -116,6 +116,32 @@ interface ClerkCnameTarget {
   readonly value: string;
 }
 
+/**
+ * Clerk also requires a TXT record at `_dmarc.<zone>` for its email setup, but its Backend API only
+ * reports CNAME targets. The value Clerk expects is fixed (Platform API `dns_targets`).
+ */
+async function ensureDmarcTxt(zone: Zone): Promise<void> {
+  const name = `_dmarc.${ZONE_NAME}`;
+  const want = "v=DMARC1; p=none;";
+  const existing = await cf<DnsRecord[]>(
+    "GET",
+    `/zones/${zone.id}/dns_records?name=${encodeURIComponent(name)}&type=TXT&per_page=100`,
+  );
+  const norm = (v: string) => v.replace(/^"|"$/g, "").trim();
+  if (existing.some((r) => norm(r.content).toLowerCase().startsWith("v=dmarc1"))) {
+    console.log(`ok: ${name} TXT already present`);
+    return;
+  }
+  await cf("POST", `/zones/${zone.id}/dns_records`, {
+    type: "TXT",
+    name,
+    content: want,
+    ttl: 1,
+    comment: "Managed by scripts/ensure-dns.ts; required by Clerk production instance.",
+  });
+  console.log(`created: ${name} TXT ${want}`);
+}
+
 /** Clerk production domains require unproxied CNAMEs (proxying breaks cert issuance + email). */
 async function ensureClerkRecords(zone: Zone): Promise<void> {
   const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
@@ -138,6 +164,7 @@ async function ensureClerkRecords(zone: Zone): Promise<void> {
       console.warn("::warning::Clerk returned no CNAME targets; add the records from the Clerk dashboard.");
       return;
     }
+    await ensureDmarcTxt(zone);
     for (const t of targets) {
       const name = t.host.endsWith(`.${ZONE_NAME}`) || t.host === ZONE_NAME ? t.host : `${t.host}.${ZONE_NAME}`;
       const value = t.value.replace(/\.$/, "");
