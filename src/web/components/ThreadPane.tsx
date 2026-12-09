@@ -31,6 +31,11 @@ import {
   Send,
   Square,
 } from "lucide-react";
+import {
+  formatCompactTokens,
+  formatDurationSeconds,
+  formatUsd,
+} from "../../domain/cost.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
 import {
   findActiveMentionAtCursor,
@@ -74,6 +79,7 @@ interface ThreadPaneProps {
   readonly onToggleResourcesPane: () => void;
   readonly settleRequestSeq?: number;
   readonly composerFocusSeq?: number;
+  readonly onOpenUsage?: () => void;
   /** Context-menu entries for the thread as a whole (right-click on the conversation background). */
   readonly contextMenuItems?: readonly MenuEntry[];
 }
@@ -284,6 +290,32 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
 
         <div className="flex shrink-0 items-center">
+          {thread &&
+            (thread.usage.totalUsd > 0 ||
+              thread.usage.agentRuns > 0 ||
+              thread.usage.sandboxActiveSeconds > 0) && (
+              <button
+                type="button"
+                data-testid="thread-usage-pill"
+                aria-label="Thread usage and cost"
+                onClick={() => props.onOpenUsage?.()}
+                className="mr-1 hidden items-center gap-1.5 rounded-lg border border-border/70 bg-surface-secondary/60 px-2 py-1 text-xs font-medium tabular-nums text-muted transition-colors hover:bg-default/60 hover:text-foreground sm:inline-flex"
+              >
+                <Gauge className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>{formatUsd(thread.usage.totalUsd, { compact: true })}</span>
+                <span className="text-muted/80">·</span>
+                <span>
+                  {formatCompactTokens(thread.usage.inputTokens + thread.usage.outputTokens)} tok
+                </span>
+                {thread.usage.sandboxActiveSeconds > 0 && (
+                  <>
+                    <span className="text-muted/80">·</span>
+                    <span>{formatDurationSeconds(thread.usage.sandboxActiveSeconds)}</span>
+                  </>
+                )}
+              </button>
+            )}
+
           {thread && threadSection === "snoozed" && (
             <IconButton label="Wake" shortcutId="thread.wake" icon={AlarmClockOff} onPress={props.onUnsnooze} />
           )}
@@ -386,6 +418,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                     <Alert.Description className="text-sm">
                       {thread.providerFailure.message}
                     </Alert.Description>
+                    {(thread.providerFailure.kind === "quota" ||
+                      thread.providerFailure.code === "MONTHLY_BUDGET_EXCEEDED") &&
+                      props.onOpenUsage && (
+                        <div className="pt-2">
+                          <Button size="sm" variant="secondary" onPress={props.onOpenUsage}>
+                            View usage &amp; limits
+                          </Button>
+                        </div>
+                      )}
                   </Alert.Content>
                 </Alert>
               )}

@@ -102,6 +102,8 @@ export interface RestoreReport {
   readonly mockingbirdRestored: boolean;
   /** Dependency directories are reconstructible; the install step must run when this is true. */
   readonly needsDependencyInstall: boolean;
+  /** Exact R2 object read count performed during restore, for metering. */
+  readonly r2Reads?: number;
 }
 
 export interface ExecutionPort extends RawExecutionPort {

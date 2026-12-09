@@ -79,6 +79,7 @@ export interface ThreadRuntimePorts {
 interface RunNext {
   readonly runId: string;
   readonly effort: ReasoningEffort;
+  readonly model?: string;
 }
 
 /**
@@ -185,7 +186,7 @@ export class ThreadRuntime {
             attachments: input.attachments,
           });
           if (!out.deduplicated && out.plan?.action === "started_run") {
-            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort });
+            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort, model: out.plan.model });
           }
           await this.#flushOutbox();
           return { deduplicated: out.deduplicated, patch: out.patch, result: { plan: out.plan } };
@@ -221,7 +222,7 @@ export class ThreadRuntime {
         case "deliver_message": {
           const out = this.#store.deliverMessage(command);
           if (!out.deduplicated && out.plan?.action === "started_run") {
-            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort });
+            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort, model: out.plan.model });
           }
           break;
         }
@@ -436,6 +437,7 @@ export class ThreadRuntime {
           inputTokens: 0,
           cachedInputTokens: 0,
           outputTokens: 0,
+          stepsExecuted: 0,
         });
       }
     }
@@ -462,9 +464,10 @@ export class ThreadRuntime {
     const meta = this.#store.getMeta()!;
     const abort = new AbortController();
     this.#abort = abort;
-    const model = meta.model || this.#p.config.defaultModel || DEFAULT_WORKERS_AI_MODEL;
+    const model = run.model || meta.model || this.#p.config.defaultModel || DEFAULT_WORKERS_AI_MODEL;
     const maxSteps = this.#p.config.maxAgentSteps ?? WORKERS_AI_RUN_LIMITS.maxStepsPerRun;
     const maxTokens = this.#p.config.maxRunTokens ?? WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun;
+    const runStartedAtMs = this.#clock.now();
 
     // Spend is reserved by the User DO BEFORE any inference; the agent cannot influence this decision.
     let denied: { code: string; message: string } | null = null;
@@ -588,14 +591,22 @@ export class ThreadRuntime {
     if (abort.signal.aborted) result = { ...result, status: "cancelled" };
 
     // Usage settles the reservation (durable, idempotent), whatever the outcome.
+    const elapsedSec = Math.max(0.05, (this.#clock.now() - runStartedAtMs) / 1000);
+    const doDurationGbSec = Math.round(elapsedSec * 0.128 * 1_000_000) / 1_000_000;
     this.#store.enqueueOp({
       kind: "settle_run",
       opId: `settle:${run.runId}`,
       threadId: meta.threadId,
       runId: run.runId,
+      model,
+      stepsExecuted: result.stepsExecuted,
       inputTokens: usage.input,
       cachedInputTokens: usage.cached,
       outputTokens: usage.output,
+      doRequests: 1 + result.stepsExecuted,
+      doDurationGbSec,
+      doSqliteRowsWritten: 4 + result.stepsExecuted * 2,
+      doSqliteRowsRead: 10 + result.stepsExecuted * 4,
     });
 
     let next: RunNext | null = null;

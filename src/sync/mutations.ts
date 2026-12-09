@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
+import { MAX_MONTHLY_BUDGET_USD, MIN_MONTHLY_BUDGET_USD } from "../domain/cost.ts";
 import {
   deriveThreadLifecycle,
   type AgentRunSummary,
@@ -276,8 +277,10 @@ export const createThreadMutation = defineMutation({
         blocking_count, has_pending_approval, has_active_agent, snoozed_until_ms,
         snooze_json, manual_settlement_json, provider_failure_json, execution_failure_json,
         has_completed_work, awaiting_user_feedback, pending_clarification,
-        input_tokens, cached_input_tokens, output_tokens, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, 'attention', 'awaiting_user_feedback', 'Ready for your next instruction', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, ?, ?)`,
+        agent_runs, agent_steps, input_tokens, cached_input_tokens, output_tokens,
+        sandbox_active_seconds, own_machine_sandbox_seconds, r2_storage_bytes, r2_ops, estimated_ai_usd,
+        created_at_ms, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, 'attention', 'awaiting_user_feedback', 'Ready for your next instruction', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ?, ?)`,
       input.threadId,
       input.parentThreadId ?? null,
       ctx.userId,
@@ -609,7 +612,7 @@ export const updatePreferencesMutation = defineMutation({
     defaultEffort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
     inactivityTimeoutMs: z.number().int().min(60_000).max(24 * 60 * 60 * 1_000).optional(),
     maxConcurrentSandboxes: z.number().int().min(1).max(10).optional(),
-    monthlyBudgetUsd: z.number().min(1).max(1000).optional(),
+    monthlyBudgetUsd: z.number().min(MIN_MONTHLY_BUDGET_USD).max(MAX_MONTHLY_BUDGET_USD).optional(),
     issueAutomationRepos: z.array(z.string().max(140)).max(20).optional(),
     issueAutomationTrustedActors: z.array(z.string().max(80)).max(50).optional(),
     computePreference: z.enum(["automatic", "cloud_only", "own_machines_only"]).optional(),

@@ -17,6 +17,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { formatBytes, formatDurationSeconds, formatUsd } from "../../domain/cost.ts";
 import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
 import {
   groupResourcesBySection,
@@ -26,6 +27,8 @@ import {
   type ResourceSection,
 } from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
+import { getThreadSandbox } from "../../sync/queries.ts";
+import { useQuery } from "../../sync/react.tsx";
 import { api, type SimulateWebhookParams } from "../api.ts";
 import {
   humanizeState,
@@ -88,6 +91,7 @@ const NEUTRAL_DOCK_SECTIONS = RESOURCE_SECTIONS.slice(1);
 export function ResourcesPane(props: ResourcesPaneProps) {
   const { thread } = props;
   const resources = thread?.resources ?? [];
+  const threadSandbox = useQuery(getThreadSandbox, { threadId: thread?.id ?? null }, null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -428,8 +432,26 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       {items.map((resource) => {
         const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
         const isSignedPreview = resource.type === "preview" && !resource.url && Boolean(resource.metadata.port);
+        const sandboxDetails: string[] = [];
+        if (resource.type === "sandbox" && threadSandbox) {
+          if (threadSandbox.computeKind === "own_machine") {
+            sandboxDetails.push("Own machine ($0)");
+            if (threadSandbox.machineActiveSeconds > 0) {
+              sandboxDetails.push(formatDurationSeconds(threadSandbox.machineActiveSeconds));
+            }
+          } else {
+            sandboxDetails.push(formatUsd(threadSandbox.estimatedUsd, { compact: true }));
+            if (threadSandbox.cloudActiveSeconds > 0) {
+              sandboxDetails.push(formatDurationSeconds(threadSandbox.cloudActiveSeconds));
+            }
+            if (threadSandbox.checkpointBytes > 0) {
+              sandboxDetails.push(formatBytes(threadSandbox.checkpointBytes));
+            }
+          }
+        }
         const subtitle = [
           humanizeState(resource.state),
+          ...sandboxDetails,
           colored && resource.role === "blocking" ? "Required" : null,
         ]
           .filter(Boolean)

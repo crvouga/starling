@@ -16,14 +16,20 @@ import {
   Sun,
 } from "lucide-react";
 import { DEFAULT_WORKERS_AI_MODEL } from "../../domain/ai-config.ts";
+import {
+  DEFAULT_MONTHLY_BUDGET_USD,
+  MAX_MONTHLY_BUDGET_USD,
+  MIN_MONTHLY_BUDGET_USD,
+} from "../../domain/cost.ts";
 import type { ComputePreference } from "../../domain/compute.ts";
 import type { ThemeMode, UserPreferences } from "../../domain/types.ts";
 import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../../integrations/clerk/auth.ts";
 import { getMachines, type MachineView } from "../../sync/queries.ts";
 import { useQuery, useSyncStatus } from "../../sync/react.tsx";
-import type { UserProfile, UserUsageReport } from "../../worker/user-store.ts";
+import type { UserProfile } from "../../worker/user-store.ts";
 import { api, type AutomationCredentialSummary, type MachineEnrollment } from "../api.ts";
 import { IconButton } from "../ui/icons.tsx";
+import { UsageOverview } from "./UsageDrawer.tsx";
 
 const NO_PARAMS: Record<string, never> = {};
 const NO_MACHINES: MachineView[] = [];
@@ -423,6 +429,7 @@ interface SettingsModalProps {
   readonly missingGitHubScopes?: readonly string[];
   readonly githubAuthError?: string | null;
   readonly onUpdatePreferences: (patch: Partial<UserPreferences>) => Promise<void>;
+  readonly onSelectThread?: (threadId: string) => void;
   readonly onThemeChange: (theme: ThemeMode) => void;
   readonly onLogout: () => void;
 }
@@ -430,7 +437,6 @@ interface SettingsModalProps {
 export function SettingsModal(props: SettingsModalProps) {
   const syncStatus = useSyncStatus();
   const [message, setMessage] = useState<string | null>(null);
-  const [usage, setUsage] = useState<UserUsageReport | null>(null);
   const [budget, setBudget] = useState(String(props.profile.preferences.monthlyBudgetUsd));
   const [maxSandboxes, setMaxSandboxes] = useState(
     String(props.profile.preferences.maxConcurrentSandboxes),
@@ -444,16 +450,22 @@ export function SettingsModal(props: SettingsModalProps) {
     props.profile.preferences.maxConcurrentSandboxes,
   ]);
 
-  useEffect(() => {
-    if (!props.isOpen) return;
-    void api.getUsage().then(setUsage).catch(() => {});
-  }, [props.isOpen]);
-
   const handleSaveLimits = async () => {
     setMessage(null);
+    const parsedBudget = Number(budget);
+    if (
+      !Number.isFinite(parsedBudget) ||
+      parsedBudget < MIN_MONTHLY_BUDGET_USD ||
+      parsedBudget > MAX_MONTHLY_BUDGET_USD
+    ) {
+      setMessage(
+        `Monthly spend cap must be between $${MIN_MONTHLY_BUDGET_USD.toFixed(2)} and $${MAX_MONTHLY_BUDGET_USD.toFixed(2)}.`,
+      );
+      return;
+    }
     try {
       await props.onUpdatePreferences({
-        monthlyBudgetUsd: Number(budget) || 25,
+        monthlyBudgetUsd: parsedBudget || DEFAULT_MONTHLY_BUDGET_USD,
         maxConcurrentSandboxes: Number(maxSandboxes) || 2,
       });
       setMessage("Limits updated.");
@@ -629,11 +641,17 @@ export function SettingsModal(props: SettingsModalProps) {
                         id="monthly-budget"
                         type="number"
                         inputMode="decimal"
+                        min={MIN_MONTHLY_BUDGET_USD}
+                        max={MAX_MONTHLY_BUDGET_USD}
+                        step="0.5"
                         value={budget}
                         onChange={(e) => setBudget(e.target.value)}
                         fullWidth
                         className="h-12 text-base md:h-10 md:text-sm"
                       />
+                      <p className="text-xs text-muted">
+                        Max ${MAX_MONTHLY_BUDGET_USD.toFixed(2)}/month across all users.
+                      </p>
                     </div>
                     <div className="space-y-1.5">
                       <label htmlFor="max-sandboxes" className="text-sm font-medium text-muted">
@@ -679,31 +697,12 @@ export function SettingsModal(props: SettingsModalProps) {
                 </Tabs.Panel>
 
                 <Tabs.Panel id="usage" className="space-y-3 pt-4">
-                  {usage ? (
-                    <>
-                      <SpendMeter spent={usage.cost.totalVariableUsd} cap={usage.monthlyBudgetUsd} />
-                      <div className="grid grid-cols-2 gap-2">
-                        <Stat
-                          label="Inference"
-                          value={`$${usage.cost.workersAiInferenceUsd.toFixed(4)}`}
-                          detail={`${usage.counters.agentInputTokens.toLocaleString()} in · ${usage.counters.agentOutputTokens.toLocaleString()} out`}
-                        />
-                        <Stat
-                          label="Compute"
-                          value={`$${usage.cost.sandboxComputeUsd.toFixed(4)}`}
-                          detail={`$${usage.cost.marginalHourlyActiveSandboxUsd.toFixed(4)}/hr active`}
-                        />
-                        <Stat
-                          label="Cloud sandboxes"
-                          value={`${usage.activeCloudSandboxes} / ${usage.maxConcurrentSandboxes}`}
-                          detail={`${Math.round(usage.counters.sandboxActiveSeconds)}s this month`}
-                        />
-                      </div>
-                      <p className="text-xs leading-relaxed text-muted">{usage.cost.disclaimer}</p>
-                    </>
-                  ) : (
-                    <p className="text-sm text-muted">Loading…</p>
-                  )}
+                  <UsageOverview
+                    isActive={props.isOpen}
+                    profile={props.profile}
+                    onUpdatePreferences={props.onUpdatePreferences}
+                    onSelectThread={props.onSelectThread}
+                  />
                 </Tabs.Panel>
               </Tabs>
             </div>
@@ -743,43 +742,5 @@ function SettingsCard(props: {
       </div>
       {props.children}
     </section>
-  );
-}
-
-function Stat(props: { label: string; value: string; detail: string }) {
-  return (
-    <div className="space-y-0.5 rounded-2xl border border-border bg-surface-secondary/50 p-4">
-      <div className="text-sm text-muted md:text-xs">{props.label}</div>
-      <div className="text-xl font-semibold tabular-nums">{props.value}</div>
-      <div className="text-xs text-muted">{props.detail}</div>
-    </div>
-  );
-}
-
-/** Spend against the monthly cap. Neutral until the cap is close — then it asks for attention. */
-function SpendMeter(props: { spent: number; cap: number }) {
-  const ratio = props.cap > 0 ? Math.min(props.spent / props.cap, 1) : 0;
-  const near = ratio >= 0.8;
-  return (
-    <div className="space-y-3 rounded-2xl border border-border bg-surface-secondary/50 p-4">
-      <div className="flex items-baseline justify-between gap-2">
-        <span className="text-sm text-muted md:text-xs">Spend</span>
-        <span className="text-sm text-muted tabular-nums md:text-xs">of ${props.cap.toFixed(2)}</span>
-      </div>
-      <div className="text-2xl font-semibold tabular-nums">${props.spent.toFixed(4)}</div>
-      <div
-        role="meter"
-        aria-label="Spend against monthly cap"
-        aria-valuemin={0}
-        aria-valuemax={props.cap}
-        aria-valuenow={Math.min(props.spent, props.cap)}
-        className="h-1.5 overflow-hidden rounded-full bg-default"
-      >
-        <div
-          className={`h-full rounded-full ${near ? "bg-warning" : "bg-foreground/70"}`}
-          style={{ width: `${Math.round(ratio * 100)}%` }}
-        />
-      </div>
-    </div>
   );
 }

@@ -1,5 +1,7 @@
-import { Keyboard } from "lucide-react";
+import { Gauge, Keyboard } from "lucide-react";
+import { formatUsd } from "../../domain/cost.ts";
 import type { ThreadSection } from "../../domain/lifecycle.ts";
+import type { ClientUsageSummary } from "../../sync/queries.ts";
 import { useSyncStatus } from "../../sync/react.tsx";
 import { useKeyboard } from "../keyboard/keyboard-context.ts";
 import { Keycaps } from "../keyboard/Keycaps.tsx";
@@ -67,6 +69,8 @@ export function StatusBar(props: {
   readonly zone: FocusZone;
   readonly threadSection: ThreadSection | null;
   readonly model?: string;
+  readonly usage?: ClientUsageSummary | null;
+  readonly onOpenUsage?: () => void;
 }) {
   const sync = useSyncStatus();
   const { platform, pendingSequence, hintsPinned, setHintsPinned, setSheetOpen } = useKeyboard();
@@ -124,6 +128,29 @@ export function StatusBar(props: {
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
+        {props.usage && (
+          <button
+            type="button"
+            data-testid="statusbar-usage"
+            aria-label="Open usage and limits"
+            onClick={() => props.onOpenUsage?.()}
+            className="inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 tabular-nums hover:bg-default/60 hover:text-foreground"
+          >
+            <Gauge className="size-3 shrink-0" aria-hidden="true" />
+            <span className="hidden lg:inline">
+              Agents {formatUsd(props.usage.cost.workersAiInferenceUsd, { compact: true })}
+            </span>
+            <span className="hidden lg:inline text-muted/70">·</span>
+            <span className="hidden xl:inline">
+              Cloudflare {formatUsd(props.usage.cost.cloudflareInfraUsd, { compact: true })}
+            </span>
+            <span className="hidden xl:inline text-muted/70">·</span>
+            <span>
+              Budget {formatUsd(props.usage.committedUsd, { compact: true })}/
+              {formatUsd(props.usage.monthlyBudgetUsd, { decimals: 2 })}
+            </span>
+          </button>
+        )}
         {props.model && <span className="hidden truncate xl:inline">{props.model}</span>}
         <button
           type="button"

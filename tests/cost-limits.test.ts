@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_WORKERS_AI_MODEL,
   WORKERS_AI_DEFAULT_MODEL_SPEC,
   WORKERS_AI_RUN_LIMITS,
 } from "../src/domain/ai-config.ts";
+import { LEASE_TTL_MS } from "../src/domain/compute.ts";
 import {
   addSandboxUsage,
   checkComputeQuota,
@@ -11,13 +13,28 @@ import {
   CLOUDFLARE_PRICING_2026,
   CONTAINER_PROFILES,
   createEmptyUsageCounters,
+  DEFAULT_MONTHLY_BUDGET_USD,
   estimateMonthlyCost,
   estimateWorkersAiInferenceUsd,
+  MAX_MONTHLY_BUDGET_USD,
 } from "../src/domain/cost.ts";
 import type { ThreadToUserOp } from "../src/domain/ops.ts";
 import { DEFAULT_USER_PREFERENCES } from "../src/domain/types.ts";
+import type { ExecutionPort } from "../src/compute/port.ts";
 import { createScriptedAi } from "../src/local/scripted-ai.ts";
+import { wrapNodeSqlite } from "../src/local/sqlite.ts";
 import { World } from "../src/local/world.ts";
+import { LocalReplicaEngine } from "../src/sync/client-engine.ts";
+import {
+  getAllSandboxes,
+  getThreadSandbox,
+  getThreadSnapshot,
+  getThreads,
+  getUsageSummary,
+} from "../src/sync/queries.ts";
+import { SYNC_SCHEMA_VERSION } from "../src/sync/schema.ts";
+import { ComputeDeniedError, SandboxSession } from "../src/worker/sandbox-session.ts";
+import { UserStore } from "../src/worker/user-store.ts";
 
 describe("2026 Cloudflare & Workers AI pricing estimation & usage metering", () => {
   it("tags all figures as source: 'estimate' with idleHourlyCostUsd: 0 and accurate 2026 container rates", () => {
@@ -212,9 +229,9 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
 
   it("enforces maxConcurrentSandboxes at lease acquisition and meters cloud lease seconds on release", async () => {
     world = new World();
-    await world.mutate(USER, "updatePreferences", { maxConcurrentSandboxes: 2, monthlyBudgetUsd: 25 });
+    await world.mutate(USER, "updatePreferences", { maxConcurrentSandboxes: 2, monthlyBudgetUsd: 10 });
     expect(DEFAULT_USER_PREFERENCES.maxConcurrentSandboxes).toBe(2);
-    expect(DEFAULT_USER_PREFERENCES.monthlyBudgetUsd).toBe(25);
+    expect(DEFAULT_USER_PREFERENCES.monthlyBudgetUsd).toBe(10);
     await threads(["thr_1", "thr_2", "thr_3"]);
 
     const g1 = acquire("thr_1");
@@ -263,8 +280,8 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
     expect(acquire("thr_new")).toMatchObject({ status: "denied", code: "MONTHLY_BUDGET_EXCEEDED" });
     expect(reserve("thr_new", "run_a")).toMatchObject({ status: "denied", code: "MONTHLY_BUDGET_EXCEEDED" });
 
-    // Raising the cap unblocks both compute and inference.
-    await world.mutate(USER, "updatePreferences", { monthlyBudgetUsd: 20 });
+    // Raising the cap to the $10 max unblocks both compute and inference.
+    await world.mutate(USER, "updatePreferences", { monthlyBudgetUsd: 10 });
     expect(reserve("thr_new", "run_a")).toMatchObject({ status: "ok" });
     expect(acquire("thr_new")).toMatchObject({ status: "granted" });
 
@@ -347,5 +364,286 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
     expect(t.agent_run_status).toBe("failed");
     expect(t.agent_error_code).toBe("MONTHLY_BUDGET_EXCEEDED");
     expect(t.section).toBe("attention");
+  });
+
+  it("enforces the $10.00/month platform hard budget ceiling across preferences and legacy storage", async () => {
+    expect(DEFAULT_MONTHLY_BUDGET_USD).toBe(10);
+    expect(MAX_MONTHLY_BUDGET_USD).toBe(10);
+
+    world = new World();
+    expect(world.user(USER).getUsageReport().monthlyBudgetUsd).toBe(10);
+    expect(world.user(USER).getUsageReport().maxMonthlyBudgetUsd).toBe(10);
+
+    await expect(
+      world.mutate(USER, "updatePreferences", { monthlyBudgetUsd: 11 }),
+    ).rejects.toThrow(/10/);
+    await expect(
+      world.mutate(USER, "updatePreferences", { monthlyBudgetUsd: 25 }),
+    ).rejects.toThrow();
+
+    // Lowering below $10 works, and raising back up to $10 works.
+    await world.mutate(USER, "updatePreferences", { monthlyBudgetUsd: 4 });
+    expect(world.user(USER).getUsageReport().monthlyBudgetUsd).toBe(4);
+    await world.mutate(USER, "updatePreferences", { monthlyBudgetUsd: 10 });
+    expect(world.user(USER).getUsageReport().monthlyBudgetUsd).toBe(10);
+
+    // Simulate a legacy DB containing monthly_budget_usd = 25 and confirm startup/read clamps it to $10.
+    const db = new DatabaseSync(":memory:");
+    const sql = wrapNodeSqlite(db);
+    const seedStore = new UserStore(sql);
+    seedStore.ensureProfile({ userId: "legacy_user", login: "legacy", name: "Legacy User" });
+    sql.exec("UPDATE user_profile SET monthly_budget_usd = 25 WHERE user_id = 'legacy_user'");
+
+    const migrated = new UserStore(sql);
+    const profile = migrated.getProfile("legacy_user");
+    const report = migrated.getUsageReport();
+    expect(profile.preferences.monthlyBudgetUsd).toBe(10);
+    expect(report.monthlyBudgetUsd).toBe(10);
+    expect(report.maxMonthlyBudgetUsd).toBe(10);
+    const rawCap = sql
+      .exec<{ monthly_budget_usd: number }>(
+        "SELECT monthly_budget_usd FROM user_profile WHERE user_id = 'legacy_user'",
+      )
+      .toArray()[0]!.monthly_budget_usd;
+    expect(rawCap).toBe(10);
+  });
+
+  it("meters per-model pricing, Workers/DO/R2/sandbox costs, own-machine ($0) runs, and client SQLite replica queries", async () => {
+    world = new World();
+    await threads(["thr_ds", "thr_glm", "thr_own"]);
+
+    const glmModel = "@cf/zai-org/glm-5.3-flash";
+    world.user(USER).applyThreadOp(
+      op<"settle_run">({
+        kind: "settle_run",
+        threadId: "thr_ds",
+        runId: "run_ds",
+        model: DEFAULT_WORKERS_AI_MODEL,
+        inputTokens: 100_000,
+        cachedInputTokens: 20_000,
+        outputTokens: 50_000,
+        stepsExecuted: 3,
+      }),
+    );
+    world.user(USER).applyThreadOp(
+      op<"settle_run">({
+        kind: "settle_run",
+        threadId: "thr_glm",
+        runId: "run_glm",
+        model: glmModel,
+        inputTokens: 100_000,
+        cachedInputTokens: 20_000,
+        outputTokens: 50_000,
+        stepsExecuted: 2,
+      }),
+    );
+
+    // Cloud sandbox lease + checkpoint + restore R2 usage on thr_ds.
+    const cloudGrant = acquire("thr_ds");
+    expect(cloudGrant).toMatchObject({ status: "granted", target: { backend: "cloudflare" } });
+    const gCloud = cloudGrant as { sandboxId: string; generation: number };
+    await world.advance(120 * 1000);
+    world.user(USER).applyThreadOp(
+      op<"commit_checkpoint">({
+        kind: "commit_checkpoint",
+        sandboxId: gCloud.sandboxId,
+        generation: gCloud.generation,
+        seq: 1,
+        manifestKey: "u/sbx/1/manifest.json",
+        sizeBytes: 2_097_152,
+        arch: "amd64",
+        uploadedBytes: 1_048_576,
+        uploadedObjects: 4,
+      }),
+    );
+    world.user(USER).applyThreadOp(
+      op<"report_infra_usage">({
+        kind: "report_infra_usage",
+        threadId: "thr_ds",
+        sandboxId: gCloud.sandboxId,
+        workerRequests: 5,
+        r2ClassBOps: 3,
+      }),
+    );
+    world.user(USER).applyThreadOp(
+      op<"release_lease">({
+        kind: "release_lease",
+        sandboxId: gCloud.sandboxId,
+        generation: gCloud.generation,
+        reason: "idle",
+      }),
+    );
+
+    // Own-machine lease: metered duration/ops, $0 cloud compute charge.
+    world.addMachine(USER, { machineId: "mac-local", name: "MacBook Pro" });
+    await world.mutate(USER, "updatePreferences", { computePreference: "own_machines_only" });
+    const beforeOwnComputeUsd = world.user(USER).getUsageReport().cost.sandboxComputeUsd;
+    const ownGrant = acquire("thr_own");
+    expect(ownGrant).toMatchObject({ status: "granted", target: { backend: "opensandbox" } });
+    const gOwn = ownGrant as { sandboxId: string; generation: number };
+    await world.advance(90 * 1000);
+    world.user(USER).applyThreadOp(
+      op<"release_lease">({
+        kind: "release_lease",
+        sandboxId: gOwn.sandboxId,
+        generation: gOwn.generation,
+        reason: "completed",
+      }),
+    );
+
+    const report = world.user(USER).getUsageReport();
+    expect(report.models).toHaveLength(2);
+    const dsEntry = report.models.find((m) => m.model === DEFAULT_WORKERS_AI_MODEL)!;
+    const glmEntry = report.models.find((m) => m.model === glmModel)!;
+    expect(dsEntry.runs).toBe(1);
+    expect(dsEntry.steps).toBe(3);
+    expect(glmEntry.runs).toBe(1);
+    expect(glmEntry.steps).toBe(2);
+    // Same token volume costs significantly more on GLM-5.3 Flash than DeepSeek V4.1 Flash.
+    expect(glmEntry.estimatedUsd).toBeGreaterThan(dsEntry.estimatedUsd * 3);
+
+    expect(report.counters.workerRequests).toBeGreaterThanOrEqual(5);
+    expect(report.counters.doRequests).toBeGreaterThan(0);
+    expect(report.counters.doSqliteRowsWritten).toBeGreaterThan(0);
+    expect(report.counters.doSqliteRowsRead).toBeGreaterThan(0);
+    expect(report.counters.r2StorageBytes).toBe(1_048_576);
+    expect(report.counters.r2ClassAOps).toBe(5); // 4 objects + 1 manifest
+    expect(report.counters.r2ClassBOps).toBe(3);
+    expect(report.counters.sandboxActiveSeconds).toBe(120);
+    expect(report.counters.ownMachineSandboxSeconds).toBe(90);
+    expect(report.cost.sandboxComputeUsd).toBe(beforeOwnComputeUsd);
+    expect(report.cost.cloudflareInfraUsd).toBeGreaterThan(0);
+
+    // Sync into a browser LocalReplicaEngine and verify client SQLite queries match.
+    const replicaDb = new DatabaseSync(":memory:");
+    const replicaSql = wrapNodeSqlite(replicaDb);
+    const engine = new LocalReplicaEngine(replicaSql);
+    expect(SYNC_SCHEMA_VERSION).toBe(4);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(world.userSnapshot(USER));
+    engine.applySnapshot(await world.threadSnapshot(USER, "thr_ds"));
+
+    const clientSummary = getUsageSummary.run(replicaSql, { periodKey: report.counters.periodKey });
+    expect(clientSummary.monthlyBudgetUsd).toBe(10);
+    expect(clientSummary.maxMonthlyBudgetUsd).toBe(10);
+    expect(clientSummary.counters.agentRuns).toBe(2);
+    expect(clientSummary.counters.agentSteps).toBe(5);
+    expect(clientSummary.counters.sandboxActiveSeconds).toBe(120);
+    expect(clientSummary.counters.ownMachineSandboxSeconds).toBe(90);
+    expect(clientSummary.counters.r2StorageBytes).toBe(1_048_576);
+    expect(clientSummary.models).toHaveLength(2);
+    expect(clientSummary.cost.totalVariableUsd).toBe(report.cost.totalVariableUsd);
+
+    const allSandboxes = getAllSandboxes.run(replicaSql, {});
+    expect(allSandboxes).toHaveLength(2);
+    const cloudSbx = allSandboxes.find((s) => s.threadId === "thr_ds")!;
+    const ownSbx = allSandboxes.find((s) => s.threadId === "thr_own")!;
+    expect(cloudSbx.computeKind).toBe("cloud");
+    expect(cloudSbx.cloudActiveSeconds).toBe(120);
+    expect(cloudSbx.checkpointBytes).toBe(1_048_576);
+    expect(cloudSbx.r2Ops).toBe(8);
+    expect(ownSbx.computeKind).toBe("own_machine");
+    expect(ownSbx.machineActiveSeconds).toBe(90);
+
+    expect(getThreadSandbox.run(replicaSql, { threadId: "thr_ds" })?.cloudActiveSeconds).toBe(120);
+    const clientThreads = getThreads.run(replicaSql, {});
+    const dsThread = [...clientThreads.attention, ...clientThreads.working, ...clientThreads.settled].find(
+      (t) => t.id === "thr_ds",
+    )!;
+    expect(dsThread.usage.agentRuns).toBe(1);
+    expect(dsThread.usage.sandboxActiveSeconds).toBe(120);
+    expect(getThreadSnapshot.run(replicaSql, { threadId: "thr_ds" })?.usage.totalUsd).toBe(
+      dsThread.usage.totalUsd,
+    );
+  });
+
+  it("denies renew_lease on MONTHLY_BUDGET_EXCEEDED and checkpoints + destroys the active container", async () => {
+    world = new World();
+    await threads(["thr_renew"]);
+
+    let checkpointCalls = 0;
+    let destroyCalls = 0;
+    const fakePort: ExecutionPort = {
+      backend: "cloudflare",
+      create: vi.fn(async () => {}),
+      destroy: vi.fn(async () => {
+        destroyCalls++;
+      }),
+      isRunning: vi.fn(async () => true),
+      exec: vi.fn(async () => ({ exitCode: 0, stdout: "ok", stderr: "", truncated: false })),
+      readFile: vi.fn(async () => new Uint8Array()),
+      writeFile: vi.fn(async () => {}),
+      fetchPort: vi.fn(async () => new Response("ok")),
+      startProcess: vi.fn(async () => ({ name: "app", pid: 1, running: true, command: "run", cwd: "/", port: null, startedAtMs: 0 })),
+      stopProcess: vi.fn(async () => {}),
+      listProcesses: vi.fn(async () => []),
+      processLogs: vi.fn(async () => ""),
+      exportState: vi.fn(async () => {
+        checkpointCalls++;
+        return {
+          kind: "written" as const,
+          manifestKey: "u/sbx/cp-renew/manifest.json",
+          manifest: {
+            version: 1 as const,
+            sandboxId: "sbx_renew",
+            generation: 1,
+            seq: 1,
+            createdAtMs: world.clock.now(),
+            parentKey: null,
+            runtime: { contractVersion: "1.0.0", arch: "amd64" as const },
+            files: [],
+            layers: [],
+            processes: [],
+            mockingbird: null,
+            totals: { fileCount: 0, bytes: 128 },
+          },
+          uploadedBytes: 128,
+          uploadedObjects: 1,
+        };
+      }),
+      restoreState: vi.fn(async () => ({
+        filesRestored: 0,
+        bytesRestored: 0,
+        processesRestarted: 0,
+        mockingbirdRestored: false,
+        needsDependencyInstall: false,
+        r2Reads: 0,
+      })),
+    };
+
+    const objects = {
+      get: async () => null,
+      put: async () => {},
+      delete: async () => {},
+      list: async () => [],
+    };
+
+    const session = new SandboxSession({
+      userId: USER,
+      threadId: "thr_renew",
+      store: world.threadStore(USER, "thr_renew"),
+      objects: objects as never,
+      callUser: async (callOp) => world.user(USER).applyThreadOp(callOp),
+      connect: () => fakePort,
+      newId: (p) => `${p}_${opSeq++}`,
+      clock: world.clock,
+    });
+
+    // Step 1: initial execution acquires cloud lease cleanly.
+    await session.use(async (p) => p.exec(["echo", "first"]));
+    const sbxId = session.sandboxId!;
+    expect(world.userStore(USER).getLeaseState(sbxId)).toMatchObject({ status: "active", backend: "cloudflare" });
+
+    // Advance past LEASE_TTL_MS / 2 so next use() triggers #renew(), then exhaust the budget.
+    world.clock.set?.(world.clock.now() + LEASE_TTL_MS / 2 + 5_000);
+    world.userStore(USER).recordUsage({ agentOutputTokens: 9_000_000 }); // $10.80 > $10 cap
+
+    await expect(session.use(async (p) => p.exec(["echo", "blocked"]))).rejects.toBeInstanceOf(
+      ComputeDeniedError,
+    );
+    expect(checkpointCalls).toBe(1);
+    expect(destroyCalls).toBe(1);
+    expect(world.userStore(USER).getLeaseState(sbxId)).toMatchObject({ status: "released" });
+    expect(world.threadStore(USER, "thr_renew").getSandboxSession()).toBeNull();
   });
 });

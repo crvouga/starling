@@ -39,7 +39,12 @@ export interface WorldOptions {
   readonly ids?: () => IdGenerator;
   readonly github?: () => Promise<GitHubClient>;
   readonly defaultModel?: string;
-  readonly config?: { maxAgentSteps?: number; maxRunTokens?: number };
+  readonly config?: {
+    maxAgentSteps?: number;
+    maxRunTokens?: number;
+    defaultMonthlyBudgetUsd?: number;
+    maxMonthlyBudgetUsd?: number;
+  };
   /** Use real timers for alarms (development host) instead of explicit `advance()` (tests). */
   readonly realTimers?: boolean;
   /** Origin embedded in enrollment commands and webhook config (default: a fake https origin). */
@@ -141,6 +146,8 @@ export class World {
       clock: this.clock,
       ids: this.#ids(),
       defaultModel: this.#options.defaultModel,
+      defaultMonthlyBudgetUsd: this.#options.config?.defaultMonthlyBudgetUsd,
+      maxMonthlyBudgetUsd: this.#options.config?.maxMonthlyBudgetUsd,
       hooks: { onPatch: (patch) => this.#fanOut(node.listeners, { type: "patch", patch }) },
     });
     node.runtime = new UserRuntime({

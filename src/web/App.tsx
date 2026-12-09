@@ -10,7 +10,8 @@ import {
 } from "@clerk/react";
 import { Button, Drawer, Modal, Spinner } from "@heroui/react";
 import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
-import { Bird, CircleAlert, GitBranch, Moon, Search, Settings, Sun } from "lucide-react";
+import { Bird, CircleAlert, Gauge, GitBranch, Moon, Search, Settings, Sun } from "lucide-react";
+import { formatUsd } from "../domain/cost.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../domain/lifecycle.ts";
 import type { ResourceRole } from "../domain/resources.ts";
 import { DEFAULT_USER_PREFERENCES } from "../domain/types.ts";
@@ -34,6 +35,7 @@ import {
   getProfile,
   getThreadSnapshot,
   getThreads,
+  getUsageSummary,
   type ThreadsBySectionResult,
 } from "../sync/queries.ts";
 import { SyncProvider, useMutation, useQuery, useSyncClient } from "../sync/react.tsx";
@@ -46,6 +48,7 @@ import { SettingsModal } from "./components/SettingsModal.tsx";
 import { StatusBar, type FocusZone } from "./components/StatusBar.tsx";
 import { ThreadPane } from "./components/ThreadPane.tsx";
 import { ThreadsPane } from "./components/ThreadsPane.tsx";
+import { UsageDrawer } from "./components/UsageDrawer.tsx";
 import { buildThreadMenu } from "./components/thread-menu.tsx";
 import {
   useActionHandlers,
@@ -60,6 +63,8 @@ import { IconButton } from "./ui/icons.tsx";
 
 const ENV_CLERK_PUBLISHABLE_KEY =
   (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined)?.trim() || null;
+
+const NO_PARAMS: Record<string, never> = {};
 
 const EMPTY_THREADS: ThreadsBySectionResult = {
   attention: [],
@@ -660,6 +665,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   const [settleRequestSeq, setSettleRequestSeq] = useState(0);
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
   const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
   const [repoAuthError, setRepoAuthError] = useState<string | null>(props.githubAuthError ?? null);
   const [focusZone, setFocusZone] = useState<FocusZone>(null);
@@ -689,8 +695,9 @@ function WorkspaceShell(props: WorkspaceProps) {
     startWidth: number;
   } | null>(null);
 
-  // Active thread read straight from local SQLite WASM (<1ms, zero network request!)
+  // Active thread & usage summary read straight from local SQLite WASM (<1ms, zero network request!)
   const activeThread = useQuery(getThreadSnapshot, { threadId: selectedThreadId }, null);
+  const usageSummary = useQuery(getUsageSummary, NO_PARAMS, null);
 
   // ---- Optimistic Local-First SQLite Mutations ----
   const createThreadMut = useMutation(createThreadMutation);
@@ -704,6 +711,21 @@ function WorkspaceShell(props: WorkspaceProps) {
   const setRoleMut = useMutation(setResourceRoleMutation);
   const removeResourceMut = useMutation(removeResourceMutation);
   const updatePrefsMut = useMutation(updatePreferencesMutation);
+
+  const handleUpdatePreferences = useCallback(
+    async (patch: Partial<UserPreferences>) => {
+      await updatePrefsMut.mutate({
+        ...patch,
+        issueAutomationRepos: patch.issueAutomationRepos
+          ? [...patch.issueAutomationRepos]
+          : undefined,
+        issueAutomationTrustedActors: patch.issueAutomationTrustedActors
+          ? [...patch.issueAutomationTrustedActors]
+          : undefined,
+      });
+    },
+    [updatePrefsMut],
+  );
 
   const sending = createThreadMut.pending || sendMessageMut.pending || resolveApprovalMut.pending;
   const activeDraftKey = selectedThreadId ?? "__new__";
@@ -1025,6 +1047,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       { id: "sep-view", type: "separator" },
       { id: "theme", label: "Toggle Light/Dark theme", shortcut: "mod+shift+l", onSelect: handleToggleTheme },
       { id: "shortcuts", label: "Keyboard shortcuts", shortcut: "?", onSelect: () => keyboard.setSheetOpen(true) },
+      { id: "usage", label: "Usage & limits", shortcut: "mod+shift+u", onSelect: () => setUsageOpen(true) },
       { id: "settings", label: "Open Settings", shortcut: "mod+,", onSelect: () => setSettingsOpen(true) },
     ],
     [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleZenMode, handleToggleTheme, keyboard],
@@ -1139,9 +1162,17 @@ function WorkspaceShell(props: WorkspaceProps) {
     "view.zen": { run: toggleZenMode, enabled: isDesktopSidebars },
     "view.theme": { run: handleToggleTheme },
     "view.hints": { run: () => keyboard.setHintsPinned(!keyboard.hintsPinned) },
+    "app.usage": {
+      run: () => {
+        setPaletteOpen(false);
+        setSettingsOpen(false);
+        setUsageOpen(true);
+      },
+    },
     "app.settings": {
       run: () => {
         setPaletteOpen(false);
+        setUsageOpen(false);
         setSettingsOpen(true);
       },
     },
@@ -1250,9 +1281,26 @@ function WorkspaceShell(props: WorkspaceProps) {
 
   const effectiveGitHubError = repoAuthError ?? props.githubAuthError ?? null;
 
+  const budgetStatus = usageSummary?.budgetStatus ?? "ok";
+  const spentUsd = usageSummary?.committedUsd ?? 0;
+  const capUsd = usageSummary?.monthlyBudgetUsd ?? profile.preferences.monthlyBudgetUsd;
+  const usagePct = capUsd > 0 ? Math.min(Math.round((spentUsd / capUsd) * 100), 100) : 0;
+  const meterTone =
+    budgetStatus === "exceeded"
+      ? "bg-danger-soft/30 text-danger hover:bg-danger-soft/50"
+      : budgetStatus === "warning"
+        ? "bg-warning-soft/30 text-warning hover:bg-warning-soft/50"
+        : "text-muted hover:bg-default/60 hover:text-foreground";
+  const meterBarTone =
+    budgetStatus === "exceeded"
+      ? "bg-danger"
+      : budgetStatus === "warning"
+        ? "bg-warning"
+        : "bg-foreground/75";
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Global top bar: brand left; palette, theme, settings, account right */}
+      {/* Global top bar: brand left; usage meter, palette, theme, settings, account right */}
       <header
         aria-label="Workspace"
         onContextMenu={(e) => menu.openFromEvent(e, viewMenuEntries(), "Workspace actions")}
@@ -1266,6 +1314,30 @@ function WorkspaceShell(props: WorkspaceProps) {
         </div>
 
         <div className="flex shrink-0 items-center">
+          <Button
+            size="lg"
+            variant="ghost"
+            aria-label="Usage and budget"
+            data-testid="topbar-usage-meter"
+            data-shortcut="app.usage"
+            onPress={() => setUsageOpen(true)}
+            className={`shrink-0 gap-1.5 rounded-xl px-2 text-xs font-medium whitespace-nowrap tabular-nums md:px-2.5 ${meterTone}`}
+          >
+            <Gauge className="size-4 shrink-0" aria-hidden="true" />
+            <span>
+              {formatUsd(spentUsd, { compact: true })} / {formatUsd(capUsd, { decimals: 2 })}
+            </span>
+            <span
+              aria-hidden="true"
+              className="hidden h-1.5 w-10 overflow-hidden rounded-full bg-default sm:block"
+            >
+              <span
+                className={`block h-full rounded-full transition-all duration-300 ${meterBarTone}`}
+                style={{ width: `${usagePct}%` }}
+              />
+            </span>
+          </Button>
+
           <Button
             size="lg"
             variant="ghost"
@@ -1322,6 +1394,41 @@ function WorkspaceShell(props: WorkspaceProps) {
             className="shrink-0"
           >
             Re-authorize
+          </Button>
+        </div>
+      )}
+
+      {/* Monthly budget threshold alert — warning (>=80%) or exceeded (>=100%) */}
+      {usageSummary && (usageSummary.budgetStatus === "warning" || usageSummary.budgetStatus === "exceeded") && (
+        <div
+          role="alert"
+          data-testid="budget-alert-banner"
+          className={`flex items-center justify-between gap-3 border-b py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs ${
+            usageSummary.budgetStatus === "exceeded"
+              ? "border-danger/30 bg-danger-soft/30"
+              : "border-warning/30 bg-warning-soft/30"
+          }`}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <CircleAlert
+              aria-hidden="true"
+              className={`size-4 shrink-0 ${
+                usageSummary.budgetStatus === "exceeded" ? "text-danger" : "text-warning"
+              }`}
+            />
+            <span className="truncate">
+              {usageSummary.budgetStatus === "exceeded"
+                ? `Monthly budget limit reached (${formatUsd(usageSummary.committedUsd, { compact: true })} / ${formatUsd(usageSummary.monthlyBudgetUsd, { decimals: 2 })}). New agent runs and cloud sandboxes are paused.`
+                : `Approaching monthly budget limit (${formatUsd(usageSummary.committedUsd, { compact: true })} / ${formatUsd(usageSummary.monthlyBudgetUsd, { decimals: 2 })} · ${usageSummary.budgetUtilizationPct}% used).`}
+            </span>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            onPress={() => setUsageOpen(true)}
+            className="shrink-0"
+          >
+            View usage &amp; limits
           </Button>
         </div>
       )}
@@ -1450,6 +1557,7 @@ function WorkspaceShell(props: WorkspaceProps) {
           onToggleResourcesPane={handleToggleResourcesSidebar}
           settleRequestSeq={settleRequestSeq}
           composerFocusSeq={composerFocusSeq}
+          onOpenUsage={() => setUsageOpen(true)}
           contextMenuItems={threadContextMenu}
         />
 
@@ -1541,7 +1649,13 @@ function WorkspaceShell(props: WorkspaceProps) {
         )}
       </div>
 
-      <StatusBar zone={focusZone} threadSection={activeSection} model={props.workersAiModel} />
+      <StatusBar
+        zone={focusZone}
+        threadSection={activeSection}
+        model={props.workersAiModel}
+        usage={usageSummary}
+        onOpenUsage={() => setUsageOpen(true)}
+      />
 
       {/* Command Palette (⌘K / ⌘P) */}
       <CommandPalette
@@ -1571,19 +1685,25 @@ function WorkspaceShell(props: WorkspaceProps) {
         workersAiModel={props.workersAiModel}
         missingGitHubScopes={props.missingGitHubScopes}
         githubAuthError={effectiveGitHubError}
-        onUpdatePreferences={async (patch: Partial<UserPreferences>) => {
-          await updatePrefsMut.mutate({
-            ...patch,
-            issueAutomationRepos: patch.issueAutomationRepos
-              ? [...patch.issueAutomationRepos]
-              : undefined,
-            issueAutomationTrustedActors: patch.issueAutomationTrustedActors
-              ? [...patch.issueAutomationTrustedActors]
-              : undefined,
-          });
+        onUpdatePreferences={handleUpdatePreferences}
+        onSelectThread={(threadId) => {
+          navigateToThread(threadId);
+          setSettingsOpen(false);
         }}
         onThemeChange={handleThemeChange}
         onLogout={handleFullSignOut}
+      />
+
+      {/* First-class Usage & Limits Drawer */}
+      <UsageDrawer
+        isOpen={usageOpen}
+        onOpenChange={setUsageOpen}
+        profile={profile}
+        onUpdatePreferences={handleUpdatePreferences}
+        onSelectThread={(threadId) => {
+          navigateToThread(threadId);
+          setUsageOpen(false);
+        }}
       />
     </div>
   );
