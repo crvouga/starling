@@ -133,6 +133,19 @@ describe("brokered Git: no credentials in sandboxes", () => {
     expect(rows(world.userSnapshot(ALICE) as never, "resources").some((r) => r.type === "github_repo")).toBe(true);
   });
 
+  it("cloning the same repo twice into the same directory succeeds (origin already exists)", async () => {
+    const gh = fakeGitHub();
+    world = new World({ ai: toolDriver(), github: async () => gh.client });
+    await world.mutate(ALICE, "createThread", { threadId: "thr_1" });
+
+    await run("thr_1", "github_clone", { owner: "acme", repo: "shop" });
+    await run("thr_1", "github_clone", { owner: "acme", repo: "shop" });
+    const last = (await toolItems("thr_1", "github_clone")).at(-1)!;
+    expect(JSON.stringify(last)).not.toContain("already exists");
+    const env = [...world.environments.values()][0]!;
+    expect(env.read("shop/.git/config")).toContain("https://github.com/acme/shop.git");
+  });
+
   it("pushes only the diff against the cloned base through the Git Data API, and a second push is incremental", async () => {
     const gh = fakeGitHub();
     world = new World({ ai: toolDriver(), github: async () => gh.client });

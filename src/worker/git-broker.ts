@@ -72,7 +72,10 @@ export async function cloneIntoSandbox(
   await run(port, ["git", "init", "-q", "-b", head.branch], dir);
   await run(port, ["git", "config", "user.name", "Starling"], dir);
   await run(port, ["git", "config", "user.email", "agent@starling.invalid"], dir);
-  await run(port, ["git", "remote", "add", "origin", `https://github.com/${params.owner}/${params.repo}.git`], dir);
+  // Re-cloning into an existing checkout must be idempotent: `remote add` fails if origin already exists.
+  const remoteUrl = `https://github.com/${params.owner}/${params.repo}.git`;
+  const hasOrigin = (await port.exec(["git", "remote", "get-url", "origin"], { cwd: dir, timeoutMs: 120_000 })).exitCode === 0;
+  await run(port, ["git", "remote", hasOrigin ? "set-url" : "add", "origin", remoteUrl], dir);
   await run(port, ["git", "add", "-A"], dir);
   await run(port, ["git", "commit", "-q", "--allow-empty", "-m", `Import ${params.owner}/${params.repo}@${head.sha.slice(0, 12)}`], dir);
   await run(port, ["git", "update-ref", "refs/starling/base", "HEAD"], dir);
