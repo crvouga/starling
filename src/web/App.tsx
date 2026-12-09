@@ -6,8 +6,10 @@ import {
   UserButton,
   useAuth,
   useClerk,
+  useUser,
 } from "@clerk/react";
 import { Button, Drawer, Modal, Spinner } from "@heroui/react";
+import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
 import { Bird, CircleAlert, GitBranch, Moon, Search, Settings, Sun } from "lucide-react";
 import type { SnoozeRuleInput, ThreadSection } from "../domain/lifecycle.ts";
 import type { ResourceRole } from "../domain/resources.ts";
@@ -405,12 +407,27 @@ function ClerkAuthenticatedShell(props: {
 }) {
   const { isLoaded, isSignedIn, userId, getToken } = useAuth();
   const clerk = useClerk();
+  const { user } = useUser();
   const [me, setMe] = useState<MeResponse | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [meError, setMeError] = useState<string | null>(null);
   const [retrySeq, setRetrySeq] = useState(0);
 
   const getTokenStable = useCallback(() => getToken(), [getToken]);
+
+  // Clerk's GitHub connection cannot be configured with extra scopes, so they are requested
+  // here: re-authorizing the linked GitHub account (or linking it) with the full scope list.
+  const reauthorizeGitHub = useCallback(async () => {
+    if (!user) return;
+    const additionalScopes = [...REQUIRED_GITHUB_OAUTH_SCOPES];
+    const redirectUrl = window.location.href;
+    const account = user.externalAccounts.find((a) => a.provider === "github");
+    const result = account
+      ? await account.reauthorize({ additionalScopes, redirectUrl })
+      : await user.createExternalAccount({ strategy: "oauth_github", additionalScopes, redirectUrl });
+    const target = result.verification?.externalVerificationRedirectURL;
+    if (target) window.location.href = target.href;
+  }, [user]);
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -514,6 +531,7 @@ function ClerkAuthenticatedShell(props: {
               githubAuthError={me.githubAuthError}
               emulatorMode={props.emulatorMode}
               renderAccountControl={() => <UserButton />}
+              onReauthorizeGitHub={reauthorizeGitHub}
               onSignOut={async () => {
                 setAuthTokenProvider(null);
                 await clerk.signOut();
@@ -591,6 +609,8 @@ type WorkspaceProps = {
   readonly githubAuthError?: string | null;
   readonly emulatorMode: boolean;
   readonly renderAccountControl?: () => React.ReactNode;
+  /** Re-requests the required GitHub scopes in place; without it the banner signs the user out. */
+  readonly onReauthorizeGitHub?: () => Promise<void>;
   readonly onSignOut: () => Promise<void>;
 };
 
@@ -1293,7 +1313,14 @@ function WorkspaceShell(props: WorkspaceProps) {
                 `GitHub authorization missing scope(s): ${props.missingGitHubScopes?.join(", ")}.`}
             </span>
           </div>
-          <Button size="lg" variant="secondary" onPress={handleFullSignOut} className="shrink-0">
+          <Button
+            size="lg"
+            variant="secondary"
+            onPress={() =>
+              props.onReauthorizeGitHub ? void props.onReauthorizeGitHub() : handleFullSignOut()
+            }
+            className="shrink-0"
+          >
             Re-authorize
           </Button>
         </div>

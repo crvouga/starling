@@ -1,32 +1,41 @@
 #!/usr/bin/env node
 /**
- * Interactive one-shot setup for "Sign in with GitHub" on the Clerk PRODUCTION instance.
+ * Interactive, idempotent setup for "Sign in with GitHub" on the Clerk PRODUCTION instance.
  *
- *   npm run setup:github-auth
+ *   npm run setup:github-auth                 # converge to the desired state, skipping what is done
+ *   npm run setup:github-auth -- --reconfigure  # also replace the GitHub OAuth credentials
  *
- * It opens every page prefilled (nothing to type except the two values GitHub only shows
- * in its own UI), then wires everything up:
+ * Every step inspects the current state first and only acts when something is missing or
+ * different, so it is safe to re-run at any point (after a failure, a Ctrl+C, or on a
+ * finished setup, where it changes nothing):
  *
  *   1. Signs in to the Clerk CLI and `gh` if needed.
- *   2. Opens GitHub's "New OAuth App" page prefilled (name, homepage, Clerk callback URL).
- *      You click "Register application", then paste the Client ID, then click
- *      "Generate a new client secret" and paste it (input hidden).
- *   3. Pushes the credentials + all required scopes into Clerk (production instance).
- *   4. Saves the production Clerk keys to the GitHub `production` environment
- *      (VITE_CLERK_PUBLISHABLE_KEY variable, CLERK_SECRET_KEY secret).
- *   5. Triggers the Deploy workflow, which also creates the Clerk DNS records in Cloudflare.
+ *   2. Reads the production Clerk keys.
+ *   3. GitHub connection: skipped when Clerk production already has GitHub enabled with
+ *      credentials. Otherwise reuses an OAuth app you name (paste its Client ID) or opens
+ *      GitHub's "New OAuth App" page prefilled, then saves the credentials in Clerk.
+ *   4. GitHub `production` environment: sets VITE_CLERK_PUBLISHABLE_KEY / CLERK_SECRET_KEY
+ *      only when they differ.
+ *   5. Deploy: skipped when the site already serves the production key; joins a deploy that is
+ *      already running instead of starting another; waits for it to finish.
+ *   6. Clerk domain: triggers Clerk's DNS check and waits until the frontend API is live.
+ *   7. Verifies the end state (site key, frontend API, GitHub enabled).
  *
- * Secrets are only ever passed over stdin / HTTPS, never echoed or written to disk.
+ * GitHub scopes are requested in the app itself (see `onReauthorizeGitHub` in src/web/App.tsx);
+ * Clerk's config API has no scopes field. DNS records are created by scripts/ensure-dns.ts in
+ * the deploy workflow. Secrets only travel over stdin / HTTPS and are never echoed or stored.
  */
 
 import { spawn, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
-import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../src/integrations/clerk/auth.ts";
 
 const APP_ID = "app_3NDv5ePG46m06SIFWzAEdUqx9oY";
-const HOMEPAGE = "https://starling.codes";
+const DOMAIN = "starling.codes";
+const HOMEPAGE = `https://${DOMAIN}`;
 const ENVIRONMENT = "production";
+const WORKFLOW = "main.yml";
 const CLERK = ["npx", "-y", "clerk@latest"] as const;
+const RECONFIGURE = process.argv.includes("--reconfigure");
 
 const c = {
   bold: (s: string) => `\x1b[1m${s}\x1b[0m`,
@@ -62,7 +71,6 @@ function run(
  */
 let clerkEnv: NodeJS.ProcessEnv = process.env;
 
-/** Clerk CLI invocation that never touches the OS keyring when it is locked. */
 function clerk(args: readonly string[], opts: { inherit?: boolean; timeoutMs?: number } = {}): RunResult {
   return run([...CLERK, ...args], { ...opts, env: clerkEnv });
 }
@@ -91,7 +99,7 @@ async function pause(message: string): Promise<void> {
   await ask(c.dim(`↵ ${message}`));
 }
 
-/** Reads a value without echoing it (for the GitHub client secret). */
+/** Reads a value without echoing it. */
 function askHidden(question: string): Promise<string> {
   return new Promise((resolve) => {
     const stdin = process.stdin;
@@ -122,9 +130,31 @@ function step(n: number, title: string): void {
   console.log(`\n${c.bold(`${n}. ${title}`)}`);
 }
 
+function ok(message: string): void {
+  console.log(c.green(`✓ ${message}`));
+}
+
+function skip(message: string): void {
+  console.log(c.dim(`• ${message}`));
+}
+
 function fail(message: string): never {
   console.error(`\n${c.red("✗")} ${message}`);
   process.exit(1);
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function parseJson<T>(text: string): T | null {
+  const start = text.indexOf("{");
+  const startArr = text.indexOf("[");
+  const from = start === -1 ? startArr : startArr === -1 ? start : Math.min(start, startArr);
+  if (from === -1) return null;
+  try {
+    return JSON.parse(text.slice(from)) as T;
+  } catch {
+    return null;
+  }
 }
 
 function keyringLocked(): boolean {
@@ -158,7 +188,7 @@ async function prepareKeyring(): Promise<void> {
   if (password) {
     run(["gnome-keyring-daemon", "--unlock"], { input: `${password}\n` });
     if (!keyringLocked()) {
-      console.log(c.green("✓ Keyring unlocked"));
+      ok("Keyring unlocked");
       return;
     }
     console.log(c.red("! Could not unlock the keyring (wrong password?)."));
@@ -169,23 +199,20 @@ async function prepareKeyring(): Promise<void> {
 
 async function ensureLoggedIn(): Promise<void> {
   await prepareKeyring();
-  const whoami = clerk(["whoami"]);
-  if (whoami.ok) {
-    console.log(c.green("✓ Clerk CLI signed in"));
+  if (clerk(["whoami"]).ok) {
+    ok("Clerk CLI signed in");
   } else {
     console.log("Opening Clerk sign-in in your browser…");
     const login = clerk(["auth", "login", "-y"], { inherit: true, timeoutMs: 5 * 60_000 });
     if (!login.ok) {
-      fail(
-        "Clerk sign-in failed or timed out. If it stalled after the browser step, the keyring is the likely cause: re-run and enter your login password when asked.",
-      );
+      fail("Clerk sign-in failed or timed out. Re-run and enter your login password if asked.");
     }
   }
   if (!run(["gh", "auth", "status"]).ok) {
     console.log("Signing in to GitHub CLI…");
     if (!run(["gh", "auth", "login", "-w"], { inherit: true }).ok) fail("GitHub CLI sign-in failed.");
   }
-  console.log(c.green("✓ GitHub CLI signed in"));
+  ok("GitHub CLI signed in");
 }
 
 function pullProdKeys(): { publishableKey: string; secretKey: string; frontendApi: string } {
@@ -205,84 +232,175 @@ function pullProdKeys(): { publishableKey: string; secretKey: string; frontendAp
   return { publishableKey, secretKey, frontendApi };
 }
 
-/** Finds a property key in a (possibly nested) JSON schema whose name matches `re`. */
-function findKey(node: unknown, re: RegExp): string | null {
-  if (typeof node !== "object" || node === null) return null;
-  const props = (node as { properties?: Record<string, unknown> }).properties;
-  if (props) {
-    for (const key of Object.keys(props)) if (re.test(key)) return key;
-    for (const child of Object.values(props)) {
-      const hit = findKey(child, re);
-      if (hit) return hit;
-    }
-  }
-  return null;
+interface GitHubConnection {
+  enabled?: boolean;
+  client_id?: string;
+  client_secret?: string;
 }
 
-function configureClerk(clientId: string, clientSecret: string): boolean {
-  const schemaRes = clerk([
-    "config",
-    "schema",
-    "--app",
-    APP_ID,
-    "--instance",
-    "prod",
-    "--keys",
-    "connection_oauth_github",
-  ]);
-  let schema: unknown = {};
-  try {
-    schema = JSON.parse(schemaRes.stdout);
-  } catch {
-    // Fall back to the documented field names below.
+function readGitHubConnection(): GitHubConnection {
+  const res = clerk(["config", "pull", "--app", APP_ID, "--instance", "prod", "--keys", "connection_oauth_github"]);
+  const parsed = parseJson<{ connection_oauth_github?: GitHubConnection }>(res.stdout);
+  return parsed?.connection_oauth_github ?? {};
+}
+
+async function ensureGitHubConnection(callbackUrl: string): Promise<void> {
+  const current = readGitHubConnection();
+  const configured = Boolean(current.enabled && current.client_id && current.client_secret);
+  if (configured && !RECONFIGURE) {
+    skip(`GitHub connection already configured in Clerk (client ${current.client_id}); use --reconfigure to replace it`);
+    return;
   }
-  const idKey = findKey(schema, /^client_?id$/i) ?? "client_id";
-  const secretKey = findKey(schema, /^client_?secret$/i) ?? "client_secret";
-  const scopesKey = findKey(schema, /scopes?$/i);
 
-  const github: Record<string, unknown> = {
-    enabled: true,
-    [idKey]: clientId,
-    [secretKey]: clientSecret,
-  };
-  if (scopesKey) github[scopesKey] = [...REQUIRED_GITHUB_OAUTH_SCOPES];
-  const body = JSON.stringify({ connection_oauth_github: github });
+  console.log(
+    "  Paste the Client ID of an existing Starling GitHub OAuth app to reuse it, or press Enter to create one.",
+  );
+  let clientId = await ask("  Client ID (Enter = create new):");
+  if (clientId) {
+    console.log("  Generate a client secret for it (an app can have several):");
+    openUrl("https://github.com/settings/developers");
+  } else {
+    const params = new URLSearchParams({
+      "oauth_application[name]": "Starling",
+      "oauth_application[url]": HOMEPAGE,
+      "oauth_application[description]": "Starling: thread-first agent workspace",
+      "oauth_application[callback_url]": callbackUrl,
+    });
+    console.log("  GitHub opens prefilled. Click “Register application”, then “Generate a new client secret”.");
+    openUrl(`https://github.com/settings/applications/new?${params.toString()}`);
+    await pause("press Enter once the app is registered");
+    clientId = await ask("  Client ID (shown on the app page):");
+  }
+  if (!clientId) fail("Client ID is required.");
+  const clientSecret = await askHidden("  Client secret (hidden):");
+  if (!clientSecret) fail("Client secret is required.");
 
+  const body = JSON.stringify({
+    connection_oauth_github: { enabled: true, client_id: clientId, client_secret: clientSecret },
+  });
   const args = ["config", "patch", "--app", APP_ID, "--instance", "prod", "--yes"];
   const dry = clerk([...args, "--dry-run", "--json", body]);
   if (!dry.ok) fail(`Clerk rejected the GitHub config (dry run):\n${dry.stderr || dry.stdout}`);
   const applied = clerk([...args, "--json", body]);
   if (!applied.ok) fail(`Could not update Clerk:\n${applied.stderr || applied.stdout}`);
-  console.log(c.green("✓ GitHub connection saved in Clerk (production)"));
-  return scopesKey !== null;
+  ok(`GitHub connection saved in Clerk (client ${clientId})`);
 }
 
-/** Clerk's config API has no scopes field, so they are added in the dashboard's "Scopes" box. */
-async function addScopesInDashboard(): Promise<void> {
-  const apps = clerk(["apps", "list", "--json"]);
-  let instanceId = "";
-  try {
-    const parsed = JSON.parse(apps.stdout) as unknown;
-    const list = (Array.isArray(parsed) ? parsed : []) as {
-      application_id?: string;
-      instances?: { instance_id?: string; environment_type?: string }[];
-    }[];
-    instanceId =
-      list
-        .find((a) => a.application_id === APP_ID)
-        ?.instances?.find((i) => i.environment_type === "production")?.instance_id ?? "";
-  } catch {
-    // Fall back to the generic dashboard page below.
-  }
-  const url = instanceId
-    ? `https://dashboard.clerk.com/apps/${APP_ID}/instances/${instanceId}/user-authentication/sso-connections/builtin/oauth_github`
-    : `https://dashboard.clerk.com/apps/${APP_ID}`;
-  console.log("  Clerk's API cannot set GitHub scopes, so add them in the “Scopes” box on this page:");
-  console.log(
-    `  ${c.bold(REQUIRED_GITHUB_OAUTH_SCOPES.join("   "))}   ${c.dim("(user:email and read:user may already be there)")}`,
+function ensureRepoSettings(slug: string, publishableKey: string, secretKey: string): void {
+  const vars = run(["gh", "variable", "list", "-R", slug, "--env", ENVIRONMENT, "--json", "name,value"]);
+  const existing = (parseJson<{ name: string; value: string }[]>(vars.stdout) ?? []).find(
+    (v) => v.name === "VITE_CLERK_PUBLISHABLE_KEY",
   );
-  openUrl(url);
-  await pause("press Enter after you have added the scopes and saved");
+  if (existing?.value === publishableKey) {
+    skip("VITE_CLERK_PUBLISHABLE_KEY already set");
+  } else {
+    const v = run([
+      "gh", "variable", "set", "VITE_CLERK_PUBLISHABLE_KEY", "-R", slug, "--env", ENVIRONMENT, "--body", publishableKey,
+    ]);
+    if (!v.ok) fail(`Could not set VITE_CLERK_PUBLISHABLE_KEY:\n${v.stderr}`);
+    ok("VITE_CLERK_PUBLISHABLE_KEY updated");
+  }
+  // Secret values are write-only on GitHub, so setting is the only idempotent option (same value in, same value out).
+  const s = run(["gh", "secret", "set", "CLERK_SECRET_KEY", "-R", slug, "--env", ENVIRONMENT], {
+    input: secretKey,
+  });
+  if (!s.ok) fail(`Could not set CLERK_SECRET_KEY:\n${s.stderr}`);
+  ok("CLERK_SECRET_KEY set");
+}
+
+async function liveSiteKey(): Promise<string | null> {
+  try {
+    const res = await fetch(`${HOMEPAGE}/api/me`, { signal: AbortSignal.timeout(15_000) });
+    const body = (await res.json()) as { clerkPublishableKey?: string | null };
+    return body.clerkPublishableKey ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function activeRunId(slug: string): string | null {
+  const res = run([
+    "gh", "run", "list", "-R", slug, "--workflow", WORKFLOW, "--limit", "10", "--json", "databaseId,status",
+  ]);
+  const runs = parseJson<{ databaseId: number; status: string }[]>(res.stdout) ?? [];
+  const active = runs.find((r) => r.status === "in_progress" || r.status === "queued" || r.status === "pending");
+  return active ? String(active.databaseId) : null;
+}
+
+async function ensureDeployed(slug: string, publishableKey: string): Promise<void> {
+  if ((await liveSiteKey()) === publishableKey) {
+    skip("Site already serves the production Clerk key; no deploy needed");
+    return;
+  }
+  let runId = activeRunId(slug);
+  if (runId) {
+    console.log(`  A deploy is already running (${runId}); waiting for it instead of starting another.`);
+  } else {
+    const dispatch = run(["gh", "workflow", "run", WORKFLOW, "-R", slug, "-f", `target_environment=${ENVIRONMENT}`]);
+    if (!dispatch.ok) fail(`Could not start the Deploy workflow:\n${dispatch.stderr}`);
+    for (let i = 0; i < 15 && !runId; i++) {
+      await sleep(2_000);
+      runId = activeRunId(slug);
+    }
+    if (!runId) fail("Started the Deploy workflow but could not find its run.");
+    ok(`Deploy started (${runId})`);
+  }
+  openUrl(`https://github.com/${slug}/actions/runs/${runId}`);
+  const watched = run(["gh", "run", "watch", runId, "-R", slug, "--exit-status"], { inherit: true });
+  if (!watched.ok) fail(`The deploy failed. Fix it, then re-run this script (it resumes here).`);
+  ok("Deploy finished");
+  // A deploy that was already running may predate the key change; make sure the site now has it.
+  if ((await liveSiteKey()) !== publishableKey) {
+    fail("The deploy finished but the site still serves a different Clerk key. Re-run this script to deploy again.");
+  }
+}
+
+interface DomainStatus {
+  dns?: { status?: string };
+  ssl?: { status?: string };
+}
+
+async function frontendApiHealthy(frontendApi: string): Promise<boolean> {
+  try {
+    const res = await fetch(`https://${frontendApi}/v1/environment`, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) return false;
+    const env = (await res.json()) as { user_settings?: { social?: Record<string, { enabled?: boolean }> } };
+    return env.user_settings?.social?.oauth_github?.enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureClerkDomain(frontendApi: string): Promise<void> {
+  if (await frontendApiHealthy(frontendApi)) {
+    skip(`Clerk frontend API https://${frontendApi} is live with GitHub enabled`);
+    return;
+  }
+  const base = `/v1/platform/applications/${APP_ID}/domains/${DOMAIN}`;
+  console.log("  Triggering Clerk's DNS check and waiting for verification (up to 15 minutes)…");
+  const deadline = Date.now() + 15 * 60_000;
+  let lastLine = "";
+  let triggerAt = 0;
+  while (Date.now() < deadline) {
+    if (Date.now() >= triggerAt) {
+      clerk(["api", "--platform", `${base}/dns_check`, "-X", "POST", "--yes"]);
+      triggerAt = Date.now() + 90_000;
+    }
+    const status = parseJson<DomainStatus>(clerk(["api", "--platform", `${base}/status`]).stdout);
+    const line = `dns=${status?.dns?.status ?? "?"} ssl=${status?.ssl?.status ?? "?"}`;
+    if (line !== lastLine) {
+      console.log(c.dim(`  ${line}`));
+      lastLine = line;
+    }
+    if (await frontendApiHealthy(frontendApi)) {
+      ok(`Clerk frontend API https://${frontendApi} is live`);
+      return;
+    }
+    await sleep(15_000);
+  }
+  fail(
+    `Clerk has not finished verifying ${DOMAIN} (last: ${lastLine}). Re-run this script to keep waiting; if DNS never verifies, the deploy's ensure-dns step is the place to look.`,
+  );
 }
 
 async function main(): Promise<void> {
@@ -294,56 +412,30 @@ async function main(): Promise<void> {
   step(2, "Read production Clerk keys");
   const keys = pullProdKeys();
   const callbackUrl = `https://${keys.frontendApi}/v1/oauth_callback`;
-  console.log(c.green(`✓ ${keys.publishableKey.slice(0, 18)}…  (${keys.frontendApi})`));
+  ok(`${keys.publishableKey.slice(0, 18)}…  (${keys.frontendApi})`);
 
-  step(3, "Create the GitHub OAuth App");
-  const params = new URLSearchParams({
-    "oauth_application[name]": "Starling",
-    "oauth_application[url]": HOMEPAGE,
-    "oauth_application[description]": "Starling: thread-first agent workspace",
-    "oauth_application[callback_url]": callbackUrl,
-  });
-  const newAppUrl = `https://github.com/settings/applications/new?${params.toString()}`;
-  console.log("  GitHub page opens prefilled. Click “Register application”.");
-  openUrl(newAppUrl);
-  await pause("press Enter once the app is registered");
-  const clientId = await ask("  Client ID (shown on the app page):");
-  if (!clientId) fail("Client ID is required.");
-  console.log("  Now click “Generate a new client secret” on that same page.");
-  const clientSecret = await askHidden("  Client secret (hidden):");
-  if (!clientSecret) fail("Client secret is required.");
+  step(3, "GitHub connection in Clerk");
+  await ensureGitHubConnection(callbackUrl);
 
-  step(4, "Configure Clerk");
-  const scopesSet = configureClerk(clientId, clientSecret);
-  if (!scopesSet) await addScopesInDashboard();
-
-  step(5, "Save production keys to GitHub (production environment)");
+  step(4, "Production keys in GitHub (production environment)");
   const repo = run(["gh", "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]);
   if (!repo.ok) fail("Run this from the Starling checkout (gh could not resolve the repo).");
   const slug = repo.stdout.trim();
-  const v = run(
-    ["gh", "variable", "set", "VITE_CLERK_PUBLISHABLE_KEY", "-R", slug, "--env", ENVIRONMENT, "--body", keys.publishableKey],
-  );
-  if (!v.ok) fail(`Could not set VITE_CLERK_PUBLISHABLE_KEY:\n${v.stderr}`);
-  const s = run(["gh", "secret", "set", "CLERK_SECRET_KEY", "-R", slug, "--env", ENVIRONMENT], {
-    input: keys.secretKey,
-  });
-  if (!s.ok) fail(`Could not set CLERK_SECRET_KEY:\n${s.stderr}`);
-  // A stale dev-instance JWT key would make production tokens fail verification.
-  run(["gh", "secret", "delete", "CLERK_JWT_KEY", "-R", slug, "--env", ENVIRONMENT]);
-  console.log(c.green("✓ VITE_CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY updated"));
+  ensureRepoSettings(slug, keys.publishableKey, keys.secretKey);
 
-  step(6, "Deploy (also creates the Clerk DNS records in Cloudflare)");
-  const dispatch = run(
-    ["gh", "workflow", "run", "main.yml", "-R", slug, "-f", `target_environment=${ENVIRONMENT}`],
-  );
-  if (!dispatch.ok) fail(`Could not start the Deploy workflow:\n${dispatch.stderr}`);
-  console.log(c.green("✓ Deploy started"));
-  openUrl(`https://github.com/${slug}/actions/workflows/main.yml`);
+  step(5, "Deploy");
+  await ensureDeployed(slug, keys.publishableKey);
 
-  console.log(
-    `\n${c.bold("Done.")} Once the deploy is green (DNS can take a few minutes to verify in Clerk), open ${HOMEPAGE} and click “Continue with GitHub”.`,
-  );
+  step(6, "Clerk domain verification");
+  await ensureClerkDomain(keys.frontendApi);
+
+  step(7, "Verify");
+  const live = (await liveSiteKey()) === keys.publishableKey;
+  const fapi = await frontendApiHealthy(keys.frontendApi);
+  if (!live || !fapi) {
+    fail(`Not ready: site serves production key = ${live}, Clerk frontend API live with GitHub = ${fapi}.`);
+  }
+  ok(`${HOMEPAGE} is ready. Open it and click “Continue with GitHub”.`);
 }
 
 await main();
