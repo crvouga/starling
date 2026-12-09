@@ -81,6 +81,7 @@ export interface QueuedCommand {
 
 export interface ThreadSummary {
   readonly id: string;
+  readonly parentThreadId?: string | null;
   readonly title: string;
   readonly section: ThreadSection;
   readonly reasonCode: ThreadLifecycleDecision["reasonCode"];
@@ -96,6 +97,7 @@ export interface ThreadSummary {
 
 export interface ThreadSnapshot {
   readonly id: string;
+  readonly parentThreadId?: string | null;
   readonly userId: string;
   readonly title: string;
   readonly createdAtMs: number;

@@ -5,10 +5,11 @@ export default defineConfig({
   timeout: 45_000,
   expect: { timeout: 10_000 },
   fullyParallel: false,
+  workers: 1,
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? [["github"], ["list"]] : "list",
   use: {
-    baseURL: process.env.STARLING_E2E_URL ?? "http://127.0.0.1:8787",
+    baseURL: process.env.STARLING_E2E_URL ?? "http://127.0.0.1:18797",
     trace: "on-first-retry",
   },
   projects: [
@@ -28,9 +29,10 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: "node scripts/dev-server.ts --port 8787 --preview-port 8788 --no-open",
-    url: "http://127.0.0.1:8787/healthz",
-    reuseExistingServer: !process.env.CI,
+    command:
+      "rm -rf .wrangler/e2e-state && node scripts/dev-server.ts --port 18797 --preview-port 18798 --state-dir .wrangler/e2e-state --no-open",
+    url: "http://127.0.0.1:18797/healthz",
+    reuseExistingServer: false,
     timeout: 45_000,
   },
 });

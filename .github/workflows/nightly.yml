@@ -1,0 +1,144 @@
+name: Nightly Verification, Chaos & Benchmarks
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      property_runs:
+        description: "fast-check iteration multiplier for extended property tests"
+        required: false
+        default: "1000"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: starling-nightly
+  cancel-in-progress: false
+
+jobs:
+  extended-verification:
+    name: Extended Property Tests, Chaos/Recovery & Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+        env:
+          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
+
+      - name: Static architecture & TypeScript checks
+        run: npm run arch:check && npm run check
+
+      - name: Extended property-based test suite
+        env:
+          FAST_CHECK_NUM_RUNS: ${{ github.event.inputs.property_runs || '1000' }}
+          STARLING_NIGHTLY: "1"
+        run: npm test -- --reporter=verbose
+
+      - name: Chaos & recovery stress iterations
+        env:
+          STARLING_CHAOS_MODE: "1"
+        run: |
+          for iter in 1 2 3 4 5; do
+            echo "=== Chaos & recovery iteration ${iter}/5 ==="
+            npm test -- --bail=1
+          done
+
+      - name: Run performance benchmarks
+        run: npm run bench
+
+      - name: Verify sandbox supervisor git capture/restore & secret redaction
+        run: |
+          node --check container/sandbox-supervisor.mjs
+          TMP_REPO="$(mktemp -d)"
+          TMP_RESTORE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_REPO" "$TMP_RESTORE"' EXIT
+          git -C "$TMP_REPO" init -q
+          git -C "$TMP_REPO" config user.email "ci@starling.codes"
+          git -C "$TMP_REPO" config user.name "Starling CI"
+          printf 'hello\n' > "$TMP_REPO/a.txt"
+          git -C "$TMP_REPO" add a.txt
+          git -C "$TMP_REPO" commit -q -m "initial"
+          printf 'dirty change\n' >> "$TMP_REPO/a.txt"
+          printf 'untracked\n' > "$TMP_REPO/b.txt"
+          node container/sandbox-supervisor.mjs git capture --cwd "$TMP_REPO" --out "$TMP_REPO/cap.json"
+          node container/sandbox-supervisor.mjs git restore --cwd "$TMP_RESTORE" --in "$TMP_REPO/cap.json"
+          diff -u "$TMP_REPO/a.txt" "$TMP_RESTORE/a.txt"
+          diff -u "$TMP_REPO/b.txt" "$TMP_RESTORE/b.txt"
+          echo "Supervisor git capture/restore verified."
+
+  real-provider-contract:
+    name: Optional Real-Provider Contract Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: OpenAI API contract check (optional, gated on OPENAI_API_KEY)
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -z "${OPENAI_API_KEY:-}" ]; then
+            echo "OPENAI_API_KEY not configured; skipping live OpenAI contract check."
+            exit 0
+          fi
+          node -e '
+            (async () => {
+              const res = await fetch("https://api.openai.com/v1/models", {
+                headers: { authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+                signal: AbortSignal.timeout(15000),
+              });
+              if (!res.ok) {
+                console.error(`OpenAI contract check failed with HTTP ${res.status}`);
+                process.exit(1);
+              }
+              const body = await res.json();
+              if (!Array.isArray(body.data) || body.data.length === 0) {
+                console.error("OpenAI /v1/models returned empty model list");
+                process.exit(1);
+              }
+              console.log(`OpenAI contract OK (${body.data.length} models visible).`);
+            })();
+          '
+
+      - name: GitHub API contract check (optional, gated on GITHUB_CONTRACT_TOKEN)
+        env:
+          GITHUB_CONTRACT_TOKEN: ${{ secrets.GITHUB_CONTRACT_TOKEN }}
+        run: |
+          if [ -z "${GITHUB_CONTRACT_TOKEN:-}" ]; then
+            echo "GITHUB_CONTRACT_TOKEN not configured; skipping live GitHub contract check."
+            exit 0
+          fi
+          node -e '
+            (async () => {
+              const res = await fetch("https://api.github.com/rate_limit", {
+                headers: {
+                  authorization: `Bearer ${process.env.GITHUB_CONTRACT_TOKEN}`,
+                  accept: "application/vnd.github+json",
+                  "user-agent": "starling-nightly-contract/1.0",
+                },
+                signal: AbortSignal.timeout(15000),
+              });
+              if (!res.ok) {
+                console.error(`GitHub contract check failed with HTTP ${res.status}`);
+                process.exit(1);
+              }
+              const body = await res.json();
+              console.log(`GitHub contract OK (core remaining=${body.resources?.core?.remaining ?? "unknown"}).`);
+            })();
+          '

@@ -5,7 +5,7 @@ import {
 } from "./resources.ts";
 import { assertNever } from "./types.ts";
 
-export type ThreadSection = "ready" | "working" | "snoozed" | "settled";
+export type ThreadSection = "attention" | "working" | "snoozed" | "settled";
 
 export type AgentRunStatus =
   | "queued"
@@ -47,6 +47,19 @@ export type SnoozeWakeEventType =
   | "approval_requested"
   | "resource_reopened"
   | "any_resource_change";
+
+export type SnoozeRuleInput =
+  | {
+      readonly kind: "until_time";
+      readonly wakeAtMs: number;
+      readonly reason?: string;
+    }
+  | {
+      readonly kind: "until_event";
+      readonly eventTypes: readonly SnoozeWakeEventType[];
+      readonly resourceId?: string;
+      readonly reason?: string;
+    };
 
 export type SnoozeRule =
   | {
@@ -227,7 +240,7 @@ export function evaluateSnoozeWake(
 /**
  * Pure, deterministic thread lifecycle derivation engine.
  * Never uses an LLM. Never performs I/O.
- * Derives section (`ready` | `working` | `snoozed` | `settled`) from authoritative state.
+ * Derives section (`attention` | `working` | `snoozed` | `settled`) from authoritative state.
  */
 export function deriveThreadLifecycle(
   input: ThreadLifecycleInput,
@@ -618,7 +631,7 @@ export function deriveThreadLifecycle(
   // (e.g., an agent is paused waiting for an approval or clarification, or hit a provider/auth failure).
   if (input.pendingApprovalsCount > 0 || hasWaitingApprovalRun) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "approval_pending",
       reason: "Approval required to continue",
       unresolvedObligations: obligations,
@@ -635,7 +648,7 @@ export function deriveThreadLifecycle(
 
   if (input.pendingClarification || hasWaitingInputRun) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "clarification_needed",
       reason: "Agent needs clarification",
       unresolvedObligations: obligations,
@@ -652,7 +665,7 @@ export function deriveThreadLifecycle(
 
   if (input.providerFailure !== null) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "provider_failure",
       reason: input.providerFailure.message,
       unresolvedObligations: obligations,
@@ -708,7 +721,7 @@ export function deriveThreadLifecycle(
     (latestRun !== null && latestRun.status === "failed")
   ) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "execution_failure",
       reason:
         input.executionFailure?.message ??
@@ -728,7 +741,7 @@ export function deriveThreadLifecycle(
 
   if (hasFailedCheck) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "ci_failed",
       reason: "CI check failed",
       unresolvedObligations: obligations,
@@ -745,7 +758,7 @@ export function deriveThreadLifecycle(
 
   if (hasFailedResource) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "resource_failed",
       reason: "Associated resource failed or closed unsuccessfully",
       unresolvedObligations: obligations,
@@ -780,7 +793,7 @@ export function deriveThreadLifecycle(
 
   if (hasUnknownOrStaleResource) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "resource_unknown_or_stale",
       reason: "Required resource state is stale or unknown",
       unresolvedObligations: obligations,
@@ -797,7 +810,7 @@ export function deriveThreadLifecycle(
 
   if (hasReviewResource) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "resource_needs_review",
       reason: "Pull request or issue needs review",
       unresolvedObligations: obligations,
@@ -814,7 +827,7 @@ export function deriveThreadLifecycle(
 
   if (input.awaitingUserFeedback || obligations.length > 0) {
     return {
-      section: "ready",
+      section: "attention",
       reasonCode: "awaiting_user_feedback",
       reason: "Ready for your next instruction",
       unresolvedObligations: obligations,
@@ -831,7 +844,7 @@ export function deriveThreadLifecycle(
 
   // Brand-new thread with no runs, no resources, and no completed work yet.
   return {
-    section: "ready",
+    section: "attention",
     reasonCode: "new_thread",
     reason: "Start by sending a message",
     unresolvedObligations: [],

@@ -49,12 +49,5 @@ export default defineConfig({
     sourcemap: true,
     target: "es2024",
     chunkSizeWarningLimit: 700,
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          heroui: ["@heroui/react", "lucide-react"],
-        },
-      },
-    },
   },
 });

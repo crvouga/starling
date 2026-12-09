@@ -1,4 +1,17 @@
 import { z } from "zod";
+import type { IntentShortcutId } from "./intents.ts";
+
+/**
+ * Standard repository-owned capability discovery.
+ *
+ * Architectural principle:
+ * - Repositories own their configuration via ecosystem conventions (`package.json`,
+ *   `mockingbird.json`, `.github/workflows/`, `wrangler.jsonc`, `.env.example`).
+ * - Starling discovers capabilities from repositories rather than duplicating them
+ *   in a proprietary database.
+ * - Missing capabilities surface agent-native intent actions (`Add Script`, `Add Service`,
+ *   `Start Preview`, `Configure CI`, `Configure Deployment`).
+ */
 
 export const ProcessSpecSchema = z.object({
   name: z.string().min(1).max(64),
@@ -26,6 +39,12 @@ export const StarlingProjectConfigSchema = z.object({
 export type ProcessSpec = z.infer<typeof ProcessSpecSchema>;
 export type StarlingProjectConfig = z.infer<typeof StarlingProjectConfigSchema>;
 
+export interface DiscoveredScript {
+  readonly name: string;
+  readonly command: string;
+  readonly source: "package.json";
+}
+
 export interface DiscoveredDependency {
   readonly dependencyName: string;
   readonly mockingbirdService: string | null;
@@ -35,12 +54,25 @@ export interface DiscoveredDependency {
   readonly compatibilityError?: string;
 }
 
+export interface MissingCapabilityPrompt {
+  readonly capability: "scripts" | "services" | "preview" | "ci" | "deployment";
+  readonly label: string;
+  readonly intentId: IntentShortcutId;
+}
+
 export interface DependencyDiscoveryReport {
+  readonly scripts: readonly DiscoveredScript[];
+  readonly ciWorkflows: readonly string[];
+  readonly hasDeploymentConfig: boolean;
   readonly detectedServices: readonly DiscoveredDependency[];
   readonly unsupportedDependencies: readonly DiscoveredDependency[];
+  readonly missingCapabilities: readonly MissingCapabilityPrompt[];
   readonly generatedMockingbirdConfig: {
     readonly control: { readonly port: number };
-    readonly services: Record<string, { readonly port: number; readonly protocol?: string; readonly database?: string }>;
+    readonly services: Record<
+      string,
+      { readonly port: number; readonly protocol?: string; readonly database?: string }
+    >;
   };
   readonly generatedStarlingConfig: StarlingProjectConfig;
 }
@@ -151,9 +183,9 @@ const DEPENDENCY_RULES: readonly DependencyRule[] = [
 ];
 
 /**
- * Pure repository dependency discovery.
- * Inspects package.json + .env.example keys + scripts and produces a deterministic
- * Mockingbird fleet config, Starling project config, and explicit unsupported dependency errors.
+ * Pure repository capability & dependency discovery.
+ * Reads standard ecosystem conventions (`package.json`, `.env.example`, `.github/workflows/`,
+ * `mockingbird.json`, `wrangler.jsonc`) without relying on proprietary platform state.
  */
 export function discoverProjectEnvironment(params: {
   packageJson?: {
@@ -164,6 +196,10 @@ export function discoverProjectEnvironment(params: {
   };
   envExampleKeys?: readonly string[];
   availableMockingbirdServices?: readonly string[];
+  workflowFiles?: readonly string[];
+  hasMockingbirdConfig?: boolean;
+  hasDeploymentConfig?: boolean;
+  hasRunningPreview?: boolean;
 }): DependencyDiscoveryReport {
   const pkg = params.packageJson ?? {};
   const allDeps = new Set<string>([
@@ -234,9 +270,15 @@ export function discoverProjectEnvironment(params: {
     }
   }
 
-  const scripts = pkg.scripts ?? {};
+  const rawScripts = pkg.scripts ?? {};
+  const scripts: DiscoveredScript[] = Object.entries(rawScripts).map(([name, command]) => ({
+    name,
+    command,
+    source: "package.json",
+  }));
+
   const processes: ProcessSpec[] = [];
-  if (scripts.dev) {
+  if (rawScripts.dev) {
     processes.push({
       name: "app",
       command: "npm run dev",
@@ -246,7 +288,7 @@ export function discoverProjectEnvironment(params: {
       preview: true,
       env: {},
     });
-  } else if (scripts.start) {
+  } else if (rawScripts.start) {
     processes.push({
       name: "app",
       command: "npm start",
@@ -258,19 +300,63 @@ export function discoverProjectEnvironment(params: {
     });
   }
 
+  const ciWorkflows = params.workflowFiles ?? [];
+  const hasDeploymentConfig = params.hasDeploymentConfig ?? false;
+  const missingCapabilities: MissingCapabilityPrompt[] = [];
+
+  if (scripts.length === 0) {
+    missingCapabilities.push({
+      capability: "scripts",
+      label: "Add Script",
+      intentId: "add_script",
+    });
+  }
+  if (!params.hasMockingbirdConfig && detectedServices.length === 0) {
+    missingCapabilities.push({
+      capability: "services",
+      label: "Add Service",
+      intentId: "add_service",
+    });
+  }
+  if (!params.hasRunningPreview) {
+    missingCapabilities.push({
+      capability: "preview",
+      label: "Start Preview",
+      intentId: "start_preview",
+    });
+  }
+  if (ciWorkflows.length === 0) {
+    missingCapabilities.push({
+      capability: "ci",
+      label: "Configure CI",
+      intentId: "configure_ci",
+    });
+  }
+  if (!hasDeploymentConfig) {
+    missingCapabilities.push({
+      capability: "deployment",
+      label: "Configure Deployment",
+      intentId: "configure_deployment",
+    });
+  }
+
   const generatedStarlingConfig = StarlingProjectConfigSchema.parse({
     version: 1,
     packageManager: "npm",
     installCommand: "npm ci",
-    buildCommand: scripts.build ? "npm run build" : undefined,
-    testCommand: scripts.test ? "npm test" : undefined,
+    buildCommand: rawScripts.build ? "npm run build" : undefined,
+    testCommand: rawScripts.test ? "npm test" : undefined,
     mockingbirdConfig: "mockingbird.json",
     processes,
   });
 
   return {
+    scripts,
+    ciWorkflows,
+    hasDeploymentConfig,
     detectedServices,
     unsupportedDependencies,
+    missingCapabilities,
     generatedMockingbirdConfig: {
       control: { port: 9000 },
       services: fleetServices,

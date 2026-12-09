@@ -1,0 +1,9 @@
+{
+  "control": { "port": 9000 },
+  "services": {
+    "postgres": { "protocol": "postgres", "port": 9001, "database": "lark_goods" },
+    "aws": { "port": 9002 },
+    "stripe": { "port": 9003 },
+    "resend": { "port": 9004 }
+  }
+}

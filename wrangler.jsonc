@@ -44,8 +44,8 @@
     }
   ],
   "vars": {
-    "APP_ORIGIN": "https://starling.crvouga.workers.dev",
-    "PREVIEW_DOMAIN": "preview.starling.dev",
+    "APP_ORIGIN": "https://starling.codes",
+    "PREVIEW_DOMAIN": "preview.starling.codes",
     "OPENAI_SIWC_ISSUER": "https://auth.openai.com",
     "GITHUB_API_URL": "https://api.github.com",
     "DEFAULT_INACTIVITY_TIMEOUT_MS": "600000",
@@ -62,8 +62,8 @@
     "staging": {
       "name": "starling-staging",
       "vars": {
-        "APP_ORIGIN": "https://starling-staging.crvouga.workers.dev",
-        "PREVIEW_DOMAIN": "preview-staging.starling.dev",
+        "APP_ORIGIN": "https://staging.starling.codes",
+        "PREVIEW_DOMAIN": "preview-staging.starling.codes",
         "OPENAI_SIWC_ISSUER": "https://auth.openai.com",
         "GITHUB_API_URL": "https://api.github.com",
         "DEFAULT_INACTIVITY_TIMEOUT_MS": "300000",

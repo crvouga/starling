@@ -8,6 +8,7 @@
     "node": ">=22.12"
   },
   "scripts": {
+    "Localhost": "node scripts/dev-server.ts",
     "dev": "node scripts/dev-server.ts",
     "dev:web": "vite --host 127.0.0.1 --port 5173",
     "dev:worker": "wrangler dev",

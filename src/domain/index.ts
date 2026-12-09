@@ -5,4 +5,6 @@ export * from "./sandbox.ts";
 export * from "./cost.ts";
 export * from "./security.ts";
 export * from "./project-config.ts";
+export * from "./intents.ts";
+export * from "./mentions.ts";
 export * from "./thread.ts";

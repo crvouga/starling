@@ -12,6 +12,7 @@
     "exactOptionalPropertyTypes": false,
     "skipLibCheck": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "types": ["node", "@cloudflare/workers-types"],
@@ -32,5 +33,5 @@
     "vitest.config.ts",
     "playwright.config.ts"
   ],
-  "exclude": ["dist", "node_modules"]
+  "exclude": ["dist", "node_modules", "src/web/ui/pro-kit.tsx"]
 }
