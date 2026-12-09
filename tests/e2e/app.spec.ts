@@ -13,7 +13,7 @@ async function signInViaBlockingModal(page: Page) {
   await expect(loginDialog).toBeVisible();
   await expect(loginDialog.getByRole("heading", { name: "Sign in to continue" })).toBeVisible();
   await expect(
-    loginDialog.getByText(/You must log in with GitHub to use Starling/i),
+    loginDialog.getByText(/GitHub is the only way to sign in to Starling/i),
   ).toBeVisible();
 
   // Pressing Escape MUST NOT dismiss the mandatory login gate
