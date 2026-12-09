@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ClerkProvider, Show, SignIn, UserButton, useAuth, useClerk } from "@clerk/react";
+import {
+  AuthenticateWithRedirectCallback,
+  ClerkProvider,
+  Show,
+  UserButton,
+  useAuth,
+  useClerk,
+} from "@clerk/react";
 import { Button, Drawer, Kbd, Modal, Spinner, Tooltip } from "@heroui/react";
 import { Bird, GitBranch, Lock, Moon, Search, Settings, ShieldAlert, Sun } from "lucide-react";
 import type { SnoozeRuleInput } from "../domain/lifecycle.ts";
@@ -186,47 +193,58 @@ function ResizeHandle(props: ResizeHandleProps) {
   );
 }
 
+const SSO_CALLBACK_PATH = "/sso-callback";
+
 /**
- * Clerk <SignIn> styling bound to Starling's theme tokens (HeroUI/theme.css CSS variables)
- * so it follows light/dark mode automatically. GitHub is rendered as an explicit
- * full-width "Continue with GitHub" button and placed first.
+ * GitHub is the only supported sign-in method: the button starts Clerk's GitHub OAuth
+ * flow directly (no email/password or other providers) and is styled with Starling's
+ * theme tokens so it follows light/dark mode.
  */
-const CLERK_SIGN_IN_APPEARANCE = {
-  layout: {
-    socialButtonsVariant: "blockButton",
-    socialButtonsPlacement: "top",
-    shimmer: false,
-  },
-  variables: {
-    colorPrimary: "var(--accent)",
-    colorBackground: "var(--surface)",
-    colorForeground: "var(--foreground)",
-    colorMutedForeground: "var(--muted)",
-    colorMuted: "var(--surface-secondary)",
-    colorInput: "var(--surface-secondary)",
-    colorInputForeground: "var(--foreground)",
-    colorNeutral: "var(--foreground)",
-    colorBorder: "var(--border)",
-    colorDanger: "var(--danger)",
-    borderRadius: "0.5rem",
-    fontFamily: "inherit",
-  },
-  elements: {
-    rootBox: "w-full",
-    cardBox: "w-full shadow-none border-0 bg-transparent",
-    card: "w-full shadow-none bg-transparent p-0",
-    header: "hidden",
-    footer: "hidden",
-    socialButtonsBlockButton: "border border-border bg-surface-secondary text-foreground",
-    socialButtonsBlockButtonText: "text-foreground",
-    dividerLine: "bg-border",
-    dividerText: "text-muted",
-    formFieldInput: "bg-surface-secondary text-foreground border-border",
-    formFieldLabel: "text-foreground",
-    identityPreviewText: "text-foreground",
-    footerActionText: "text-muted",
-  },
-} as const;
+function GitHubSignInButton() {
+  const clerk = useClerk();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const start = async () => {
+    const signIn = clerk.client?.signIn;
+    if (!signIn) {
+      setError("Sign-in is still loading. Try again in a moment.");
+      return;
+    }
+    setPending(true);
+    setError(null);
+    try {
+      await signIn.authenticateWithRedirect({
+        strategy: "oauth_github",
+        redirectUrl: SSO_CALLBACK_PATH,
+        redirectUrlComplete: "/",
+      });
+    } catch (err) {
+      setPending(false);
+      setError(err instanceof Error ? err.message : "Could not start GitHub sign-in.");
+    }
+  };
+
+  return (
+    <div className="flex w-full flex-col gap-2">
+      <Button
+        variant="primary"
+        fullWidth
+        isDisabled={pending}
+        onPress={() => void start()}
+        className="inline-flex items-center justify-center gap-2"
+      >
+        <GitBranch className="size-4 shrink-0" />
+        <span>{pending ? "Redirecting to GitHub…" : "Continue with GitHub"}</span>
+      </Button>
+      {error ? (
+        <p role="alert" className="text-xs text-danger">
+          {error}
+        </p>
+      ) : null}
+    </div>
+  );
+}
 
 /**
  * Mandatory blocking sign-in modal rendered over the gated Starling shell whenever
@@ -279,18 +297,13 @@ function LoginRequiredModal(props: {
                   </Modal.Heading>
                 </div>
                 <p className="text-xs leading-relaxed text-muted">
-                  You must log in with GitHub to use Starling. Signing in authorizes your GitHub
+                  GitHub is the only way to sign in to Starling. Signing in authorizes your GitHub
                   repositories and unlocks built-in Cloudflare Workers AI and cloud sandboxes.
                 </p>
               </Modal.Header>
               <Modal.Body className="flex flex-col items-center gap-3 pb-5">
                 {props.mode === "clerk" ? (
-                  <div className="flex w-full justify-center">
-                    <SignIn
-                      routing="hash"
-                      appearance={CLERK_SIGN_IN_APPEARANCE}
-                    />
-                  </div>
+                  <GitHubSignInButton />
                 ) : props.allowLocalDevLogin && props.onLocalLogin ? (
                   <Button
                     variant="primary"
@@ -306,8 +319,8 @@ function LoginRequiredModal(props: {
                   </Button>
                 ) : (
                   <div className="w-full rounded-lg border border-border bg-surface-secondary p-3 text-xs text-muted">
-                    Configure <code>CLERK_PUBLISHABLE_KEY</code> and{" "}
-                    <code>CLERK_SECRET_KEY</code> (with GitHub OAuth enabled in Clerk) to sign in.
+                    Configure <code>CLERK_PUBLISHABLE_KEY</code> and <code>CLERK_SECRET_KEY</code>{" "}
+                    (with GitHub OAuth enabled in Clerk) to sign in.
                   </div>
                 )}
               </Modal.Body>
@@ -365,12 +378,7 @@ export function App() {
   }
 
   // Localhost Dev/Emulator fallback (only when ALLOW_LOCAL_DEV_LOGIN=true and Clerk keys are unset)
-  return (
-    <LocalDevAuthShell
-      initialMe={bootstrap}
-      onMeChange={setBootstrap}
-    />
-  );
+  return <LocalDevAuthShell initialMe={bootstrap} onMeChange={setBootstrap} />;
 }
 
 function ClerkAuthenticatedShell(props: {
@@ -428,6 +436,18 @@ function ClerkAuthenticatedShell(props: {
     return (
       <div className="flex h-full items-center justify-center bg-background">
         <Spinner />
+      </div>
+    );
+  }
+
+  if (window.location.pathname === SSO_CALLBACK_PATH) {
+    return (
+      <div className="flex h-full items-center justify-center bg-background">
+        <Spinner />
+        <AuthenticateWithRedirectCallback
+          signInFallbackRedirectUrl="/"
+          signUpFallbackRedirectUrl="/"
+        />
       </div>
     );
   }
@@ -590,9 +610,11 @@ function StarlingWorkspace(props: {
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
   const [mobileResourcesOpen, setMobileResourcesOpen] = useState(false);
   const [activeDrag, setActiveDrag] = useState<"left" | "right" | null>(null);
-  const dragOriginRef = useRef<{ side: "left" | "right"; startX: number; startWidth: number } | null>(
-    null,
-  );
+  const dragOriginRef = useRef<{
+    side: "left" | "right";
+    startX: number;
+    startWidth: number;
+  } | null>(null);
 
   // Active thread read straight from local SQLite WASM (<1ms, zero network request!)
   const activeThread = useQuery(getThreadSnapshot, { threadId: selectedThreadId }, null);
@@ -618,7 +640,11 @@ function StarlingWorkspace(props: {
   useEffect(() => {
     if (selectedThreadId || userClearedSelectionRef.current) return;
     const first =
-      threads.attention[0] ?? threads.working[0] ?? threads.snoozed[0] ?? threads.settled[0] ?? null;
+      threads.attention[0] ??
+      threads.working[0] ??
+      threads.snoozed[0] ??
+      threads.settled[0] ??
+      null;
     if (first) setSelectedThreadId(first.id);
   }, [selectedThreadId, threads]);
 
@@ -889,9 +915,7 @@ function StarlingWorkspace(props: {
               size="sm"
               variant="ghost"
               isIconOnly
-              aria-label={
-                resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"
-              }
+              aria-label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
               onPress={handleToggleTheme}
               className="size-7 rounded-md text-muted hover:text-foreground"
             >
@@ -936,7 +960,12 @@ function StarlingWorkspace(props: {
                 `GitHub authorization missing scope(s): ${props.missingGitHubScopes?.join(", ")}.`}
             </span>
           </div>
-          <Button size="sm" variant="secondary" onPress={handleFullSignOut} className="h-6 px-2 text-[11px]">
+          <Button
+            size="sm"
+            variant="secondary"
+            onPress={handleFullSignOut}
+            className="h-6 px-2 text-[11px]"
+          >
             Re-authorize
           </Button>
         </div>
@@ -945,10 +974,7 @@ function StarlingWorkspace(props: {
       {/* Main 3-Pane IDE Surface: Threads | Thread | Resources */}
       <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
         {activeDrag !== null && (
-          <div
-            aria-hidden="true"
-            className="fixed inset-0 z-50 cursor-col-resize select-none"
-          />
+          <div aria-hidden="true" className="fixed inset-0 z-50 cursor-col-resize select-none" />
         )}
 
         {/* Pane 1: Threads (Desktop resizable column) */}
@@ -1015,7 +1041,11 @@ function StarlingWorkspace(props: {
           }}
           onResolveApproval={(approvalId, decision) => {
             if (!selectedThreadId) return;
-            void resolveApprovalMut.mutate({ threadId: selectedThreadId, approvalId, decision });
+            void resolveApprovalMut.mutate({
+              threadId: selectedThreadId,
+              approvalId,
+              decision,
+            });
           }}
           onSnooze={(rule: SnoozeRuleInput) => {
             if (!selectedThreadId) return;
@@ -1023,7 +1053,11 @@ function StarlingWorkspace(props: {
               threadId: selectedThreadId,
               rule:
                 rule.kind === "until_time"
-                  ? { kind: "until_time", wakeAtMs: rule.wakeAtMs, reason: rule.reason }
+                  ? {
+                      kind: "until_time",
+                      wakeAtMs: rule.wakeAtMs,
+                      reason: rule.reason,
+                    }
                   : {
                       kind: "until_event",
                       eventTypes: [...rule.eventTypes],
@@ -1080,11 +1114,18 @@ function StarlingWorkspace(props: {
                 onClose={() => setRightSidebarOpen(false)}
                 onToggleRole={(resourceId: string, role: ResourceRole) => {
                   if (!activeThread) return;
-                  void setRoleMut.mutate({ threadId: activeThread.id, resourceId, role });
+                  void setRoleMut.mutate({
+                    threadId: activeThread.id,
+                    resourceId,
+                    role,
+                  });
                 }}
                 onRemoveResource={(resourceId: string) => {
                   if (!activeThread) return;
-                  void removeResourceMut.mutate({ threadId: activeThread.id, resourceId });
+                  void removeResourceMut.mutate({
+                    threadId: activeThread.id,
+                    resourceId,
+                  });
                 }}
                 onSendIntent={(text) => {
                   void handleSendMessage("send", text);
@@ -1107,11 +1148,18 @@ function StarlingWorkspace(props: {
                     onClose={() => setMobileResourcesOpen(false)}
                     onToggleRole={(resourceId: string, role: ResourceRole) => {
                       if (!activeThread) return;
-                      void setRoleMut.mutate({ threadId: activeThread.id, resourceId, role });
+                      void setRoleMut.mutate({
+                        threadId: activeThread.id,
+                        resourceId,
+                        role,
+                      });
                     }}
                     onRemoveResource={(resourceId: string) => {
                       if (!activeThread) return;
-                      void removeResourceMut.mutate({ threadId: activeThread.id, resourceId });
+                      void removeResourceMut.mutate({
+                        threadId: activeThread.id,
+                        resourceId,
+                      });
                     }}
                     onSendIntent={(text) => {
                       setMobileResourcesOpen(false);
@@ -1148,7 +1196,11 @@ function StarlingWorkspace(props: {
             threadId: selectedThreadId,
             rule:
               rule.kind === "until_time"
-                ? { kind: "until_time", wakeAtMs: rule.wakeAtMs, reason: rule.reason }
+                ? {
+                    kind: "until_time",
+                    wakeAtMs: rule.wakeAtMs,
+                    reason: rule.reason,
+                  }
                 : {
                     kind: "until_event",
                     eventTypes: [...rule.eventTypes],
