@@ -175,7 +175,7 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
             href={href}
             target={href.startsWith("/") ? undefined : "_blank"}
             rel={href.startsWith("/") ? undefined : "noreferrer"}
-            className="text-accent underline decoration-accent/40 underline-offset-2 hover:decoration-accent transition-colors"
+            className="font-medium text-foreground underline decoration-foreground/30 underline-offset-2 transition-colors hover:decoration-foreground"
           >
             {renderInline(label, `${key}-l`)}
           </a>,
@@ -220,17 +220,17 @@ export function MarkdownView({ text, className }: MarkdownViewProps) {
   const blocks = parseBlocks(text);
 
   return (
-    <div className={`space-y-2.5 text-sm leading-relaxed text-foreground break-words ${className ?? ""}`}>
+    <div className={`space-y-3 text-base leading-relaxed text-foreground break-words md:space-y-2.5 md:text-sm ${className ?? ""}`}>
       {blocks.map((block, idx) => {
         const key = `b-${idx}`;
         switch (block.kind) {
           case "heading": {
             const headingClasses =
               block.level === 1
-                ? "text-base font-semibold tracking-tight text-foreground pt-1"
+                ? "text-lg font-semibold tracking-tight text-foreground pt-1 md:text-base"
                 : block.level === 2
-                  ? "text-sm font-semibold tracking-tight text-foreground pt-1"
-                  : "text-[13px] font-semibold text-foreground pt-0.5";
+                  ? "text-base font-semibold tracking-tight text-foreground pt-1 md:text-sm"
+                  : "text-base font-semibold text-foreground pt-0.5 md:text-[0.8125rem]";
             if (block.level === 1) {
               return (
                 <h1 key={key} className={headingClasses}>
@@ -259,7 +259,7 @@ export function MarkdownView({ text, className }: MarkdownViewProps) {
                 className="overflow-hidden rounded-lg border border-border bg-surface-secondary"
               >
                 {block.language && (
-                  <div className="border-b border-border/70 px-3 py-1 font-mono text-[11px] text-muted">
+                  <div className="border-b border-border/70 px-3 py-1 font-mono text-xs text-muted">
                     {block.language}
                   </div>
                 )}
@@ -271,7 +271,7 @@ export function MarkdownView({ text, className }: MarkdownViewProps) {
 
           case "ul":
             return (
-              <ul key={key} className="list-disc space-y-1 pl-5 text-sm text-foreground/95 marker:text-muted">
+              <ul key={key} className="list-disc space-y-1 pl-5 text-base text-foreground/95 md:text-sm marker:text-muted">
                 {block.items.map((item, itemIdx) => (
                   <li key={`${key}-${itemIdx}`} className="leading-relaxed">
                     {renderInline(item, `${key}-${itemIdx}`)}
@@ -282,7 +282,7 @@ export function MarkdownView({ text, className }: MarkdownViewProps) {
 
           case "ol":
             return (
-              <ol key={key} className="list-decimal space-y-1 pl-5 text-sm text-foreground/95 marker:text-muted">
+              <ol key={key} className="list-decimal space-y-1 pl-5 text-base text-foreground/95 md:text-sm marker:text-muted">
                 {block.items.map((item, itemIdx) => (
                   <li key={`${key}-${itemIdx}`} className="leading-relaxed">
                     {renderInline(item, `${key}-${itemIdx}`)}
@@ -295,7 +295,7 @@ export function MarkdownView({ text, className }: MarkdownViewProps) {
             return (
               <blockquote
                 key={key}
-                className="border-l-2 border-border pl-3 text-sm text-muted italic"
+                className="border-l-2 border-border pl-3 text-base text-muted italic md:text-sm"
               >
                 {renderLines(block.lines, key)}
               </blockquote>

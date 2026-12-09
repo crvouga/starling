@@ -8,7 +8,7 @@ import {
   useClerk,
 } from "@clerk/react";
 import { Button, Drawer, Kbd, Modal, Spinner, Tooltip } from "@heroui/react";
-import { Bird, GitBranch, Lock, Moon, Search, Settings, ShieldAlert, Sun } from "lucide-react";
+import { Bird, CircleAlert, GitBranch, Lock, Moon, Search, Settings, Sun } from "lucide-react";
 import type { SnoozeRuleInput } from "../domain/lifecycle.ts";
 import type { ResourceRole } from "../domain/resources.ts";
 import type { ThemeMode, UserPreferences } from "../domain/types.ts";
@@ -40,6 +40,7 @@ import { ResourcesPane } from "./components/ResourcesPane.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { ThreadPane } from "./components/ThreadPane.tsx";
 import { ThreadsPane } from "./components/ThreadsPane.tsx";
+import { IconButton } from "./ui/icons.tsx";
 
 const ENV_CLERK_PUBLISHABLE_KEY =
   (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined)?.trim() || null;
@@ -55,13 +56,13 @@ const EMPTY_THREADS: ThreadsBySectionResult = {
 const EMPTY_PROFILE_PARAMS = {} as Record<string, never>;
 const EMPTY_THREADS_PARAMS = {};
 
-const LEFT_DEFAULT_WIDTH = 268;
+const LEFT_DEFAULT_WIDTH = 288;
 const LEFT_MIN_WIDTH = 200;
 const LEFT_MAX_WIDTH = 440;
 const LEFT_STORAGE_KEY = "starling:left-sidebar-width";
 const LEFT_OPEN_STORAGE_KEY = "starling:left-sidebar-open";
 
-const RIGHT_DEFAULT_WIDTH = 268;
+const RIGHT_DEFAULT_WIDTH = 296;
 const RIGHT_MIN_WIDTH = 200;
 const RIGHT_MAX_WIDTH = 440;
 const RIGHT_STORAGE_KEY = "starling:right-sidebar-width";
@@ -228,17 +229,18 @@ function GitHubSignInButton() {
   return (
     <div className="flex w-full flex-col gap-2">
       <Button
+        size="lg"
         variant="primary"
         fullWidth
         isDisabled={pending}
         onPress={() => void start()}
-        className="inline-flex items-center justify-center gap-2"
+        className="btn-solid"
       >
-        <GitBranch className="size-4 shrink-0" />
+        <GitBranch />
         <span>{pending ? "Redirecting to GitHub…" : "Continue with GitHub"}</span>
       </Button>
       {error ? (
-        <p role="alert" className="text-xs text-danger">
+        <p role="alert" className="text-sm text-danger">
           {error}
         </p>
       ) : null}
@@ -262,16 +264,13 @@ function LoginRequiredModal(props: {
       {/* Muted non-interactive IDE shell behind the mandatory login modal */}
       <header
         aria-hidden="true"
-        className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-surface px-3 opacity-45 select-none pointer-events-none"
+        className="safe-top flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-4 opacity-45 select-none pointer-events-none md:h-12"
       >
-        <div className="flex items-center gap-1.5">
-          <Bird className="size-4 text-accent" />
-          <span className="text-[13px] font-semibold tracking-tight text-foreground">Starling</span>
+        <div className="flex items-center gap-2">
+          <Bird className="size-5 text-foreground" />
+          <span className="text-base font-semibold tracking-tight text-foreground">Starling</span>
         </div>
-        <span className="inline-flex items-center gap-1 text-xs text-muted">
-          <Lock className="size-3" />
-          <span>Sign in required</span>
-        </span>
+        <Lock className="size-4 text-muted" />
       </header>
       <div
         aria-hidden="true"
@@ -289,14 +288,14 @@ function LoginRequiredModal(props: {
               aria-label="Sign in required"
               className="w-full max-w-md border border-border bg-surface shadow-xl"
             >
-              <Modal.Header className="space-y-1.5">
-                <div className="flex items-center gap-2">
-                  <Bird className="size-5 text-accent" />
-                  <Modal.Heading className="text-base font-semibold">
+              <Modal.Header className="space-y-2">
+                <div className="flex items-center gap-2.5">
+                  <Bird className="size-6 text-foreground" />
+                  <Modal.Heading className="text-xl font-semibold md:text-lg">
                     Sign in to continue
                   </Modal.Heading>
                 </div>
-                <p className="text-xs leading-relaxed text-muted">
+                <p className="text-base leading-relaxed text-muted md:text-sm">
                   GitHub is the only way to sign in to Starling. Signing in authorizes your GitHub
                   repositories and unlocks built-in Cloudflare Workers AI and cloud sandboxes.
                 </p>
@@ -306,19 +305,20 @@ function LoginRequiredModal(props: {
                   <GitHubSignInButton />
                 ) : props.allowLocalDevLogin && props.onLocalLogin ? (
                   <Button
+                    size="lg"
                     variant="primary"
                     fullWidth
                     isDisabled={props.signingIn}
                     onPress={props.onLocalLogin}
-                    className="inline-flex items-center justify-center gap-2"
+                    className="btn-solid"
                   >
-                    <GitBranch className="size-4 shrink-0" />
+                    <GitBranch />
                     <span>
                       {props.signingIn ? "Signing in…" : "Continue in Localhost Dev Mode"}
                     </span>
                   </Button>
                 ) : (
-                  <div className="w-full rounded-lg border border-border bg-surface-secondary p-3 text-xs text-muted">
+                  <div className="w-full rounded-xl border border-border bg-surface-secondary p-3 text-sm text-muted">
                     Configure <code>CLERK_PUBLISHABLE_KEY</code> and <code>CLERK_SECRET_KEY</code>{" "}
                     (with GitHub OAuth enabled in Clerk) to sign in.
                   </div>
@@ -460,11 +460,14 @@ function ClerkAuthenticatedShell(props: {
       <Show when="signed-in">
         {meError && !loadingProfile ? (
           <div className="flex h-full flex-col items-center justify-center gap-4 bg-background p-6 text-center">
-            <p className="text-foreground">Starling could not load your workspace.</p>
-            <p className="max-w-md text-sm text-muted">{meError}</p>
+            <p className="text-lg text-foreground">Starling could not load your workspace.</p>
+            <p className="max-w-md text-base text-muted">{meError}</p>
             <div className="flex gap-2">
-              <Button onPress={() => setRetrySeq((n) => n + 1)}>Retry</Button>
+              <Button size="lg" variant="primary" className="btn-solid" onPress={() => setRetrySeq((n) => n + 1)}>
+                Retry
+              </Button>
               <Button
+                size="lg"
                 variant="secondary"
                 onPress={() => {
                   setAuthTokenProvider(null);
@@ -883,89 +886,69 @@ function StarlingWorkspace(props: {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Minimal Global Top Bar (h-11): Bird logo left; Command Palette + Theme + Settings + UserButton right */}
+      {/* Global top bar: brand left; palette, theme, settings, account right */}
       <header
         aria-label="Workspace"
-        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3 select-none"
+        className="safe-top flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface pr-2 pl-4 select-none md:h-12"
       >
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Bird className="size-4 shrink-0 text-accent" />
-          <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Bird className="size-6 shrink-0 text-foreground md:size-5" />
+          <span className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
             Starling
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            size="sm"
-            variant="secondary"
-            aria-label="Open command palette"
-            onPress={() => openCommandPalette("")}
-            className="inline-flex h-7 items-center gap-2 rounded-lg px-2.5 text-xs font-normal text-muted hover:text-foreground"
-          >
-            <Search className="size-3.5 shrink-0" />
-            <span className="hidden sm:inline">Search or run command…</span>
-            <Kbd className="text-[10px]">
-              <Kbd.Content>⌘K</Kbd.Content>
-            </Kbd>
-          </Button>
-
+        <div className="flex shrink-0 items-center">
           <Tooltip>
             <Button
-              size="sm"
+              size="lg"
               variant="ghost"
-              isIconOnly
-              aria-label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-              onPress={handleToggleTheme}
-              className="size-7 rounded-md text-muted hover:text-foreground"
+              aria-label="Open command palette"
+              onPress={() => openCommandPalette("")}
+              className="gap-2 rounded-xl px-3 text-muted hover:text-foreground max-md:size-11 max-md:min-w-0 max-md:px-0"
             >
-              {resolvedTheme === "dark" ? (
-                <Sun className="size-3.5" />
-              ) : (
-                <Moon className="size-3.5" />
-              )}
+              <Search />
+              <Kbd className="hidden text-xs md:inline-flex">
+                <Kbd.Content>⌘K</Kbd.Content>
+              </Kbd>
             </Button>
-            <Tooltip.Content>
-              {resolvedTheme === "dark" ? "Light mode" : "Dark mode"}
-            </Tooltip.Content>
+            <Tooltip.Content>Search or run command (⌘K)</Tooltip.Content>
           </Tooltip>
 
-          <Tooltip>
-            <Button
-              size="sm"
-              variant="ghost"
-              isIconOnly
-              aria-label="Settings and usage"
-              onPress={() => setSettingsOpen(true)}
-              className="size-7 rounded-md text-muted hover:text-foreground"
-            >
-              <Settings className="size-3.5" />
-            </Button>
-            <Tooltip.Content>Settings (⌘,)</Tooltip.Content>
-          </Tooltip>
+          <IconButton
+            label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            tooltip={resolvedTheme === "dark" ? "Light mode" : "Dark mode"}
+            icon={resolvedTheme === "dark" ? Sun : Moon}
+            onPress={handleToggleTheme}
+          />
+
+          <IconButton
+            label="Settings and usage"
+            tooltip="Settings (⌘,)"
+            icon={Settings}
+            onPress={() => setSettingsOpen(true)}
+          />
 
           {props.renderAccountControl && (
-            <div className="ml-0.5 flex items-center">{props.renderAccountControl()}</div>
+            <div className="ml-1 flex items-center">{props.renderAccountControl()}</div>
           )}
         </div>
       </header>
 
-      {/* Graceful notice if GitHub OAuth authorization was revoked, expired, or missing scopes */}
+      {/* GitHub authorization revoked, expired, or missing scopes — needs the user */}
       {(effectiveGitHubError || (props.missingGitHubScopes?.length ?? 0) > 0) && (
-        <div className="flex items-center justify-between gap-2 border-b border-warning/30 bg-warning-soft/30 px-3 py-1.5 text-xs text-foreground">
-          <div className="flex min-w-0 items-center gap-2">
-            <ShieldAlert className="size-3.5 shrink-0 text-warning" />
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 border-b border-warning/30 bg-warning-soft/30 py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <CircleAlert aria-hidden="true" className="size-4 shrink-0 text-warning" />
             <span className="truncate">
               {effectiveGitHubError ??
                 `GitHub authorization missing scope(s): ${props.missingGitHubScopes?.join(", ")}.`}
             </span>
           </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            onPress={handleFullSignOut}
-            className="h-6 px-2 text-[11px]"
-          >
+          <Button size="lg" variant="secondary" onPress={handleFullSignOut} className="shrink-0">
             Re-authorize
           </Button>
         </div>
@@ -1013,7 +996,7 @@ function StarlingWorkspace(props: {
           <Drawer isOpen={mobileThreadsOpen} onOpenChange={setMobileThreadsOpen}>
             <Drawer.Backdrop>
               <Drawer.Content placement="left">
-                <Drawer.Dialog className="h-full w-[85vw] max-w-80 rounded-none p-0">
+                <Drawer.Dialog className="h-full w-[88vw] max-w-96 rounded-none p-0">
                   <ThreadsPane
                     threads={threads}
                     selectedThreadId={selectedThreadId}
@@ -1142,7 +1125,7 @@ function StarlingWorkspace(props: {
           <Drawer isOpen={mobileResourcesOpen} onOpenChange={setMobileResourcesOpen}>
             <Drawer.Backdrop>
               <Drawer.Content placement="right">
-                <Drawer.Dialog className="h-full w-[85vw] max-w-80 rounded-none p-0">
+                <Drawer.Dialog className="h-full w-[88vw] max-w-96 rounded-none p-0">
                   <ResourcesPane
                     thread={activeThread}
                     onClose={() => setMobileResourcesOpen(false)}

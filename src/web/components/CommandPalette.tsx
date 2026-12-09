@@ -1,13 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Chip, Kbd, Modal, ScrollShadow } from "@heroui/react";
 import {
-  CheckCheck,
-  CheckCircle2,
-  CircleDot,
-  Clock,
-  Command,
+  AlarmClock,
+  AlarmClockOff,
+  ChevronDown,
+  CircleCheck,
   Layers,
-  Loader2,
   Moon,
   PanelLeft,
   RotateCcw,
@@ -26,7 +24,7 @@ import {
 } from "../../domain/resources.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
-import { ResourceTypeIcon } from "./ThreadPane.tsx";
+import { IconButton, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
 
 interface CommandPaletteProps {
   readonly isOpen: boolean;
@@ -64,8 +62,8 @@ interface PaletteItem {
   readonly group: "Threads" | "Resources" | "Actions";
   readonly title: string;
   readonly subtitle?: string;
-  readonly badge?: string;
-  readonly badgeTone?: "attention" | "neutral";
+  readonly attention?: boolean;
+  readonly trailing?: ReactNode;
   readonly shortcut?: string;
   readonly keywords: string;
   readonly icon: ReactNode;
@@ -117,31 +115,7 @@ function matchesTerms(haystack: string, terms: string): boolean {
   return terms.split(/\s+/).every((part) => lower.includes(part));
 }
 
-function sectionDisplayLabel(section: ThreadSection): string {
-  switch (section) {
-    case "attention":
-      return "Attention";
-    case "working":
-      return "Working";
-    case "snoozed":
-      return "Snoozed";
-    case "settled":
-      return "Settled";
-  }
-}
-
-function ThreadPaletteIcon({ section }: { section: ThreadSection }) {
-  switch (section) {
-    case "attention":
-      return <CircleDot className="size-3.5 shrink-0 text-accent" />;
-    case "working":
-      return <Loader2 className="size-3.5 shrink-0 text-muted" />;
-    case "snoozed":
-      return <Clock className="size-3.5 shrink-0 text-muted" />;
-    case "settled":
-      return <CheckCircle2 className="size-3.5 shrink-0 text-muted" />;
-  }
-}
+const ICON = "size-5 shrink-0 text-muted md:size-4";
 
 export function CommandPalette(props: CommandPaletteProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -192,10 +166,9 @@ export function CommandPalette(props: CommandPaletteProps) {
               thread.resourceBadges.length > 0
                 ? `${thread.statusLabel} · ${thread.resourceBadges[0]}`
                 : thread.statusLabel,
-            badge: sectionDisplayLabel(bucket.section),
-            badgeTone: bucket.section === "attention" ? "attention" : "neutral",
+            attention: bucket.section === "attention",
             keywords: hay,
-            icon: <ThreadPaletteIcon section={bucket.section} />,
+            icon: <SectionIcon section={bucket.section} className="size-5 md:size-4" />,
             onSelect: () => props.onSelectThread(thread.id),
           });
         }
@@ -212,10 +185,9 @@ export function CommandPalette(props: CommandPaletteProps) {
           group: "Resources",
           title: res.displayName,
           subtitle: res.subtitle,
-          badge: res.state,
-          badgeTone: "neutral",
+          trailing: <ResourceStateGlyph resource={res} />,
           keywords: hay,
-          icon: <ResourceTypeIcon type={res.type} />,
+          icon: <ResourceTypeIcon type={res.type} className="size-5 md:size-4" />,
           onSelect: () => {
             window.open(
               resolveResourceDestinationUrl(res, activeThreadId),
@@ -236,7 +208,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           subtitle: "Start a fresh conversation",
           shortcut: "⌘⇧N",
           keywords: "new create start thread",
-          icon: <SquarePen className="size-3.5 shrink-0 text-muted" />,
+          icon: <SquarePen className={ICON} />,
           onSelect: props.onCreateThread,
         },
         ...(props.activeThread && props.activeThread.lifecycle.section === "snoozed"
@@ -247,7 +219,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 title: "Wake thread",
                 subtitle: "Move thread back out of Snoozed",
                 keywords: "wake unsnooze resume thread",
-                icon: <Clock className="size-3.5 shrink-0 text-muted" />,
+                icon: <AlarmClockOff className={ICON} />,
                 onSelect: props.onUnsnooze,
               },
             ]
@@ -260,7 +232,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 title: "Snooze 1 hour",
                 subtitle: "Defer current thread for 1 hour",
                 keywords: "snooze 1h hour defer later",
-                icon: <Clock className="size-3.5 shrink-0 text-muted" />,
+                icon: <AlarmClock className={ICON} />,
                 onSelect: () =>
                   props.onSnooze({
                     kind: "until_time",
@@ -274,7 +246,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 title: "Snooze until CI",
                 subtitle: "Wake automatically when CI checks complete or fail",
                 keywords: "snooze ci checks workflow wait",
-                icon: <Clock className="size-3.5 shrink-0 text-muted" />,
+                icon: <AlarmClock className={ICON} />,
                 onSelect: () =>
                   props.onSnooze({
                     kind: "until_event",
@@ -288,7 +260,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 title: "Settle thread",
                 subtitle: "Mark active thread as settled",
                 keywords: "settle done complete archive close thread",
-                icon: <CheckCheck className="size-3.5 shrink-0 text-muted" />,
+                icon: <CircleCheck className={ICON} />,
                 onSelect: props.onSettle,
               },
             ]
@@ -301,7 +273,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 title: "Reopen thread",
                 subtitle: "Reactivate this settled thread",
                 keywords: "reopen reactivate resume settled thread",
-                icon: <RotateCcw className="size-3.5 shrink-0 text-muted" />,
+                icon: <RotateCcw className={ICON} />,
                 onSelect: props.onReactivate,
               },
             ]
@@ -313,7 +285,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           subtitle: "Show or hide the left Threads sidebar",
           shortcut: "⌘B",
           keywords: "toggle sidebar threads left panel collapse expand",
-          icon: <PanelLeft className="size-3.5 shrink-0 text-muted" />,
+          icon: <PanelLeft className={ICON} />,
           onSelect: props.onToggleThreadsSidebar,
         },
         {
@@ -323,7 +295,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           subtitle: "Show or hide the right Resources pane",
           shortcut: "⌘.",
           keywords: "toggle resources right pane panel",
-          icon: <Layers className="size-3.5 shrink-0 text-muted" />,
+          icon: <Layers className={ICON} />,
           onSelect: props.onToggleResourcesPane,
         },
         {
@@ -334,9 +306,9 @@ export function CommandPalette(props: CommandPaletteProps) {
           keywords: "theme light dark appearance mode color",
           icon:
             props.resolvedTheme === "dark" ? (
-              <Sun className="size-3.5 shrink-0 text-muted" />
+              <Sun className={ICON} />
             ) : (
-              <Moon className="size-3.5 shrink-0 text-muted" />
+              <Moon className={ICON} />
             ),
           onSelect: props.onToggleTheme,
         },
@@ -347,7 +319,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           subtitle: "Connections, preferences, and usage limits",
           shortcut: "⌘,",
           keywords: "settings preferences usage limits workers ai github",
-          icon: <Settings className="size-3.5 shrink-0 text-muted" />,
+          icon: <Settings className={ICON} />,
           onSelect: props.onOpenSettings,
         },
         ...INTENT_ACTIONS.map((intent) => ({
@@ -356,7 +328,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           title: intent.label,
           subtitle: "Send agent instruction into thread",
           keywords: `${intent.label} ${intent.keywords} agent intent`,
-          icon: <Terminal className="size-3.5 shrink-0 text-muted" />,
+          icon: <Terminal className={ICON} />,
           onSelect: () => {
             const composed = composeIntentInstruction({ intentId: intent.id });
             props.onSendIntent(composed.text);
@@ -439,20 +411,23 @@ export function CommandPalette(props: CommandPaletteProps) {
   return (
     <Modal isOpen={props.isOpen} onOpenChange={props.onOpenChange}>
       <Modal.Backdrop>
-        <Modal.Container placement="top" className="pt-[10vh]">
+        <Modal.Container
+          placement="top"
+          className="pt-[max(0.75rem,env(safe-area-inset-top))] md:pt-[10vh]"
+        >
           <Modal.Dialog
             aria-label="Command palette"
-            className="w-full max-w-xl overflow-hidden rounded-2xl border border-border bg-surface p-0 shadow-lg"
+            className="w-full max-w-xl overflow-hidden rounded-3xl border border-border bg-surface p-0 shadow-lg md:rounded-2xl"
           >
-            {/* Search Input Bar */}
-            <div className="flex items-center gap-2.5 border-b border-border/80 px-3.5 py-2.5">
-              <Search className="size-4 shrink-0 text-muted" />
+            {/* Search */}
+            <div className="flex items-center gap-2 border-b border-border/80 pr-2 pl-4 md:pr-3.5">
+              <Search aria-hidden="true" className="size-5 shrink-0 text-muted" />
               <input
                 ref={inputRef}
                 type="text"
                 autoFocus
                 aria-label="Command palette search"
-                placeholder="Search or run command… (try is:thread, is:resource, is:action)"
+                placeholder="Search or run command"
                 value={props.query}
                 onChange={(e) => props.onQueryChange(e.target.value)}
                 onKeyDown={(e) => {
@@ -474,15 +449,22 @@ export function CommandPalette(props: CommandPaletteProps) {
                     props.onOpenChange(false);
                   }
                 }}
-                className="w-full min-w-0 border-0 bg-transparent text-sm text-foreground placeholder:text-muted/80 outline-none"
+                className="h-14 w-full min-w-0 border-0 bg-transparent text-base text-foreground outline-none placeholder:text-muted md:h-12"
               />
-              <Kbd className="shrink-0 text-[10px]">
+              <Kbd className="hidden shrink-0 text-xs md:inline-flex">
                 <Kbd.Content>Esc</Kbd.Content>
               </Kbd>
+              <span className="md:hidden">
+                <IconButton
+                  label="Close command palette"
+                  icon={ChevronDown}
+                  onPress={() => props.onOpenChange(false)}
+                />
+              </span>
             </div>
 
-            {/* Discoverable Keyword Filter Chips */}
-            <div className="flex items-center gap-1 overflow-x-auto border-b border-border/60 bg-background/50 px-3 py-1.5">
+            {/* Scope filters */}
+            <div className="flex items-center gap-1.5 overflow-x-auto border-b border-border/60 px-3 py-2">
               {FILTER_CHIPS.map((chip) => {
                 const active = props.query
                   .trimStart()
@@ -494,7 +476,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                     size="sm"
                     variant={active ? "secondary" : "ghost"}
                     onPress={() => applyFilterChip(chip.prefix)}
-                    className="h-6 shrink-0 rounded-md px-2 font-mono text-[11px]"
+                    className="h-9 shrink-0 rounded-lg px-3 font-mono text-sm md:h-7 md:px-2.5 md:text-xs"
                   >
                     {chip.label}
                   </Button>
@@ -502,25 +484,21 @@ export function CommandPalette(props: CommandPaletteProps) {
               })}
             </div>
 
-            {/* Results List */}
+            {/* Results */}
             <ScrollShadow
               role="listbox"
               aria-label="Command palette results"
-              className="max-h-80 overflow-y-auto p-1.5"
+              className="max-h-[55dvh] overflow-y-auto p-2 md:max-h-96"
             >
               {flatOrdered.length === 0 ? (
-                <div className="flex flex-col items-center justify-center py-10 text-center">
-                  <Sparkles className="size-4 text-muted/60" />
-                  <p className="mt-2 text-xs font-medium text-foreground">No matching results</p>
-                  <p className="mt-0.5 text-[11px] text-muted">
-                    Try clearing a filter or switching between <code>is:thread</code>,{" "}
-                    <code>is:resource</code>, and <code>is:action</code>.
-                  </p>
+                <div className="flex flex-col items-center justify-center py-12 text-center">
+                  <Sparkles aria-hidden="true" className="size-5 text-muted" />
+                  <p className="mt-3 text-base font-medium text-foreground md:text-sm">No results</p>
                 </div>
               ) : (
                 grouped.map((section) => (
-                  <div key={section.group} className="mb-1.5 last:mb-0">
-                    <div className="px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-muted">
+                  <div key={section.group} className="mb-2 last:mb-0">
+                    <div className="px-3 py-1.5 text-xs font-medium tracking-wide text-muted uppercase">
                       {section.group}
                     </div>
                     <div className="space-y-0.5">
@@ -537,39 +515,40 @@ export function CommandPalette(props: CommandPaletteProps) {
                             aria-selected={isActive}
                             onMouseEnter={() => setActiveIndex(flatIndex)}
                             onClick={() => runItem(item)}
-                            className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                            className={`flex min-h-14 w-full items-center justify-between gap-3 rounded-xl px-3 py-2 text-left transition-colors md:min-h-11 md:py-1.5 ${
                               isActive
                                 ? "bg-default text-foreground"
-                                : "text-foreground/90 hover:bg-default/50"
+                                : "text-foreground/90 hover:bg-default/60"
                             }`}
                           >
-                            <div className="flex min-w-0 items-center gap-2.5">
+                            <div className="flex min-w-0 items-center gap-3">
                               {item.icon}
                               <div className="min-w-0">
-                                <div className="truncate text-xs font-medium text-foreground">
+                                <div className="truncate text-base font-medium text-foreground md:text-sm">
                                   {item.title}
                                 </div>
                                 {item.subtitle && (
-                                  <div className="truncate text-[11px] text-muted">
+                                  <div className="truncate text-sm text-muted md:text-xs">
                                     {item.subtitle}
                                   </div>
                                 )}
                               </div>
                             </div>
 
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {item.badge && (
+                            <div className="flex shrink-0 items-center gap-2">
+                              {item.attention && (
                                 <Chip
                                   size="sm"
                                   variant="soft"
-                                  color={item.badgeTone === "attention" ? "accent" : "default"}
-                                  className="h-5 px-1.5 text-[10px] font-medium"
+                                  color="accent"
+                                  className="h-6 px-2 text-xs font-medium"
                                 >
-                                  {item.badge}
+                                  Attention
                                 </Chip>
                               )}
+                              {item.trailing}
                               {item.shortcut && (
-                                <Kbd className="text-[10px]">
+                                <Kbd className="hidden text-xs md:inline-flex">
                                   <Kbd.Content>{item.shortcut}</Kbd.Content>
                                 </Kbd>
                               )}
@@ -583,26 +562,21 @@ export function CommandPalette(props: CommandPaletteProps) {
               )}
             </ScrollShadow>
 
-            {/* Minimal Keyboard Legend Footer */}
-            <div className="flex items-center justify-between border-t border-border/70 bg-background/60 px-3.5 py-1.5 text-[11px] text-muted">
-              <div className="flex items-center gap-3">
-                <span className="inline-flex items-center gap-1">
-                  <Kbd className="text-[10px]">
-                    <Kbd.Content>↑↓</Kbd.Content>
-                  </Kbd>
-                  <span>Navigate</span>
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <Kbd className="text-[10px]">
-                    <Kbd.Content>↵</Kbd.Content>
-                  </Kbd>
-                  <span>Select</span>
-                </span>
-              </div>
-              <span className="inline-flex items-center gap-1">
-                <Command className="size-3" />
-                <span>P threads · K palette</span>
+            {/* Keyboard legend (desktop only) */}
+            <div className="hidden items-center gap-4 border-t border-border/70 px-4 py-2 text-xs text-muted md:flex">
+              <span className="inline-flex items-center gap-1.5">
+                <Kbd className="text-xs">
+                  <Kbd.Content>↑↓</Kbd.Content>
+                </Kbd>
+                <span>Navigate</span>
               </span>
+              <span className="inline-flex items-center gap-1.5">
+                <Kbd className="text-xs">
+                  <Kbd.Content>↵</Kbd.Content>
+                </Kbd>
+                <span>Select</span>
+              </span>
+              <span className="ml-auto">⌘P threads · ⌘K palette</span>
             </div>
           </Modal.Dialog>
         </Modal.Container>
