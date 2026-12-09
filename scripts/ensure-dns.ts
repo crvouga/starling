@@ -7,10 +7,14 @@
  *  2. Ensures proxied placeholder records (`AAAA 100::`) exist for the control-plane host
  *     and the isolated preview wildcard, replacing stale A/AAAA/CNAME records on those names
  *     (e.g. registrar parking pages).
- *  3. Fails loudly, printing the exact nameservers to set at the registrar, while the zone is
+ *  3. For production, creates the DNS-only CNAME records Clerk requires for its production
+ *     domain (frontend API, accounts portal, email, DKIM), read from Clerk's Backend API.
+ *     Non-fatal: a failure only warns, since the Clerk dashboard shows the same records.
+ *  4. Fails loudly, printing the exact nameservers to set at the registrar, while the zone is
  *     not yet active (i.e. the registrar still delegates to someone else).
  *
- * Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, TARGET_ENV (production|staging).
+ * Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, TARGET_ENV (production|staging),
+ * optional CLERK_SECRET_KEY (sk_live_… enables the Clerk CNAME step).
  * Token needs: Zone:Read, DNS:Edit (and Zone:Edit only if the zone must be created).
  */
 
@@ -107,10 +111,71 @@ async function ensureRecord(zone: Zone, name: string): Promise<void> {
   console.log(`created: ${name} AAAA ${PLACEHOLDER_IPV6} (proxied)`);
 }
 
+interface ClerkCnameTarget {
+  readonly host: string;
+  readonly value: string;
+}
+
+/** Clerk production domains require unproxied CNAMEs (proxying breaks cert issuance + email). */
+async function ensureClerkRecords(zone: Zone): Promise<void> {
+  const clerkKey = process.env.CLERK_SECRET_KEY ?? "";
+  if (targetEnv !== "production" || !clerkKey.startsWith("sk_live_")) {
+    console.log("skip: Clerk DNS records (needs production target and an sk_live_ CLERK_SECRET_KEY)");
+    return;
+  }
+  try {
+    const res = await fetch("https://api.clerk.com/v1/domains", {
+      headers: { authorization: `Bearer ${clerkKey}` },
+    });
+    if (!res.ok) throw new Error(`Clerk API responded ${res.status}`);
+    const body = (await res.json()) as {
+      data?: { name?: string; cname_targets?: ClerkCnameTarget[] | null }[];
+    };
+    const targets = (body.data ?? [])
+      .filter((d) => !d.name || d.name === ZONE_NAME)
+      .flatMap((d) => d.cname_targets ?? []);
+    if (targets.length === 0) {
+      console.warn("::warning::Clerk returned no CNAME targets; add the records from the Clerk dashboard.");
+      return;
+    }
+    for (const t of targets) {
+      const name = t.host.endsWith(`.${ZONE_NAME}`) || t.host === ZONE_NAME ? t.host : `${t.host}.${ZONE_NAME}`;
+      const value = t.value.replace(/\.$/, "");
+      const existing = await cf<DnsRecord[]>(
+        "GET",
+        `/zones/${zone.id}/dns_records?name=${encodeURIComponent(name)}&per_page=100`,
+      );
+      const conflicting = existing.filter((r) => ["A", "AAAA", "CNAME"].includes(r.type));
+      const ok = conflicting.find((r) => r.type === "CNAME" && r.content === value && r.proxied !== true);
+      for (const r of conflicting) {
+        if (r === ok) continue;
+        console.log(`Removing stale ${r.type} ${r.name} -> ${r.content}`);
+        await cf("DELETE", `/zones/${zone.id}/dns_records/${r.id}`);
+      }
+      if (ok) {
+        console.log(`ok: ${name} CNAME ${value}`);
+        continue;
+      }
+      await cf("POST", `/zones/${zone.id}/dns_records`, {
+        type: "CNAME",
+        name,
+        content: value,
+        proxied: false,
+        ttl: 1,
+        comment: "Managed by scripts/ensure-dns.ts; required by Clerk production instance.",
+      });
+      console.log(`created: ${name} CNAME ${value} (DNS only)`);
+    }
+  } catch (err) {
+    console.warn(`::warning::Could not sync Clerk DNS records: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 const zone = await findOrCreateZone();
 console.log(`Zone ${zone.name} (${zone.id}) status: ${zone.status}`);
 
 for (const name of hostnames) await ensureRecord(zone, name);
+await ensureClerkRecords(zone);
 
 let delegated: string[] = [];
 try {
