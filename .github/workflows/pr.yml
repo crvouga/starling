@@ -13,7 +13,8 @@ concurrency:
   group: pr-verify-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Three independent jobs run in parallel; no deploy secrets are used (HEROUI_AUTH_TOKEN is optional).
+# Three independent jobs run in parallel; `verify` is the single required status check that gates them.
+# No deploy secrets are used (HEROUI_AUTH_TOKEN is optional).
 jobs:
   typecheck:
     runs-on: ubuntu-latest
@@ -57,3 +58,19 @@ jobs:
         env:
           HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npm run build
+
+  # The branch ruleset requires a check named "verify". It passes only when every job above passed.
+  verify:
+    needs: [typecheck, test, build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require typecheck, test and build
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "job results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = "success" ] || { echo "::error::a required job did not succeed ($r)"; exit 1; }
+          done
