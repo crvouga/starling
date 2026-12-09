@@ -12,10 +12,10 @@ import {
 } from "lucide-react";
 import type { ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSummary } from "../../domain/thread.ts";
-import type { ThreadListResponse } from "../api.ts";
+import type { ThreadsBySectionResult } from "../../sync/queries.ts";
 
 interface ThreadsPaneProps {
-  readonly threads: ThreadListResponse;
+  readonly threads: ThreadsBySectionResult;
   readonly selectedThreadId: string | null;
   readonly onSelectThread: (threadId: string) => void;
   readonly onCreateThread: () => void;

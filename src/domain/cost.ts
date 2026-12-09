@@ -1,7 +1,10 @@
+import { WORKERS_AI_DEFAULT_MODEL_SPEC } from "./ai-config.ts";
+
 /**
- * Current 2026 Cloudflare published list pricing constants.
+ * Current 2026 Cloudflare published list pricing constants (Workers, Durable Objects,
+ * Containers/Sandboxes, R2, and Workers AI).
  * All computed figures are explicitly tagged as estimates (`source: "estimate"`)
- * and must be distinguished from authoritative Cloudflare billing API invoices.
+ * and must be distinguished from authoritative Cloudflare billing invoices.
  */
 export const CLOUDFLARE_PRICING_2026 = {
   effectiveDate: "2026-12",
@@ -10,6 +13,11 @@ export const CLOUDFLARE_PRICING_2026 = {
   workersRequestsPerMillionUsd: 0.3,
   workersCpuMsIncludedMonthly: 30_000_000,
   workersCpuMsPerMillionUsd: 0.02,
+  workersAiFreeNeuronsPerDay: 10_000,
+  workersAiPerThousandNeuronsUsd: 0.011,
+  workersAiDefaultInputPerMillionUsd: WORKERS_AI_DEFAULT_MODEL_SPEC.inputUsdPerMillion,
+  workersAiDefaultCachedInputPerMillionUsd: WORKERS_AI_DEFAULT_MODEL_SPEC.cachedInputUsdPerMillion,
+  workersAiDefaultOutputPerMillionUsd: WORKERS_AI_DEFAULT_MODEL_SPEC.outputUsdPerMillion,
   doRequestsIncludedMonthly: 1_000_000,
   doRequestsPerMillionUsd: 0.15,
   doDurationGbSecIncludedMonthly: 400_000,
@@ -26,7 +34,7 @@ export const CLOUDFLARE_PRICING_2026 = {
   containerMemoryPerGiBSecUsd: 0.0000025,
   containerDiskGbSecIncludedMonthly: 200 * 3600,
   containerDiskPerGbSecUsd: 0.00000007,
-  r2StoragePerGbMonthUsd: 0.015, // Note: Cloudflare announced 2027 adjustment to $0.0185/GB-mo.
+  r2StoragePerGbMonthUsd: 0.015, // Cloudflare announced 2027 adjustment to $0.0185/GB-mo.
   r2ClassAPerMillionUsd: 4.5,
   r2ClassBPerMillionUsd: 0.36,
   r2EgressPerGbUsd: 0,
@@ -60,6 +68,7 @@ export interface UsageCounters {
   readonly r2ClassAOps: number;
   readonly r2ClassBOps: number;
   readonly agentInputTokens: number;
+  readonly agentCachedInputTokens: number;
   readonly agentOutputTokens: number;
 }
 
@@ -67,6 +76,7 @@ export interface CostBreakdown {
   readonly source: "estimate";
   readonly disclaimer: string;
   readonly periodKey: string;
+  readonly workersAiInferenceUsd: number;
   readonly sandboxComputeUsd: number;
   readonly durableObjectsUsd: number;
   readonly r2StorageAndOpsUsd: number;
@@ -92,6 +102,7 @@ export function createEmptyUsageCounters(periodKey: string): UsageCounters {
     r2ClassAOps: 0,
     r2ClassBOps: 0,
     agentInputTokens: 0,
+    agentCachedInputTokens: 0,
     agentOutputTokens: 0,
   };
 }
@@ -111,6 +122,22 @@ export function addSandboxUsage(
   };
 }
 
+export function estimateWorkersAiInferenceUsd(params: {
+  inputTokens: number;
+  cachedInputTokens?: number;
+  outputTokens: number;
+}): number {
+  const p = CLOUDFLARE_PRICING_2026;
+  const cached = Math.min(Math.max(0, params.cachedInputTokens ?? 0), Math.max(0, params.inputTokens));
+  const uncachedInput = Math.max(0, params.inputTokens - cached);
+  const output = Math.max(0, params.outputTokens);
+  return (
+    (uncachedInput / 1_000_000) * p.workersAiDefaultInputPerMillionUsd +
+    (cached / 1_000_000) * p.workersAiDefaultCachedInputPerMillionUsd +
+    (output / 1_000_000) * p.workersAiDefaultOutputPerMillionUsd
+  );
+}
+
 export function estimateMonthlyCost(
   counters: UsageCounters,
   profile: ContainerProfile = CONTAINER_PROFILES.basic,
@@ -119,6 +146,12 @@ export function estimateMonthlyCost(
   const p = CLOUDFLARE_PRICING_2026;
   const billable = (used: number, included: number) =>
     includePlatformFreeAllowances ? Math.max(0, used - included) : used;
+
+  const workersAiInferenceUsd = estimateWorkersAiInferenceUsd({
+    inputTokens: counters.agentInputTokens,
+    cachedInputTokens: counters.agentCachedInputTokens,
+    outputTokens: counters.agentOutputTokens,
+  });
 
   const sandboxComputeUsd =
     billable(counters.sandboxActiveVCpuSeconds, p.containerActiveVCpuSecIncludedMonthly) *
@@ -155,13 +188,18 @@ export function estimateMonthlyCost(
       profile.diskGb * p.containerDiskPerGbSecUsd);
 
   const totalVariableUsd =
-    sandboxComputeUsd + durableObjectsUsd + r2StorageAndOpsUsd + workersComputeUsd;
+    workersAiInferenceUsd +
+    sandboxComputeUsd +
+    durableObjectsUsd +
+    r2StorageAndOpsUsd +
+    workersComputeUsd;
 
   return {
     source: "estimate",
     disclaimer:
-      "Estimated from tracked usage counters and 2026 Cloudflare published list prices; excludes base $5/mo Workers Paid subscription and does not replace authoritative Cloudflare billing invoices.",
+      "Estimated from tracked Workers AI token/prefix-cache counters and Cloudflare sandbox/DO/R2 counters at 2026 published list prices; excludes base $5/mo Workers Paid subscription and does not replace authoritative Cloudflare billing invoices.",
     periodKey: counters.periodKey,
+    workersAiInferenceUsd: roundUsd(workersAiInferenceUsd),
     sandboxComputeUsd: roundUsd(sandboxComputeUsd),
     durableObjectsUsd: roundUsd(durableObjectsUsd),
     r2StorageAndOpsUsd: roundUsd(r2StorageAndOpsUsd),
@@ -176,7 +214,11 @@ export type QuotaDecision =
   | { readonly allowed: true }
   | {
       readonly allowed: false;
-      readonly code: "CONCURRENCY_LIMIT_REACHED" | "MONTHLY_BUDGET_EXCEEDED";
+      readonly code:
+        | "CONCURRENCY_LIMIT_REACHED"
+        | "MONTHLY_BUDGET_EXCEEDED"
+        | "RUN_TOKEN_BUDGET_EXCEEDED"
+        | "MAX_STEPS_EXCEEDED";
       readonly message: string;
     };
 
@@ -203,31 +245,40 @@ export function checkComputeQuota(params: {
   return { allowed: true };
 }
 
-export type SubscriptionExhaustionDecision =
-  | { readonly action: "pause_and_notify"; readonly reason: string }
-  | { readonly action: "allow_inference" };
-
 /**
- * Hard product invariant (Section 15):
- * Never silently incur paid API inference charges when a ChatGPT subscription allowance is exhausted.
+ * Enforced strictly outside the Workers AI agent loop before EVERY inference step
+ * so agents can never bypass monthly spend caps, per-run token budgets, or step bounds.
  */
-export function evaluateSubscriptionAllowance(params: {
-  authMode: "openai_siwc" | "openai_api_key";
-  subscriptionRemainingPct: number | null;
-  hasApiKeyConfigured: boolean;
-}): SubscriptionExhaustionDecision {
-  if (
-    params.authMode === "openai_siwc" &&
-    params.subscriptionRemainingPct !== null &&
-    params.subscriptionRemainingPct <= 0
-  ) {
+export function checkInferenceQuota(params: {
+  estimatedMonthlyUsd: number;
+  monthlyBudgetUsd: number;
+  runTokensUsed: number;
+  maxTotalTokensPerRun: number;
+  stepIndex: number;
+  maxStepsPerRun: number;
+}): QuotaDecision {
+  if (params.estimatedMonthlyUsd >= params.monthlyBudgetUsd) {
     return {
-      action: "pause_and_notify",
-      reason:
-        "Your ChatGPT subscription allowance is exhausted. Execution paused rather than silently switching to paid OpenAI API billing.",
+      allowed: false,
+      code: "MONTHLY_BUDGET_EXCEEDED",
+      message: `Estimated monthly spend ($${params.estimatedMonthlyUsd.toFixed(2)}) has reached your $${params.monthlyBudgetUsd.toFixed(2)} budget cap.`,
     };
   }
-  return { action: "allow_inference" };
+  if (params.stepIndex >= params.maxStepsPerRun) {
+    return {
+      allowed: false,
+      code: "MAX_STEPS_EXCEEDED",
+      message: `Agent run reached the maximum ${params.maxStepsPerRun} bounded steps. Send a follow-up message to continue.`,
+    };
+  }
+  if (params.runTokensUsed >= params.maxTotalTokensPerRun) {
+    return {
+      allowed: false,
+      code: "RUN_TOKEN_BUDGET_EXCEEDED",
+      message: `Agent run reached the ${params.maxTotalTokensPerRun.toLocaleString()} token budget. Send a follow-up message to continue.`,
+    };
+  }
+  return { allowed: true };
 }
 
 function roundUsd(value: number): number {

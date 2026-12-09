@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { ResourceType } from "../../domain/resources.ts";
 import { assertTenantOwnsResource } from "../../domain/security.ts";
 
 /**
@@ -6,7 +7,7 @@ import { assertTenantOwnsResource } from "../../domain/security.ts";
  *
  * Architectural invariant:
  * - Build primitives, not workflows.
- * - Tools cover 5 fundamental capabilities: Execution, Threads, Resources, GitHub, Mockingbird.
+ * - Tools cover 5 fundamental capabilities: Execution, Threads, Resources, GitHub, Emulator.
  * - No workflow-specific wrapper tools (e.g., no `configurePostgresForReactApplication`).
  * - Every tool call is validated by Zod and explicitly authorized before execution.
  */
@@ -16,7 +17,23 @@ export type AgentToolCategory =
   | "threads"
   | "resources"
   | "github"
-  | "mockingbird";
+  | "mockingbird"
+  | "emulator";
+
+export const ASSOCIABLE_RESOURCE_TYPES = [
+  "github_repo",
+  "github_branch",
+  "github_pr",
+  "github_issue",
+  "github_check",
+  "github_release",
+  "agent_session",
+  "sandbox",
+  "preview",
+  "mockingbird_fleet",
+  "artifact",
+  "url",
+] as const satisfies readonly ResourceType[];
 
 export interface AgentToolContext {
   readonly actorUserId: string;
@@ -142,19 +159,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     description: "Associate a typed, observable resource with the current thread.",
     inputSchema: z.object({
       id: z.string().min(1),
-      type: z.enum([
-        "github_repo",
-        "github_branch",
-        "github_pr",
-        "github_issue",
-        "github_check",
-        "github_release",
-        "agent_session",
-        "sandbox",
-        "preview",
-        "mockingbird_fleet",
-        "artifact",
-      ]),
+      type: z.enum(ASSOCIABLE_RESOURCE_TYPES),
       displayName: z.string().min(1),
       subtitle: z.string().default(""),
       state: z.string().min(1),
@@ -226,12 +231,123 @@ export const AGENT_TOOL_DEFINITIONS = {
       draft: z.boolean().default(false),
     }),
   },
+  github_repo_create: {
+    name: "github_repo_create",
+    category: "github",
+    description:
+      "Create a new GitHub repository under the authenticated user or an authorized organization.",
+    requiresApproval: true,
+    inputSchema: z.object({
+      name: z.string().min(1).max(100),
+      description: z.string().max(350).optional(),
+      private: z.boolean().default(true),
+      org: z.string().min(1).optional(),
+      autoInit: z.boolean().default(true),
+    }),
+  },
+  github_branch_create: {
+    name: "github_branch_create",
+    category: "github",
+    description: "Create a Git branch reference in an authorized GitHub repository.",
+    inputSchema: z.object({
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      branch: z.string().min(1).max(255),
+      fromSha: z.string().regex(/^[0-9a-fA-F]{40}$/),
+    }),
+  },
+  github_issue_manage: {
+    name: "github_issue_manage",
+    category: "github",
+    description:
+      "Create, comment on, close, or reopen an issue in an authorized GitHub repository.",
+    inputSchema: z
+      .object({
+        owner: z.string().min(1),
+        repo: z.string().min(1),
+        action: z.enum(["create", "comment", "close", "reopen"]),
+        issueNumber: z.number().int().positive().optional(),
+        title: z.string().min(1).max(256).optional(),
+        body: z.string().max(65_536).optional(),
+        labels: z.array(z.string().min(1)).max(20).optional(),
+        stateReason: z.enum(["completed", "not_planned", "reopened"]).optional(),
+      })
+      .superRefine((val, ctx) => {
+        if (val.action === "create" && !val.title?.trim()) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["title"],
+            message: "title is required when action is 'create'",
+          });
+        }
+        if (val.action !== "create" && val.issueNumber === undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["issueNumber"],
+            message: `issueNumber is required when action is '${val.action}'`,
+          });
+        }
+        if (val.action === "comment" && !val.body?.trim()) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["body"],
+            message: "body is required when action is 'comment'",
+          });
+        }
+      }),
+  },
+  github_workflow_runs: {
+    name: "github_workflow_runs",
+    category: "github",
+    description: "Inspect recent GitHub Actions workflow runs for an authorized repository.",
+    inputSchema: z.object({
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      branch: z.string().min(1).optional(),
+      perPage: z.number().int().min(1).max(100).default(20),
+    }),
+  },
+  github_webhooks: {
+    name: "github_webhooks",
+    category: "github",
+    description:
+      "List repository webhooks or ensure a webhook subscription with graceful fallback to bounded reconciliation.",
+    inputSchema: z
+      .object({
+        owner: z.string().min(1),
+        repo: z.string().min(1),
+        action: z.enum(["list", "ensure"]),
+        callbackUrl: z.string().url().optional(),
+        events: z.array(z.string().min(1)).max(30).optional(),
+      })
+      .superRefine((val, ctx) => {
+        if (val.action === "ensure" && !val.callbackUrl) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["callbackUrl"],
+            message: "callbackUrl is required when action is 'ensure'",
+          });
+        }
+      }),
+  },
+  github_deployments: {
+    name: "github_deployments",
+    category: "github",
+    description: "Inspect GitHub deployments and releases for an authorized repository.",
+    inputSchema: z.object({
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      kind: z.enum(["deployments", "releases", "both"]).default("both"),
+      perPage: z.number().int().min(1).max(100).default(20),
+    }),
+  },
 
-  // --- Mockingbird ---
+  // --- Emulator (Mockingbird) ---
   mockingbird_discover: {
     name: "mockingbird_discover",
     category: "mockingbird",
-    description: "Discover supported Mockingbird services and fleet capability contract.",
+    description:
+      "Discover supported Emulator services exposing stable URLs and their fleet capability contract.",
     inputSchema: z.object({
       sandboxId: z.string().min(1),
     }),
@@ -239,7 +355,8 @@ export const AGENT_TOOL_DEFINITIONS = {
   mockingbird_fleet_control: {
     name: "mockingbird_fleet_control",
     category: "mockingbird",
-    description: "Start, stop, reset, snapshot, restore, or adjust virtual clock/faults on a Mockingbird fleet.",
+    description:
+      "Start, stop, reset, snapshot, restore, or adjust virtual clock/faults on an Emulator service fleet.",
     inputSchema: z.object({
       sandboxId: z.string().min(1),
       operation: z.enum([
@@ -277,6 +394,15 @@ export class AgentToolRegistry {
 
   listDefinitions(): readonly AgentToolDefinition[] {
     return Object.values(AGENT_TOOL_DEFINITIONS);
+  }
+
+  listDefinitionsByCategory(category: AgentToolCategory): readonly AgentToolDefinition[] {
+    const isEmulatorAlias = category === "emulator" || category === "mockingbird";
+    return this.listDefinitions().filter((def) =>
+      isEmulatorAlias
+        ? def.category === "mockingbird" || def.category === "emulator"
+        : def.category === category,
+    );
   }
 
   async invoke<K extends AgentToolName>(

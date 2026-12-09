@@ -18,6 +18,7 @@
     "types": ["node", "@cloudflare/workers-types"],
     "paths": {
       "@domain/*": ["./src/domain/*"],
+      "@sync/*": ["./src/sync/*"],
       "@integrations/*": ["./src/integrations/*"],
       "@worker/*": ["./src/worker/*"],
       "@web/*": ["./src/web/*"]

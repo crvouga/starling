@@ -89,30 +89,36 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: OpenAI API contract check (optional, gated on OPENAI_API_KEY)
+      - name: Cloudflare Workers AI model contract check (optional)
         env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          if [ -z "${OPENAI_API_KEY:-}" ]; then
-            echo "OPENAI_API_KEY not configured; skipping live OpenAI contract check."
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured; skipping live Workers AI contract check."
             exit 0
           fi
           node -e '
             (async () => {
-              const res = await fetch("https://api.openai.com/v1/models", {
-                headers: { authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-                signal: AbortSignal.timeout(15000),
-              });
+              const accountId = encodeURIComponent(process.env.CLOUDFLARE_ACCOUNT_ID);
+              const res = await fetch(
+                `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models/search?search=deepseek-v4-flash`,
+                {
+                  headers: { authorization: `Bearer ${process.env.CLOUDFLARE_API_TOKEN}` },
+                  signal: AbortSignal.timeout(15000),
+                },
+              );
               if (!res.ok) {
-                console.error(`OpenAI contract check failed with HTTP ${res.status}`);
+                console.error(`Cloudflare Workers AI contract check failed with HTTP ${res.status}`);
                 process.exit(1);
               }
               const body = await res.json();
-              if (!Array.isArray(body.data) || body.data.length === 0) {
-                console.error("OpenAI /v1/models returned empty model list");
+              if (!body.success || !Array.isArray(body.result)) {
+                console.error("Unexpected Workers AI model search response");
                 process.exit(1);
               }
-              console.log(`OpenAI contract OK (${body.data.length} models visible).`);
+              const found = body.result.some((m) => m.name === "@cf/deepseek-ai/deepseek-v4-flash-0731");
+              console.log(`Cloudflare Workers AI contract OK (results=${body.result.length}, defaultModelFound=${found}).`);
             })();
           '
 

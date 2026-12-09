@@ -6,45 +6,63 @@ import {
   type DirectoryBackupGatewayBinding,
 } from "@cloudflare/sandbox";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
-import type { SnoozeRule } from "../domain/lifecycle.ts";
-import type { ResourceAssociation, ResourceRole } from "../domain/resources.ts";
+import { DEFAULT_WORKERS_AI_MODEL, WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
+import {
+  canonicalResourceId,
+  type ResourceAssociation,
+} from "../domain/resources.ts";
 import type { CheckpointManifest, SandboxLifecycleSnapshot } from "../domain/sandbox.ts";
 import { decideOutboundRequest } from "../domain/security.ts";
-import type { MessageAttachment, ThreadSnapshot, ThreadSummary } from "../domain/thread.ts";
-import type { ReasoningEffort, UserPreferences } from "../domain/types.ts";
+import type { ThreadSnapshot } from "../domain/thread.ts";
+import { AgentToolRegistry } from "../integrations/agent/tools.ts";
+import {
+  buildSignedWebhookCallbackUrl,
+  getClerkGitHubOAuthToken,
+  type ClerkAuthConfig,
+} from "../integrations/clerk/auth.ts";
+import {
+  deploymentToResource,
+  GitHubClient,
+  issueToResource,
+  pullRequestToResource,
+  releaseToResource,
+} from "../integrations/github/client.ts";
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
+import {
+  runWorkersAiAgentTurn,
+  type WorkersAiBinding,
+  type WorkersAiChatMessage,
+} from "../integrations/workers-ai/agent.ts";
+import type { SyncMutationName } from "../sync/mutations.ts";
+import type { SyncPatch, SyncServerMessage, SyncSnapshot } from "../sync/schema.ts";
 import { SandboxCore, type SandboxRuntimePort } from "./sandbox-core.ts";
 import { wrapCloudflareR2, wrapCloudflareSql } from "./storage.ts";
-import { ThreadCore, type ThreadBroadcastEvent } from "./thread-core.ts";
-import {
-  UserCore,
-  type StoredProviderCredentials,
-  type UserProfile,
-  type UserUsageReport,
-} from "./user-core.ts";
+import { UserStore, type UserProfile, type UserUsageReport } from "./user-store.ts";
 
 export { DirectoryBackupGateway, S3Gateway };
 
 export interface StarlingWorkerEnv {
   ASSETS?: Fetcher;
+  AI: WorkersAiBinding;
   STORAGE: R2Bucket;
   USERS: DurableObjectNamespace<UserDO>;
-  THREADS: DurableObjectNamespace<ThreadDO>;
   SANDBOXES: DurableObjectNamespace<SandboxDO>;
   APP_ORIGIN: string;
   PREVIEW_DOMAIN: string;
-  OPENAI_SIWC_ISSUER?: string;
-  OPENAI_SIWC_CLIENT_ID?: string;
-  OPENAI_SIWC_CLIENT_SECRET?: string;
+  CLERK_APPLICATION_ID?: string;
+  CLERK_PUBLISHABLE_KEY?: string;
+  CLERK_SECRET_KEY?: string;
+  CLERK_JWT_KEY?: string;
+  WORKERS_AI_MODEL?: string;
   GITHUB_API_URL?: string;
-  GITHUB_CLIENT_ID?: string;
-  GITHUB_CLIENT_SECRET?: string;
   GITHUB_WEBHOOK_SECRET?: string;
-  SESSION_SECRET?: string;
+  PREVIEW_SIGNING_SECRET?: string;
   ALLOW_LOCAL_DEV_LOGIN?: string;
   DEFAULT_INACTIVITY_TIMEOUT_MS?: string;
   DEFAULT_MAX_CONCURRENT_SANDBOXES?: string;
   DEFAULT_MONTHLY_BUDGET_USD?: string;
+  MAX_AGENT_STEPS?: string;
+  MAX_RUN_TOKENS?: string;
 }
 
 interface OutboundProps {
@@ -52,17 +70,27 @@ interface OutboundProps {
   readonly sandboxId: string;
 }
 
+function getClerkConfigFromEnv(env: StarlingWorkerEnv): ClerkAuthConfig {
+  return {
+    publishableKey: env.CLERK_PUBLISHABLE_KEY ?? null,
+    secretKey: env.CLERK_SECRET_KEY ?? null,
+    jwtKey: env.CLERK_JWT_KEY ?? null,
+    authorizedParties: env.APP_ORIGIN ? [env.APP_ORIGIN] : undefined,
+  };
+}
+
 /**
  * WorkerEntrypoint intercepting outbound HTTP/HTTPS traffic from Cloudflare Sandboxes.
  * - Enforces host allowlist & blocks private/metadata IPs.
- * - Injects OpenAI & GitHub credentials strictly over HTTPS in the Worker so
- *   untrusted repository code inside the container never sees raw secrets.
+ * - Retrieves GitHub OAuth tokens on-demand server-side from Clerk and injects
+ *   `Authorization: Bearer <token>` strictly over HTTPS so untrusted repository code
+ *   inside the container never sees raw GitHub credentials.
+ * - AI inference never leaves the Worker: Cloudflare Workers AI runs exclusively via `env.AI`.
  */
 export class Outbound extends WorkerEntrypoint<StarlingWorkerEnv, OutboundProps> {
   override async fetch(request: Request): Promise<Response> {
     const decision = decideOutboundRequest({
       urlString: request.url,
-      allowOpenAiInjection: true,
       allowGitHubInjection: true,
     });
     if (decision.action === "deny") {
@@ -75,117 +103,42 @@ export class Outbound extends WorkerEntrypoint<StarlingWorkerEnv, OutboundProps>
       return fetch(request);
     }
 
-    const userStub = this.env.USERS.getByName(this.ctx.props.userId);
-    const creds = await userStub.getCredentials();
     const headers = new Headers(request.headers);
-
-    if (decision.injectCredential === "openai") {
-      const token = creds.openaiSiwcAccessToken ?? creds.openaiApiKey;
-      if (!token) {
-        return new Response("No OpenAI credential configured for user\n", { status: 401 });
+    if (decision.injectCredential === "github") {
+      const tokenRes = await getClerkGitHubOAuthToken(
+        this.ctx.props.userId,
+        getClerkConfigFromEnv(this.env),
+      );
+      if (!tokenRes.ok) {
+        return new Response(`GitHub authorization unavailable (${tokenRes.code}): ${tokenRes.message}\n`, {
+          status: 401,
+        });
       }
-      headers.set("Authorization", `Bearer ${token}`);
-    } else if (decision.injectCredential === "github") {
-      if (creds.githubToken) {
-        headers.set("Authorization", `Bearer ${creds.githubToken}`);
-      }
+      headers.set("Authorization", `Bearer ${tokenRes.token}`);
     }
 
     return fetch(new Request(request, { headers }));
   }
 }
 
+/**
+ * Single authoritative per-user SQLite Durable Object (`UserDO`), keyed strictly by Clerk user ID.
+ * Owns:
+ *  - All normalized replicated tables (threads, messages, timeline, runs, approvals, resources, deliverables, profile)
+ *  - Private server-only operational tables (webhook dedup, active sandboxes, usage counters — ZERO credentials!)
+ *  - Monotonic revision log & Hibernating WebSocket sync hub
+ *  - Native Cloudflare Workers AI coding agent execution loop
+ */
 export class UserDO extends DurableObject<StarlingWorkerEnv> {
-  readonly #core: UserCore;
+  readonly #store: UserStore;
+  readonly #activeRuns = new Map<string, AbortController>();
 
   constructor(ctx: DurableObjectState, env: StarlingWorkerEnv) {
     super(ctx, env);
-    this.#core = new UserCore(wrapCloudflareSql(ctx.storage.sql));
-  }
-
-  ensureProfile(params: {
-    userId: string;
-    login: string;
-    name?: string | null;
-    avatarUrl?: string | null;
-  }): UserProfile {
-    return this.#core.ensureProfile(params);
-  }
-
-  getProfile(fallbackUserId?: string): UserProfile {
-    return this.#core.getProfile(fallbackUserId);
-  }
-
-  updatePreferences(patch: Partial<UserPreferences>): UserProfile {
-    return this.#core.updatePreferences(patch);
-  }
-
-  getCredentials(): StoredProviderCredentials {
-    return this.#core.getCredentials();
-  }
-
-  updateCredentials(patch: Partial<StoredProviderCredentials>): void {
-    this.#core.updateCredentials(patch);
-  }
-
-  upsertThreadSummary(summary: ThreadSummary, resourceIds: readonly string[]): void {
-    this.#core.upsertThreadSummary(summary, resourceIds);
-  }
-
-  listThreads(search?: string) {
-    return this.#core.listThreads(search);
-  }
-
-  findThreadsByResourceIds(resourceIds: readonly string[]): string[] {
-    return this.#core.findThreadsByResourceIds(resourceIds);
-  }
-
-  saveOAuthTransaction(
-    state: string,
-    provider: "github" | "openai_siwc",
-    payload: Record<string, unknown>,
-    expiresAtMs: number,
-  ): void {
-    this.#core.saveOAuthTransaction(state, provider, payload, expiresAtMs);
-  }
-
-  consumeOAuthTransaction(
-    state: string,
-    provider: "github" | "openai_siwc",
-  ): Record<string, unknown> | null {
-    return this.#core.consumeOAuthTransaction(state, provider);
-  }
-
-  recordWebhookDeliveryIfNew(deliveryId: string): boolean {
-    return this.#core.recordWebhookDeliveryIfNew(deliveryId);
-  }
-
-  checkAndRegisterSandboxStart(sandboxId: string, threadId: string) {
-    return this.#core.checkAndRegisterSandboxStart(sandboxId, threadId);
-  }
-
-  recordSandboxStopped(sandboxId: string): number {
-    return this.#core.recordSandboxStopped(sandboxId);
-  }
-
-  getUsageReport(): UserUsageReport {
-    return this.#core.getUsageReport();
-  }
-}
-
-export class ThreadDO extends DurableObject<StarlingWorkerEnv> {
-  readonly #core: ThreadCore;
-
-  constructor(ctx: DurableObjectState, env: StarlingWorkerEnv) {
-    super(ctx, env);
-    this.#core = new ThreadCore(wrapCloudflareSql(ctx.storage.sql), {
+    this.#store = new UserStore(wrapCloudflareSql(ctx.storage.sql), {
+      defaultModel: env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL,
       hooks: {
-        onSummaryChanged: async (summary, resourceIds) => {
-          const ownerId = this.#ownerUserId();
-          if (!ownerId) return;
-          await this.env.USERS.getByName(ownerId).upsertThreadSummary(summary, resourceIds);
-        },
-        onBroadcast: (event) => this.#broadcast(event),
+        onPatch: (patch) => this.#broadcast({ type: "patch", patch }),
         onScheduleAlarm: async (atMs) => {
           const existing = await this.ctx.storage.getAlarm();
           if (existing === null || atMs < existing) {
@@ -196,79 +149,525 @@ export class ThreadDO extends DurableObject<StarlingWorkerEnv> {
     });
   }
 
-  create(params: {
-    threadId: string;
+  ensureProfile(params: {
     userId: string;
+    login: string;
+    name?: string | null;
+    avatarUrl?: string | null;
+    githubConnected?: boolean;
+    githubLogin?: string | null;
+  }): UserProfile {
+    return this.#store.ensureProfile(params);
+  }
+
+  getProfile(fallbackUserId?: string): UserProfile {
+    return this.#store.getProfile(fallbackUserId);
+  }
+
+  recordWebhookDeliveryIfNew(deliveryId: string): boolean {
+    return this.#store.recordWebhookDeliveryIfNew(deliveryId);
+  }
+
+  getUsageReport(): UserUsageReport {
+    return this.#store.getUsageReport();
+  }
+
+  getSyncSnapshot(): SyncSnapshot {
+    return this.#store.getSnapshot();
+  }
+
+  pullSyncSince(sinceRev: number) {
+    return this.#store.pullSince(sinceRev);
+  }
+
+  getThread(threadId: string): ThreadSnapshot | null {
+    return this.#store.getThread(threadId);
+  }
+
+  executeSyncMutation(params: {
+    actorUserId: string;
+    mutationId: string;
+    name: SyncMutationName;
+    input: unknown;
+    clientNowMs?: number;
+  }): { deduplicated: boolean; patch: SyncPatch | null; result: Record<string, unknown> } {
+    const out = this.#store.executeClientMutation(params);
+    if (!out.deduplicated) {
+      if (params.name === "interruptRun") {
+        const inp = params.input as { threadId?: string };
+        if (inp.threadId) {
+          this.#activeRuns.get(inp.threadId)?.abort();
+          this.#activeRuns.delete(inp.threadId);
+        }
+      } else if (
+        (params.name === "createThread" || params.name === "sendMessage") &&
+        out.result.action === "started_run" &&
+        typeof out.result.threadId === "string" &&
+        typeof out.result.runId === "string" &&
+        this.env.AI
+      ) {
+        const threadId = out.result.threadId;
+        const runId = out.result.runId;
+        this.ctx.waitUntil(this.#executeWorkersAiRun(params.actorUserId, threadId, runId));
+      }
+    }
+    return out;
+  }
+
+  applyGitHubWebhook(effect: ParsedWebhookEffect): {
+    deliveredThreads: number;
+    threadIds: string[];
+  } {
+    const threadIds = this.#store.findThreadsByResourceIds(effect.lookupResourceIds);
+    for (const tid of threadIds) {
+      this.#store.applyWebhookEffect(tid, effect);
+    }
+    return { deliveredThreads: threadIds.length, threadIds };
+  }
+
+  createAutomatedIssueThread(params: {
+    actorUserId: string;
+    deliveryId: string;
+    threadId: string;
     title: string;
-    model: string;
-    effort: ReasoningEffort;
-    initialResources?: readonly ResourceAssociation[];
-  }): ThreadSnapshot {
-    this.ctx.storage.kv.put("ownerUserId", params.userId);
-    return this.#core.create(params);
+    prompt: string;
+    issueResource: ResourceAssociation;
+  }): void {
+    this.#store.executeClientMutation({
+      actorUserId: params.actorUserId,
+      mutationId: `wh_create_${params.deliveryId}`,
+      name: "createThread",
+      input: {
+        threadId: params.threadId,
+        title: params.title,
+        initialMessage: params.prompt,
+        messageId: `msg_wh_${params.deliveryId}`,
+        runId: `run_wh_${params.deliveryId}`,
+      },
+    });
+    this.#store.upsertResource(params.threadId, params.issueResource);
+    if (this.env.AI) {
+      this.ctx.waitUntil(
+        this.#executeWorkersAiRun(
+          params.actorUserId,
+          params.threadId,
+          `run_wh_${params.deliveryId}`,
+        ),
+      );
+    }
   }
 
-  getSnapshot(actorUserId: string): ThreadSnapshot {
-    return this.#core.getSnapshot(actorUserId);
+  async #requireGitHubClient(actorUserId: string): Promise<GitHubClient> {
+    const tokenRes = await getClerkGitHubOAuthToken(actorUserId, getClerkConfigFromEnv(this.env));
+    if (!tokenRes.ok) {
+      throw new Error(tokenRes.message);
+    }
+    return new GitHubClient({
+      token: tokenRes.token,
+      baseUrl: this.env.GITHUB_API_URL,
+    });
   }
 
-  submitMessage(params: {
-    actorUserId: string;
-    commandId: string;
-    text: string;
-    model?: string;
-    effort?: ReasoningEffort;
-    attachments?: readonly MessageAttachment[];
-    mode?: "send" | "queue" | "steer";
-  }) {
-    return this.#core.submitMessage(params);
+  async #executeWorkersAiRun(
+    actorUserId: string,
+    threadId: string,
+    runId: string,
+  ): Promise<void> {
+    const abort = new AbortController();
+    this.#activeRuns.set(threadId, abort);
+
+    const snap = this.#store.getThread(threadId);
+    if (!snap) return;
+
+    const model = this.env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL;
+    const maxSteps = Number(this.env.MAX_AGENT_STEPS || WORKERS_AI_RUN_LIMITS.maxStepsPerRun);
+    const maxTokens = Number(this.env.MAX_RUN_TOKENS || WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun);
+    const sandboxId = `sbx_${threadId.replace(/[^a-z0-9]/gi, "").slice(-10)}`;
+
+    const ensureSandbox = async () => {
+      const quota = this.#store.checkAndRegisterSandboxStart(sandboxId, threadId);
+      if (!quota.allowed) throw new Error(quota.message);
+      const sbx = this.env.SANDBOXES.getByName(sandboxId);
+      await sbx.initialize({ sandboxId, ownerUserId: actorUserId });
+      await sbx.ensureReady(actorUserId);
+      this.#store.upsertResource(threadId, {
+        id: canonicalResourceId({ type: "sandbox", sandboxId }),
+        type: "sandbox",
+        displayName: `Sandbox ${sandboxId}`,
+        subtitle: "Cloudflare Sandbox",
+        state: "ready",
+        resolution: "resolved",
+        role: "informational",
+        source: "agent_tool",
+        availableActions: [
+          { kind: "open_external", label: "Open sandbox log" },
+          { kind: "sleep_sandbox", label: "Checkpoint & sleep" },
+        ],
+        metadata: { sandboxId },
+        lastSyncedAtMs: Date.now(),
+        staleAfterMs: null,
+        version: Date.now(),
+      });
+      return sbx;
+    };
+
+    const toolRegistry = new AgentToolRegistry({
+      exec_command: async (input) => {
+        const sbx = await ensureSandbox();
+        return sbx.execCommand(actorUserId, input.argv, input.cwd);
+      },
+      sandbox_provision: async () => {
+        const sbx = await ensureSandbox();
+        return sbx.getSnapshot(actorUserId);
+      },
+      resource_associate: async (input) => {
+        const nowMs = Date.now();
+        const res: ResourceAssociation = {
+          id: input.id,
+          type: input.type as ResourceAssociation["type"],
+          displayName: input.displayName,
+          subtitle: input.subtitle ?? input.type,
+          state: input.state,
+          resolution: "resolved",
+          role: input.role,
+          source: "agent_tool",
+          url: input.url,
+          availableActions: [{ kind: "open_external", label: "Open in new tab" }],
+          metadata: {},
+          lastSyncedAtMs: nowMs,
+          staleAfterMs: null,
+          version: nowMs,
+        };
+        this.#store.upsertResource(threadId, res);
+        return { associated: res.id };
+      },
+      resource_remove: async (input) => {
+        this.#store.executeClientMutation({
+          actorUserId,
+          mutationId: `tool_rm_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+          name: "removeResource",
+          input: { threadId, resourceId: input.resourceId },
+        });
+        return { removed: input.resourceId };
+      },
+      github_repos: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        return { repos: await gh.listRepositories(input.perPage) };
+      },
+      github_repo_create: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        const created = await gh.createRepository(input);
+        this.#store.upsertResource(threadId, {
+          id: canonicalResourceId({ type: "github_repo", owner: created.owner, repo: created.name }),
+          type: "github_repo",
+          displayName: created.fullName,
+          subtitle: created.description ?? "GitHub repository",
+          state: "active",
+          resolution: "resolved",
+          role: "informational",
+          source: "agent_tool",
+          url: created.htmlUrl,
+          availableActions: [{ kind: "open_external", label: "Open on GitHub" }],
+          metadata: { owner: created.owner, repo: created.name, branch: created.defaultBranch },
+          lastSyncedAtMs: Date.now(),
+          staleAfterMs: null,
+          version: Date.now(),
+        });
+        return created;
+      },
+      github_branch_create: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        return gh.createBranch(input);
+      },
+      github_inspect: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        if (input.kind === "pull_request") {
+          const pr = await gh.getPullRequest(input.owner, input.repo, Number(input.numberOrRef));
+          this.#store.upsertResource(
+            threadId,
+            pullRequestToResource({
+              owner: input.owner,
+              repo: input.repo,
+              pr,
+              role: "blocking",
+              source: "agent_tool",
+              nowMs: Date.now(),
+            }),
+          );
+          return pr;
+        }
+        if (input.kind === "checks") {
+          return { checks: await gh.listCheckRuns(input.owner, input.repo, String(input.numberOrRef)) };
+        }
+        const issues = await gh.listIssues(input.owner, input.repo, "all");
+        return issues.find((i) => i.number === Number(input.numberOrRef)) ?? null;
+      },
+      github_pr_create: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        const pr = await gh.createPullRequest(input);
+        this.#store.upsertResource(
+          threadId,
+          pullRequestToResource({
+            owner: input.owner,
+            repo: input.repo,
+            pr,
+            role: "blocking",
+            source: "agent_tool",
+            nowMs: Date.now(),
+          }),
+        );
+        return pr;
+      },
+      github_issue_manage: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        if (input.action === "create") {
+          const issue = await gh.createIssue({
+            owner: input.owner,
+            repo: input.repo,
+            title: input.title ?? "Issue",
+            body: input.body,
+            labels: input.labels,
+          });
+          this.#store.upsertResource(
+            threadId,
+            issueToResource({
+              owner: input.owner,
+              repo: input.repo,
+              issue,
+              role: "blocking",
+              source: "agent_tool",
+              nowMs: Date.now(),
+            }),
+          );
+          return issue;
+        }
+        if (input.action === "comment" && input.issueNumber && input.body) {
+          await gh.createIssueComment(input.owner, input.repo, input.issueNumber, input.body);
+          return { commented: true };
+        }
+        const updated = await gh.updateIssueState({
+          owner: input.owner,
+          repo: input.repo,
+          issueNumber: input.issueNumber!,
+          state: input.action === "close" ? "closed" : "open",
+          stateReason: input.stateReason,
+        });
+        this.#store.upsertResource(
+          threadId,
+          issueToResource({
+            owner: input.owner,
+            repo: input.repo,
+            issue: updated,
+            role: "blocking",
+            source: "agent_tool",
+            nowMs: Date.now(),
+          }),
+        );
+        return updated;
+      },
+      github_workflow_runs: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        return { runs: await gh.listWorkflowRuns(input) };
+      },
+      github_webhooks: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        if (input.action === "list") {
+          return { webhooks: await gh.listWebhooks(input.owner, input.repo) };
+        }
+        const secret = this.env.GITHUB_WEBHOOK_SECRET ?? "";
+        const callbackUrl =
+          input.callbackUrl ??
+          (await buildSignedWebhookCallbackUrl({
+            appOrigin: this.env.APP_ORIGIN || "https://starling.codes",
+            clerkUserId: actorUserId,
+            webhookSecret: secret,
+          }));
+        return gh.ensureRepositoryWebhook({
+          owner: input.owner,
+          repo: input.repo,
+          callbackUrl,
+          secret,
+          events: input.events,
+        });
+      },
+      github_deployments: async (input) => {
+        const gh = await this.#requireGitHubClient(actorUserId);
+        const nowMs = Date.now();
+        const deployments =
+          input.kind === "releases"
+            ? []
+            : await gh.listDeployments(input.owner, input.repo, input.perPage);
+        const releases =
+          input.kind === "deployments"
+            ? []
+            : await gh.listReleases(input.owner, input.repo, input.perPage);
+        for (const dep of deployments.slice(0, 3)) {
+          this.#store.upsertResource(
+            threadId,
+            deploymentToResource({
+              owner: input.owner,
+              repo: input.repo,
+              deployment: dep,
+              role: "informational",
+              source: "agent_tool",
+              nowMs,
+            }),
+          );
+        }
+        for (const rel of releases.slice(0, 3)) {
+          this.#store.upsertResource(
+            threadId,
+            releaseToResource({
+              owner: input.owner,
+              repo: input.repo,
+              release: rel,
+              role: "informational",
+              source: "agent_tool",
+              nowMs,
+            }),
+          );
+        }
+        return { deployments, releases };
+      },
+      thread_status: async (input) => {
+        const target = this.#store.getThread(input.targetThreadId);
+        return target
+          ? {
+              threadId: target.id,
+              section: target.lifecycle.section,
+              statusLabel: target.lifecycle.reason,
+            }
+          : { threadId: input.targetThreadId, status: "not_found" };
+      },
+    });
+
+    const history: WorkersAiChatMessage[] = snap.messages.map((m) => ({
+      role: m.role === "assistant" ? "assistant" : m.role === "system" ? "system" : "user",
+      content: m.text,
+    }));
+
+    const assistantMsgId = `assistant_${runId}_main`;
+    const msgCreatedAtMs = Date.now();
+    let accumulated = "";
+    let lastBroadcastAt = 0;
+
+    const result = await runWorkersAiAgentTurn({
+      ai: this.env.AI,
+      model,
+      threadId,
+      effort: snap.effort,
+      history,
+      toolRegistry,
+      toolContext: {
+        actorUserId,
+        threadId,
+        threadOwnerUserId: snap.userId,
+      },
+      checkQuota: (stepIndex, runTokensUsed) =>
+        this.#store.checkInferenceQuota({
+          stepIndex,
+          runTokensUsed,
+          maxStepsPerRun: maxSteps,
+          maxTotalTokensPerRun: maxTokens,
+        }),
+      signal: abort.signal,
+      maxSteps,
+      onTextDelta: (delta) => {
+        accumulated += delta;
+        const now = Date.now();
+        if (now - lastBroadcastAt >= 50) {
+          lastBroadcastAt = now;
+          this.#broadcast({
+            type: "stream_delta",
+            threadId,
+            messageId: assistantMsgId,
+            runId,
+            text: accumulated,
+            streaming: true,
+            createdAtMs: msgCreatedAtMs,
+          });
+        }
+      },
+      onStepEvent: (ev) => {
+        const nowMs = Date.now();
+        if (ev.kind === "tool_start") {
+          this.#store.upsertTimelineItem(threadId, {
+            id: `tool_${runId}_${ev.callId ?? nowMs}`,
+            runId,
+            kind: "tool_call",
+            title: ev.toolName ?? "Tool",
+            status: "running",
+            summary: ev.summary,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+          });
+        } else if (ev.kind === "tool_end") {
+          this.#store.upsertTimelineItem(threadId, {
+            id: `tool_${runId}_${ev.callId ?? nowMs}`,
+            runId,
+            kind: "tool_call",
+            title: ev.toolName ?? "Tool",
+            status: ev.ok ? "completed" : "failed",
+            summary: ev.summary,
+            output: ev.output,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+          });
+        }
+      },
+      onUsageStep: (usage) => {
+        this.#store.applyAgentEvent(threadId, runId, {
+          type: "token_usage_updated",
+          inputTokens: usage.inputTokens,
+          cachedInputTokens: usage.cachedInputTokens,
+          outputTokens: usage.outputTokens,
+        });
+      },
+    });
+
+    if (this.#activeRuns.get(threadId) === abort) {
+      this.#activeRuns.delete(threadId);
+    }
+
+    if (result.status === "completed") {
+      this.#store.recordAssistantMessage({
+        threadId,
+        runId,
+        messageId: assistantMsgId,
+        text: result.finalText || accumulated || "Done.",
+        streaming: false,
+      });
+      this.#store.completeRun({
+        threadId,
+        runId,
+        status: "completed",
+        awaitingUserFeedback: true,
+      });
+      const queued = this.#store.dequeueNextCommand(threadId);
+      if (queued) {
+        this.ctx.waitUntil(this.#executeWorkersAiRun(actorUserId, threadId, queued.runId));
+      }
+    } else if (result.status === "cancelled") {
+      this.#store.completeRun({ threadId, runId, status: "cancelled" });
+    } else {
+      this.#store.applyAgentEvent(threadId, runId, {
+        type: "provider_error",
+        code: result.errorCode ?? "WORKERS_AI_ERROR",
+        message: result.errorMessage ?? "Workers AI execution failed",
+        kind: result.status === "quota_exceeded" ? "quota" : "provider_error",
+        recoverable: true,
+      });
+      this.#store.completeRun({
+        threadId,
+        runId,
+        status: "failed",
+        errorCode: result.errorCode,
+        errorMessage: result.errorMessage,
+      });
+    }
   }
 
-  interruptActiveRun(actorUserId: string): ThreadSnapshot {
-    return this.#core.interruptActiveRun(actorUserId);
-  }
-
-  resolveApproval(params: {
-    actorUserId: string;
-    approvalId: string;
-    decision: "approved" | "denied";
-  }): ThreadSnapshot {
-    return this.#core.resolveApproval(params);
-  }
-
-  snooze(actorUserId: string, rule: SnoozeRule): ThreadSnapshot {
-    return this.#core.snooze(actorUserId, rule);
-  }
-
-  unsnooze(actorUserId: string): ThreadSnapshot {
-    return this.#core.unsnooze(actorUserId);
-  }
-
-  settleManually(params: {
-    actorUserId: string;
-    acknowledgedObligations: readonly string[];
-    note?: string;
-  }): ThreadSnapshot {
-    return this.#core.settleManually(params);
-  }
-
-  reactivate(actorUserId: string): ThreadSnapshot {
-    return this.#core.reactivate(actorUserId);
-  }
-
-  upsertResource(actorUserId: string, resource: ResourceAssociation): ThreadSnapshot {
-    return this.#core.upsertResource(actorUserId, resource);
-  }
-
-  setResourceRole(actorUserId: string, resourceId: string, role: ResourceRole): ThreadSnapshot {
-    return this.#core.setResourceRole(actorUserId, resourceId, role);
-  }
-
-  applyWebhookEffect(actorUserId: string, effect: ParsedWebhookEffect) {
-    return this.#core.applyWebhookEffect(actorUserId, effect);
-  }
-
-  // Hibernating WebSocket upgrade for zero idle duration billing.
+  // Hibernating WebSocket hub for SQLite-to-SQLite reactive sync.
   override async fetch(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 });
@@ -280,33 +679,69 @@ export class ThreadDO extends DurableObject<StarlingWorkerEnv> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message === "string" && message === "ping") {
-      ws.send(JSON.stringify({ type: "pong", timestampMs: Date.now() }));
+    if (typeof message !== "string") return;
+    if (message === "ping") {
+      ws.send(JSON.stringify({ type: "pong", timestampMs: Date.now() } satisfies SyncServerMessage));
+      return;
     }
+    try {
+      const parsed = JSON.parse(message) as {
+        type?: string;
+        sinceRev?: number;
+        mutationId?: string;
+        name?: SyncMutationName;
+        input?: unknown;
+        clientNowMs?: number;
+      };
+      if (parsed.type === "pull") {
+        const res = this.#store.pullSince(parsed.sinceRev ?? 0);
+        if (res.mode === "snapshot") {
+          ws.send(JSON.stringify({ type: "snapshot", snapshot: res.snapshot } satisfies SyncServerMessage));
+        } else {
+          for (const patch of res.patches) {
+            ws.send(JSON.stringify({ type: "patch", patch } satisfies SyncServerMessage));
+          }
+        }
+      } else if (parsed.type === "mutate" && parsed.mutationId && parsed.name) {
+        const profile = this.#store.getProfile();
+        try {
+          const out = this.executeSyncMutation({
+            actorUserId: profile.userId,
+            mutationId: parsed.mutationId,
+            name: parsed.name,
+            input: parsed.input,
+            clientNowMs: parsed.clientNowMs,
+          });
+          if (out.deduplicated && out.patch) {
+            ws.send(JSON.stringify({ type: "patch", patch: out.patch } satisfies SyncServerMessage));
+          }
+        } catch (err) {
+          ws.send(
+            JSON.stringify({
+              type: "mutation_rejected",
+              mutationId: parsed.mutationId,
+              error: err instanceof Error ? err.message : String(err),
+            } satisfies SyncServerMessage),
+          );
+        }
+      }
+    } catch {}
   }
 
   override async webSocketClose(): Promise<void> {
-    // Hibernated socket cleaned up automatically; never stops active agent execution.
+    // Hibernated socket cleaned up automatically; never stops active agent runs.
   }
 
   override async alarm(): Promise<void> {
-    const ownerId = this.#ownerUserId();
-    if (!ownerId) return;
-    this.#core.onAlarm(ownerId);
+    this.#store.onAlarm();
   }
 
-  #ownerUserId(): string | null {
-    return this.ctx.storage.kv.get<string>("ownerUserId") ?? null;
-  }
-
-  #broadcast(event: ThreadBroadcastEvent): void {
-    const payload = JSON.stringify(event);
+  #broadcast(msg: SyncServerMessage): void {
+    const payload = JSON.stringify(msg);
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.send(payload);
-      } catch {
-        // Ignore stale socket; hibernating runtime will reap it.
-      }
+      } catch {}
     }
   }
 }
@@ -356,6 +791,41 @@ export class SandboxDO extends DurableObject<StarlingWorkerEnv> {
 
   ensureReady(actorUserId: string): Promise<SandboxLifecycleSnapshot> {
     return this.#core.ensureReady(actorUserId);
+  }
+
+  async execCommand(
+    actorUserId: string,
+    argv: readonly string[],
+    cwd?: string,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    this.#core.getSnapshot(actorUserId);
+    if (!this.#container || !this.#container.running) {
+      await this.#core.ensureReady(actorUserId);
+    }
+    if (!this.#container || !this.#container.running) {
+      throw new Error("Sandbox container is not running");
+    }
+    const execFn = (
+      this.#container as unknown as {
+        exec: (
+          cmd: readonly string[],
+          opts?: Record<string, unknown>,
+        ) => Promise<{
+          output: () => Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }>;
+        }>;
+      }
+    ).exec;
+    const proc = await execFn.call(this.#container, argv, {
+      cwd: cwd ?? "/workspace",
+      env: TRUST_ENV,
+    });
+    const out = await proc.output();
+    const dec = new TextDecoder();
+    return {
+      exitCode: out.exitCode,
+      stdout: dec.decode(out.stdout),
+      stderr: dec.decode(out.stderr),
+    };
   }
 
   checkpointAndSleep(actorUserId: string, options?: { force?: boolean }) {
@@ -428,7 +898,9 @@ export class SandboxDO extends DurableObject<StarlingWorkerEnv> {
             exec: (
               cmd: readonly string[],
               opts?: Record<string, unknown>,
-            ) => Promise<{ output: () => Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }> }>;
+            ) => Promise<{
+              output: () => Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }>;
+            }>;
           }
         ).exec;
         const proc = await execFn.call(container, argv, {

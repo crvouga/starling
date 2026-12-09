@@ -1,5 +1,6 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
+import { resolveResourceDestinationUrl } from "../domain/resources.ts";
 import {
   AuthorizationError,
   constantTimeEqual,
@@ -8,107 +9,34 @@ import {
   verifyGitHubWebhookSignature,
   verifyPreviewTicket,
 } from "../domain/security.ts";
-import { parseGitHubWebhookEvent } from "../integrations/github/webhooks.ts";
 import {
-  buildSiwcAuthorizationUrl,
-  createSiwcTransaction,
-  exchangeSiwcCode,
-} from "../integrations/openai/siwc.ts";
+  isClerkConfigured,
+  verifySignedWebhookUserParam,
+} from "../integrations/clerk/auth.ts";
+import { parseGitHubWebhookEvent } from "../integrations/github/webhooks.ts";
+import { MUTATION_REGISTRY, type SyncMutationName } from "../sync/mutations.ts";
 import type {
   LocalWebhookSimulationInput,
   StarlingControlPlane,
 } from "./control-plane.ts";
 
-const SESSION_COOKIE_NAME = "starling_session";
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
+const LOCAL_DEV_COOKIE_NAME = "starling_local_dev";
+const LOCAL_DEV_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
 
-interface SessionPayload {
+export interface LocalDevSessionPayload {
   readonly userId: string;
   readonly login: string;
   readonly expMs: number;
 }
 
-const CreateThreadSchema = z.object({
-  title: z.string().max(120).optional(),
-  initialMessage: z.string().max(50_000).optional(),
-  commandId: z.string().min(1).max(128).optional(),
-  model: z.string().min(1).max(128).optional(),
-  effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
-  attachments: z
-    .array(
-      z.object({
-        kind: z.enum(["github_repo", "github_pr", "github_issue", "image", "file"]),
-        label: z.string().min(1).max(200),
-        resourceId: z.string().optional(),
-        url: z.string().optional(),
-        artifactKey: z.string().optional(),
-        mimeType: z.string().optional(),
-      }),
-    )
-    .optional(),
+const SyncMutateSchema = z.object({
+  mutationId: z.string().min(1).max(128),
+  name: z.string().min(1).max(64),
+  input: z.unknown(),
+  clientNowMs: z.number().int().positive().optional(),
 });
 
-const SubmitMessageSchema = z.object({
-  commandId: z.string().min(1).max(128).optional(),
-  text: z.string().min(1).max(50_000),
-  model: z.string().min(1).max(128).optional(),
-  effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
-  mode: z.enum(["send", "queue", "steer"]).optional(),
-  attachments: CreateThreadSchema.shape.attachments,
-});
-
-const SnoozeSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("until_time"),
-    wakeAtMs: z.number().int().positive(),
-    reason: z.string().max(200).optional(),
-  }),
-  z.object({
-    kind: z.literal("until_event"),
-    eventTypes: z
-      .array(
-        z.enum([
-          "ci_completed",
-          "ci_failed",
-          "pr_reviewed",
-          "pr_merged",
-          "agent_completed",
-          "approval_requested",
-          "resource_reopened",
-          "any_resource_change",
-        ]),
-      )
-      .min(1),
-    resourceId: z.string().optional(),
-    reason: z.string().max(200).optional(),
-  }),
-]);
-
-const SettleSchema = z.object({
-  acknowledgedObligations: z.array(z.string()),
-  note: z.string().max(500).optional(),
-});
-
-const ApprovalSchema = z.object({
-  decision: z.enum(["approved", "denied"]),
-});
-
-const UpdatePreferencesSchema = z.object({
-  theme: z.enum(["system", "light", "dark"]).optional(),
-  defaultModel: z.string().min(1).max(128).optional(),
-  defaultEffort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
-  inactivityTimeoutMs: z.number().int().min(60_000).max(24 * 60 * 60 * 1_000).optional(),
-  maxConcurrentSandboxes: z.number().int().min(1).max(10).optional(),
-  monthlyBudgetUsd: z.number().min(1).max(1000).optional(),
-  issueAutomationRepos: z.array(z.string().max(140)).max(20).optional(),
-  issueAutomationTrustedActors: z.array(z.string().max(80)).max(50).optional(),
-});
-
-const ApiKeySchema = z.object({
-  apiKey: z.string().min(10).max(512),
-});
-
-const MockingbirdControlSchema = z.discriminatedUnion("type", [
+const EmulatorControlSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("reset") }),
   z.object({ type: z.literal("clock_advance"), value: z.union([z.string(), z.number()]) }),
   z.object({ type: z.literal("clock_freeze"), frozen: z.boolean() }),
@@ -130,20 +58,24 @@ const SimulateWebhookSchema = z.object({
     "pr_review_requested",
     "issue_reopened",
   ]),
-  owner: z.string().min(1).max(120),
-  repo: z.string().min(1).max(120),
+  owner: z.string().min(1).max(100),
+  repo: z.string().min(1).max(100),
   number: z.number().int().positive(),
-  sha: z.string().min(1).max(64).optional(),
+  sha: z.string().min(7).max(64).optional(),
   checkName: z.string().min(1).max(120).optional(),
 });
 
-const RawEmulatorWebhookSchema = z.object({
+const RawWebhookSimulationSchema = z.object({
   eventName: z.enum(["check_run", "pull_request", "pull_request_review", "issues", "release"]),
   payload: z.record(z.string(), z.unknown()),
 });
 
 export function createStarlingApp(cp: StarlingControlPlane) {
   const app = new Hono();
+  const clerkActive = isClerkConfigured({
+    secretKey: cp.clerkSecretKey,
+    publishableKey: cp.clerkPublishableKey,
+  });
 
   // Security headers on every control-plane response.
   app.use("*", async (c, next) => {
@@ -155,7 +87,7 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     }
   });
 
-  // CSRF check on state-changing API & Auth routes (excludes webhooks which use HMAC signatures).
+  // CSRF check on state-changing API routes (webhooks use HMAC-SHA256 signatures).
   app.use("/api/*", async (c, next) => {
     const check = verifyCsrfOrigin({
       method: c.req.method,
@@ -175,580 +107,264 @@ export function createStarlingApp(cp: StarlingControlPlane) {
       service: "starling",
       origin: cp.appOrigin,
       previewOrigin: cp.previewOrigin,
+      workersAiModel: cp.workersAiModel,
+      authMode: clerkActive ? "clerk" : cp.allowLocalDevLogin ? "local_dev" : "unconfigured",
       timestamp: new Date().toISOString(),
     }),
   );
 
-  // ---------- Authentication ----------
+  // ---------- Localhost Dev Mode Session (Strictly Disabled When Clerk Is Active / In Prod) ----------
 
-  app.post("/auth/local", async (c) => {
-    if (!cp.allowLocalDevLogin) {
-      return c.json({ error: "Local development login is disabled in production" }, 403);
+  const handleLocalLogin = async (c: Context) => {
+    if (!cp.allowLocalDevLogin || clerkActive) {
+      return c.json(
+        { error: "Local development login is disabled; sign in with GitHub via Clerk" },
+        403,
+      );
     }
     const body = (await c.req.json().catch(() => ({}))) as { login?: string; name?: string };
-    const login = (body.login ?? "developer").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || "developer";
+    const login =
+      (body.login ?? "developer").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40) || "developer";
     const userId = `local:${login}`;
     const profile = await cp.ensureUser({
       userId,
       login,
       name: body.name ?? "Local Developer",
+      githubConnected: true,
+      githubLogin: login,
     });
-    const cookie = await createSessionCookie(
-      { userId: profile.userId, login: profile.login, expMs: Date.now() + SESSION_TTL_MS },
-      cp.sessionSecret,
+    const cookie = await createLocalDevCookie(
+      { userId: profile.userId, login: profile.login, expMs: Date.now() + LOCAL_DEV_TTL_MS },
+      cp.previewSigningSecret,
       cp.appOrigin.startsWith("https://"),
     );
     c.header("Set-Cookie", cookie);
-    return c.json({ authenticated: true, profile });
-  });
+    return c.json({ ok: true, authenticated: true, profile });
+  };
 
-  app.get("/auth/github/start", async (c) => {
-    if (!cp.githubClientId) {
-      return c.json(
-        {
-          error:
-            "GitHub OAuth / App credentials (GITHUB_CLIENT_ID) are not configured on this deployment.",
-        },
-        503,
-      );
-    }
-    const session = await readSession(c.req.raw, cp.sessionSecret);
-    const state = randomToken(24);
-    const txOwner = session?.userId ?? `anon:${state}`;
-    await cp.saveOAuthTx(txOwner, state, "github", { redirectAfter: "/" }, Date.now() + 600_000);
-    const authUrl = new URL("https://github.com/login/oauth/authorize");
-    authUrl.searchParams.set("client_id", cp.githubClientId);
-    authUrl.searchParams.set("redirect_uri", `${cp.appOrigin}/auth/github/callback`);
-    authUrl.searchParams.set("scope", "read:user repo");
-    authUrl.searchParams.set("state", `${txOwner}|${state}`);
-    return c.redirect(authUrl.toString(), 302);
-  });
-
-  app.get("/auth/github/callback", async (c) => {
-    const code = c.req.query("code");
-    const rawState = c.req.query("state") ?? "";
-    if (!code || !rawState.includes("|") || !cp.githubClientId || !cp.githubClientSecret) {
-      return c.json({ error: "Invalid GitHub OAuth callback" }, 400);
-    }
-    const [txOwner, state] = rawState.split("|", 2) as [string, string];
-    const tx = await cp.consumeOAuthTx(txOwner, state, "github");
-    if (!tx) return c.json({ error: "Expired or invalid OAuth state" }, 400);
-
-    const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
-      method: "POST",
-      headers: { accept: "application/json", "content-type": "application/json" },
-      body: JSON.stringify({
-        client_id: cp.githubClientId,
-        client_secret: cp.githubClientSecret,
-        code,
-      }),
-    });
-    const tokenJson = (await tokenRes.json()) as { access_token?: string };
-    if (!tokenJson.access_token) {
-      return c.json({ error: "GitHub token exchange failed" }, 502);
-    }
-
-    const userRes = await fetch("https://api.github.com/user", {
-      headers: {
-        authorization: `Bearer ${tokenJson.access_token}`,
-        "user-agent": "starling-ide/1.0",
-      },
-    });
-    const ghUser = (await userRes.json()) as {
-      id: number;
-      login: string;
-      name?: string;
-      avatar_url?: string;
-    };
-    const userId = `gh:${ghUser.id}`;
-    await cp.ensureUser({
-      userId,
-      login: ghUser.login,
-      name: ghUser.name ?? null,
-      avatarUrl: ghUser.avatar_url ?? null,
-    });
-    await cp.updateUserCredentials(userId, {
-      githubToken: tokenJson.access_token,
-      githubLogin: ghUser.login,
-    });
-
-    const cookie = await createSessionCookie(
-      { userId, login: ghUser.login, expMs: Date.now() + SESSION_TTL_MS },
-      cp.sessionSecret,
-      cp.appOrigin.startsWith("https://"),
-    );
-    c.header("Set-Cookie", cookie);
-    return c.redirect("/", 302);
-  });
-
-  app.get("/auth/openai/start", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Sign in required" }, 401);
-    if (!cp.openaiSiwcStatus.enabled || !cp.openaiSiwcClientId) {
-      return c.json(
-        {
-          error: cp.openaiSiwcStatus.blocker,
-          partnerApplicationUrl: cp.openaiSiwcStatus.partnerApplicationUrl,
-        },
-        501,
-      );
-    }
-    const redirectUri = `${cp.appOrigin}/auth/openai/callback`;
-    const tx = await createSiwcTransaction(redirectUri, Date.now());
-    await cp.saveOAuthTx(
-      session.userId,
-      tx.state,
-      "openai_siwc",
-      { codeVerifier: tx.codeVerifier, nonce: tx.nonce, redirectUri },
-      tx.expiresAtMs,
-    );
-    const url = buildSiwcAuthorizationUrl(
-      {
-        issuer: cp.openaiSiwcIssuer,
-        clientId: cp.openaiSiwcClientId,
-        clientSecret: cp.openaiSiwcClientSecret,
-        redirectUri,
-      },
-      tx,
-    );
-    return c.redirect(url, 302);
-  });
-
-  app.get("/auth/openai/callback", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Sign in required" }, 401);
-    const code = c.req.query("code");
-    const state = c.req.query("state");
-    if (!code || !state || !cp.openaiSiwcClientId) {
-      return c.json({ error: "Invalid OpenAI SIWC callback" }, 400);
-    }
-    const tx = await cp.consumeOAuthTx(session.userId, state, "openai_siwc");
-    if (!tx) return c.json({ error: "Invalid or expired SIWC transaction" }, 400);
-
-    const tokens = await exchangeSiwcCode({
-      config: {
-        issuer: cp.openaiSiwcIssuer,
-        clientId: cp.openaiSiwcClientId,
-        clientSecret: cp.openaiSiwcClientSecret,
-        redirectUri: String(tx.redirectUri),
-      },
-      code,
-      codeVerifier: String(tx.codeVerifier),
-    });
-
-    await cp.updateUserCredentials(session.userId, {
-      openaiSiwcAccessToken: tokens.access_token,
-      openaiSiwcRefreshToken: tokens.refresh_token ?? null,
-      openaiSiwcExpiresAtMs: Date.now() + tokens.expires_in * 1000,
-      openaiSiwcPlanType: "chatgpt_plan",
-    });
-    return c.redirect("/?connected=openai", 302);
-  });
+  app.post("/auth/local", handleLocalLogin);
+  app.post("/auth/dev/login", handleLocalLogin);
 
   app.post("/auth/logout", (c) => {
     c.header(
       "Set-Cookie",
-      `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+      `${LOCAL_DEV_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
     );
     return c.json({ ok: true });
   });
 
-  // ---------- Session / Settings / Provider Connections ----------
+  // ---------- Authenticated Bootstrap ----------
 
   app.get("/api/me", async (c) => {
-    const session = await readSession(c.req.raw, cp.sessionSecret);
-    if (!session) {
+    const authMode = clerkActive ? "clerk" : cp.allowLocalDevLogin ? "local_dev" : "unconfigured";
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) {
       return c.json({
         authenticated: false,
-        allowLocalDevLogin: cp.allowLocalDevLogin,
+        workersAiModel: cp.workersAiModel,
+        authMode,
+        clerkPublishableKey: cp.clerkPublishableKey,
+        allowLocalDevLogin: cp.allowLocalDevLogin && !clerkActive,
         emulatorMode: Boolean(cp.emulatorMode),
-        githubOAuthConfigured: Boolean(cp.githubClientId),
-        openaiSiwc: cp.openaiSiwcStatus,
       });
     }
-    const profile = await cp.getUserProfile(session.userId);
+
+    const profile =
+      auth.login !== undefined
+        ? await cp.ensureUser({
+            userId: auth.userId,
+            login: auth.login,
+            name: auth.name ?? null,
+            avatarUrl: auth.avatarUrl ?? null,
+            githubConnected: auth.githubConnected,
+            githubLogin: auth.githubLogin ?? null,
+          })
+        : await cp.getUserProfile(auth.userId);
+
     return c.json({
       authenticated: true,
       profile,
-      allowLocalDevLogin: cp.allowLocalDevLogin,
+      workersAiModel: cp.workersAiModel,
+      authMode: auth.authMode,
+      clerkPublishableKey: cp.clerkPublishableKey,
+      allowLocalDevLogin: cp.allowLocalDevLogin && !clerkActive,
       emulatorMode: Boolean(cp.emulatorMode),
-      githubOAuthConfigured: Boolean(cp.githubClientId),
-      openaiSiwc: cp.openaiSiwcStatus,
+      githubOAuthScopes: auth.approvedScopes,
+      missingGitHubScopes: auth.missingGitHubScopes,
+      githubAuthError: auth.githubAuthError ?? null,
     });
   });
 
-  app.patch("/api/settings", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = UpdatePreferencesSchema.safeParse(await c.req.json().catch(() => null));
+  // ---------- Single SQLite-to-SQLite Synchronization Protocol ----------
+
+  app.get("/api/sync/snapshot", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await cp.getSyncSnapshot(auth.userId));
+  });
+
+  app.get("/api/sync/pull", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    const sinceRev = Number(c.req.query("sinceRev") ?? "0");
+    return c.json(await cp.pullSyncSince(auth.userId, Number.isFinite(sinceRev) ? sinceRev : 0));
+  });
+
+  app.post("/api/sync/mutate", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    const parsed = SyncMutateSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
-    const profile = await cp.updatePreferences(session.userId, parsed.data);
-    return c.json({ profile });
+    if (!(parsed.data.name in MUTATION_REGISTRY)) {
+      return c.json({ error: `Unknown mutation '${parsed.data.name}'` }, 400);
+    }
+    try {
+      const out = await cp.executeSyncMutation({
+        userId: auth.userId,
+        mutationId: parsed.data.mutationId,
+        name: parsed.data.name as SyncMutationName,
+        input: parsed.data.input,
+        clientNowMs: parsed.data.clientNowMs,
+      });
+      return c.json(out);
+    } catch (err) {
+      return mapDomainError(c, err);
+    }
   });
 
-  app.post("/api/providers/openai/api-key", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = ApiKeySchema.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: "API key must be at least 10 characters" }, 400);
-    await cp.updateUserCredentials(session.userId, { openaiApiKey: parsed.data.apiKey.trim() });
-    const profile = await cp.getUserProfile(session.userId);
-    return c.json({ profile });
+  app.get("/api/sync/ws", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    if (!cp.connectSyncWebSocket) {
+      return c.json({ error: "Sync WebSocket transport unavailable" }, 501);
+    }
+    return cp.connectSyncWebSocket(auth.userId, c.req.raw);
   });
 
-  app.delete("/api/providers/openai", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    await cp.updateUserCredentials(session.userId, {
-      openaiApiKey: null,
-      openaiSiwcAccessToken: null,
-      openaiSiwcRefreshToken: null,
-    });
-    const profile = await cp.getUserProfile(session.userId);
-    return c.json({ profile });
+  // ---------- Standalone Resource Browser-Tab Destination ----------
+
+  app.get("/resources/:threadId/:resourceId", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.text("Sign in required to open this resource", 401);
+    const threadId = c.req.param("threadId");
+    const resourceId = decodeURIComponent(c.req.param("resourceId"));
+    try {
+      if (cp.readStandaloneResource) {
+        const resolved = await cp.readStandaloneResource(auth.userId, threadId, resourceId);
+        if (!resolved) return c.text("Resource not found", 404);
+        if (resolved.kind === "redirect") return c.redirect(resolved.url, 302);
+        return c.html(
+          renderStandaloneResourceHtml({
+            title: resolved.title,
+            subtitle: resolved.subtitle,
+            content: resolved.content,
+          }),
+          200,
+          { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'" },
+        );
+      }
+
+      const snap = await cp.getThread(auth.userId, threadId);
+      if (!snap) return c.text("Thread not found", 404);
+      const resource = snap.resources.find((r) => r.id === resourceId);
+      if (!resource) return c.text("Resource not found", 404);
+      const dest = resolveResourceDestinationUrl(resource, threadId, "");
+      if (!dest.startsWith("/resources/")) {
+        return c.redirect(dest, 302);
+      }
+      const details = [
+        `Resource ID: ${resource.id}`,
+        `Type: ${resource.type}`,
+        `State: ${resource.state} (${resource.resolution})`,
+        `Role: ${resource.role}`,
+        `Synced: ${new Date(resource.lastSyncedAtMs).toISOString()}`,
+        "",
+        "Metadata:",
+        JSON.stringify(resource.metadata, null, 2),
+      ].join("\n");
+      return c.html(
+        renderStandaloneResourceHtml({
+          title: resource.displayName,
+          subtitle: resource.subtitle,
+          content: details,
+        }),
+        200,
+        { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'" },
+      );
+    } catch (err) {
+      return mapDomainError(c, err);
+    }
   });
+
+  // ---------- Usage, External Discovery & Privileged Controls ----------
 
   app.get("/api/usage", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    return c.json(await cp.getUsage(session.userId));
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await cp.getUsage(auth.userId));
   });
 
-  // ---------- Threads (flat 4-section workflow API) ----------
-
-  app.get("/api/threads", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const search = c.req.query("q") ?? undefined;
-    return c.json(await cp.listThreads(session.userId, search));
+  app.get("/api/github/repos", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await cp.listGitHubRepos(auth.userId));
   });
 
-  app.post("/api/threads", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = CreateThreadSchema.safeParse(await c.req.json().catch(() => ({})));
-    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
-    const thread = await cp.createThread({
-      userId: session.userId,
-      ...parsed.data,
-    });
-    return c.json({ thread }, 201);
-  });
-
-  app.get("/api/threads/:id", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    try {
-      const thread = await cp.getThread(session.userId, c.req.param("id"));
-      return c.json({ thread });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.get("/api/threads/:id/ws", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    if (!cp.connectThreadWebSocket) {
-      return c.json({ error: "WebSocket transport not configured" }, 501);
-    }
-    return cp.connectThreadWebSocket(session.userId, c.req.param("id"), c.req.raw);
-  });
-
-  app.post("/api/threads/:id/messages", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = SubmitMessageSchema.safeParse(await c.req.json().catch(() => null));
+  app.post("/api/threads/:id/emulator", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    const parsed = EmulatorControlSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
     try {
-      const result = await cp.submitMessage({
-        userId: session.userId,
-        threadId: c.req.param("id"),
-        commandId: parsed.data.commandId ?? randomToken(16),
-        text: parsed.data.text,
-        model: parsed.data.model,
-        effort: parsed.data.effort,
-        attachments: parsed.data.attachments,
-        mode: parsed.data.mode,
-      });
-      return c.json(result);
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.post("/api/threads/:id/interrupt", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    try {
-      const thread = await cp.interruptThread(session.userId, c.req.param("id"));
-      return c.json({ thread });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.post("/api/threads/:id/approvals/:approvalId", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = ApprovalSchema.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
-    try {
-      const thread = await cp.resolveApproval({
-        userId: session.userId,
-        threadId: c.req.param("id"),
-        approvalId: c.req.param("approvalId"),
-        decision: parsed.data.decision,
-      });
-      return c.json({ thread });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.post("/api/threads/:id/snooze", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = SnoozeSchema.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
-    try {
-      const rule = { ...parsed.data, createdAtMs: Date.now() };
-      const thread = await cp.snoozeThread(session.userId, c.req.param("id"), rule);
-      return c.json({ thread });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.delete("/api/threads/:id/snooze", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    try {
-      const thread = await cp.unsnoozeThread(session.userId, c.req.param("id"));
-      return c.json({ thread });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.post("/api/threads/:id/settle", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = SettleSchema.safeParse(await c.req.json().catch(() => ({ acknowledgedObligations: [] })));
-    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
-    try {
-      const thread = await cp.settleThread({
-        userId: session.userId,
-        threadId: c.req.param("id"),
-        acknowledgedObligations: parsed.data.acknowledgedObligations,
-        note: parsed.data.note,
-      });
-      return c.json({ thread });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.post("/api/threads/:id/reactivate", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    try {
-      const thread = await cp.reactivateThread(session.userId, c.req.param("id"));
-      return c.json({ thread });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.patch("/api/threads/:id/resources/:resourceId/role", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const body = (await c.req.json().catch(() => ({}))) as { role?: string };
-    if (body.role !== "blocking" && body.role !== "informational") {
-      return c.json({ error: "role must be 'blocking' or 'informational'" }, 400);
-    }
-    try {
-      const thread = await cp.setResourceRole(
-        session.userId,
-        c.req.param("id"),
-        decodeURIComponent(c.req.param("resourceId")),
-        body.role,
-      );
-      return c.json({ thread });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  // Contextual resource inspection endpoint (called lazily on demand).
-  app.get("/api/threads/:id/inspect/:surface", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    try {
-      const inspection = await cp.inspectThreadSurface(
-        session.userId,
-        c.req.param("id"),
-        c.req.param("surface"),
-      );
-      return c.json(inspection);
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.post("/api/threads/:id/mockingbird", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = MockingbirdControlSchema.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
-    try {
-      return c.json(await cp.controlMockingbird(session.userId, c.req.param("id"), parsed.data));
+      return c.json(await cp.controlEmulator(auth.userId, c.req.param("id"), parsed.data));
     } catch (err) {
       return mapDomainError(c, err);
     }
   });
 
   app.post("/api/sandboxes/:id/:action", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
     const action = c.req.param("action");
     if (action !== "wake" && action !== "sleep" && action !== "checkpoint" && action !== "status") {
       return c.json({ error: "Invalid sandbox action" }, 400);
     }
     try {
-      const sandbox = await cp.controlSandbox(session.userId, c.req.param("id"), action);
+      const sandbox = await cp.controlSandbox(auth.userId, c.req.param("id"), action);
       return c.json({ sandbox });
     } catch (err) {
       return mapDomainError(c, err);
     }
   });
 
-  // ---------- GitHub Discovery (for Composer attachments) ----------
+  // ---------- Localhost Emulator Testing Endpoints ----------
 
-  app.get("/api/github/repos", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    return c.json({ repos: await cp.listGitHubRepos(session.userId) });
-  });
-
-  app.get("/api/github/repos/:owner/:repo/issues", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    return c.json({
-      issues: await cp.listGitHubIssues(session.userId, c.req.param("owner"), c.req.param("repo")),
-    });
-  });
-
-  app.get("/api/github/repos/:owner/:repo/pulls", async (c) => {
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    return c.json({
-      pulls: await cp.listGitHubPulls(session.userId, c.req.param("owner"), c.req.param("repo")),
-    });
-  });
-
-  // ---------- Localhost Emulator Dev Routes (strictly disabled in production) ----------
-
-  const handleLocalWebhookSimulation = async (c: any) => {
+  const handleLocalWebhookSimulation = async (c: Context) => {
     if (!cp.allowLocalDevLogin) {
-      return c.json({ error: "Local webhook simulator is disabled in production" }, 403);
+      return c.json({ error: "Local webhook simulation is disabled in production" }, 403);
     }
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    const rawJson = await c.req.json().catch(() => null);
-
-    const rawParsed = RawEmulatorWebhookSchema.safeParse(rawJson);
-    if (rawParsed.success) {
-      if (cp.simulateRawWebhook) {
-        try {
-          return c.json(await cp.simulateRawWebhook(session.userId, rawParsed.data));
-        } catch (err) {
-          return mapDomainError(c, err);
-        }
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    const body = await c.req.json().catch(() => null);
+    const parsedSimple = SimulateWebhookSchema.safeParse(body);
+    if (parsedSimple.success) {
+      if (!cp.simulateLocalWebhook) {
+        return c.json({ error: "Webhook simulator unavailable" }, 501);
       }
-      const deliveryId = `dev_${Date.now()}_${randomToken(6)}`;
-      const rawBody = JSON.stringify(rawParsed.data.payload);
-      const sig = await hmacSha256Hex(cp.githubWebhookSecret, rawBody);
-      const webhookRes = await app.fetch(
-        new Request(`${cp.appOrigin}/webhooks/github`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-github-event": rawParsed.data.eventName,
-            "x-github-delivery": deliveryId,
-            "x-hub-signature-256": `sha256=${sig}`,
-          },
-          body: rawBody,
-        }),
-      );
-      const webhookJson = (await webhookRes.json().catch(() => ({}))) as Record<string, unknown>;
-      return c.json(
-        {
-          ok: webhookRes.ok,
-          eventName: rawParsed.data.eventName,
-          deliveryId,
-          ...webhookJson,
-        },
-        webhookRes.status as 200,
-      );
+      return c.json(await cp.simulateLocalWebhook(auth.userId, parsedSimple.data));
     }
-
-    const kindParsed = SimulateWebhookSchema.safeParse(rawJson);
-    if (!kindParsed.success) {
-      return c.json({ error: kindParsed.error.flatten() }, 400);
-    }
-
-    if (cp.simulateLocalWebhook) {
-      try {
-        return c.json(await cp.simulateLocalWebhook(session.userId, kindParsed.data));
-      } catch (err) {
-        return mapDomainError(c, err);
+    const parsedRaw = RawWebhookSimulationSchema.safeParse(body);
+    if (parsedRaw.success) {
+      if (!cp.simulateRawWebhook) {
+        return c.json({ error: "Raw webhook simulator unavailable" }, 501);
       }
+      return c.json(await cp.simulateRawWebhook(auth.userId, parsedRaw.data));
     }
-
-    const built = buildSimulatedGitHubWebhook(kindParsed.data);
-    const rawBody = JSON.stringify(built.payload);
-    const sig = await hmacSha256Hex(cp.githubWebhookSecret, rawBody);
-    const webhookRes = await app.fetch(
-      new Request(`${cp.appOrigin}/webhooks/github`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-github-event": built.eventName,
-          "x-github-delivery": built.deliveryId,
-          "x-hub-signature-256": `sha256=${sig}`,
-        },
-        body: rawBody,
-      }),
-    );
-    const webhookJson = (await webhookRes.json().catch(() => ({}))) as Record<string, unknown>;
-    return c.json(
-      {
-        ok: webhookRes.ok,
-        kind: kindParsed.data.kind,
-        eventName: built.eventName,
-        deliveryId: built.deliveryId,
-        ...webhookJson,
-      },
-      webhookRes.status as 200,
-    );
+    return c.json({ error: parsedSimple.error.flatten() }, 400);
   };
 
   app.post("/api/dev/simulate-webhook", handleLocalWebhookSimulation);
   app.post("/api/emulator/webhook", handleLocalWebhookSimulation);
-
-  app.post("/api/emulator/github/connect", async (c) => {
-    if (!cp.allowLocalDevLogin) {
-      return c.json({ error: "Local GitHub emulator connect is disabled in production" }, 403);
-    }
-    const session = await requireSession(c.req.raw, cp.sessionSecret);
-    if (!session) return c.json({ error: "Unauthorized" }, 401);
-    if (!cp.connectEmulatorGitHub) {
-      return c.json({ error: "GitHub emulator connect not available" }, 501);
-    }
-    const profile = await cp.connectEmulatorGitHub(session.userId);
-    return c.json({ ok: true, profile });
-  });
 
   // ---------- Verified GitHub Webhooks ----------
 
@@ -788,24 +404,30 @@ export function createStarlingApp(cp: StarlingControlPlane) {
       return c.json({ ignored: true, eventName });
     }
 
+    const targetUserId = await verifySignedWebhookUserParam({
+      requestUrl: c.req.url,
+      webhookSecret: cp.githubWebhookSecret,
+    });
+
     const result = await cp.handleGitHubWebhook({
       deliveryId,
       eventName,
       effect,
       rawPayload: payload,
+      targetUserId,
     });
     return c.json({ ok: true, ...result });
   });
 
-  // ---------- Isolated-origin preview handler ----------
-  // Preview traffic is verified ONLY via short-lived HMAC preview ticket, NEVER IDE session cookies.
+  // ---------- Isolated-Origin Preview Proxy ----------
+
   app.all("/preview/:sandboxId/:port/*", async (c) => {
     const sandboxId = c.req.param("sandboxId");
     const port = Number(c.req.param("port"));
     const ticket = c.req.query("ticket") ?? c.req.header("x-starling-preview-ticket") ?? "";
     const verified = await verifyPreviewTicket(
       ticket,
-      cp.sessionSecret,
+      cp.previewSigningSecret,
       sandboxId,
       port,
       Date.now(),
@@ -822,44 +444,54 @@ export function createStarlingApp(cp: StarlingControlPlane) {
   return app;
 }
 
-export async function createSessionCookie(
-  payload: SessionPayload,
+/**
+ * Signed localhost-only dev cookie used EXCLUSIVELY when `ALLOW_LOCAL_DEV_LOGIN=true`
+ * and Clerk keys are absent during local emulator development or E2E testing.
+ */
+export async function createLocalDevCookie(
+  payload: LocalDevSessionPayload,
   secret: string,
   secure: boolean,
 ): Promise<string> {
-  const encoded = btoa(JSON.stringify(payload)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const sig = await hmacSha256Hex(secret, `session:${encoded}`);
+  const encoded = btoa(JSON.stringify(payload))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+  const sig = await hmacSha256Hex(secret, `local_dev:${encoded}`);
   const value = `${encoded}.${sig}`;
   const flags = [
-    `${SESSION_COOKIE_NAME}=${value}`,
+    `${LOCAL_DEV_COOKIE_NAME}=${value}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
-    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+    `Max-Age=${Math.floor(LOCAL_DEV_TTL_MS / 1000)}`,
     ...(secure ? ["Secure"] : []),
   ];
   return flags.join("; ");
 }
 
-export async function readSession(
+export async function readLocalDevCookie(
   request: Request,
   secret: string,
-): Promise<SessionPayload | null> {
+): Promise<LocalDevSessionPayload | null> {
   const cookieHeader = request.headers.get("cookie");
   if (!cookieHeader) return null;
   const cookies = cookieHeader.split(";").map((part) => part.trim());
-  const match = cookies.find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
+  const match = cookies.find((c) => c.startsWith(`${LOCAL_DEV_COOKIE_NAME}=`));
   if (!match) return null;
-  const token = match.slice(`${SESSION_COOKIE_NAME}=`.length);
+  const token = match.slice(`${LOCAL_DEV_COOKIE_NAME}=`.length);
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [encoded, providedSig] = parts as [string, string];
-  const expectedSig = await hmacSha256Hex(secret, `session:${encoded}`);
+  const expectedSig = await hmacSha256Hex(secret, `local_dev:${encoded}`);
   const enc = new TextEncoder();
   if (!constantTimeEqual(enc.encode(providedSig), enc.encode(expectedSig))) return null;
   try {
-    const padded = encoded.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(encoded.length / 4) * 4, "=");
-    const payload = JSON.parse(atob(padded)) as SessionPayload;
+    const padded = encoded
+      .replace(/-/g, "+")
+      .replace(/_/g, "/")
+      .padEnd(Math.ceil(encoded.length / 4) * 4, "=");
+    const payload = JSON.parse(atob(padded)) as LocalDevSessionPayload;
     if (payload.expMs <= Date.now()) return null;
     return payload;
   } catch {
@@ -867,11 +499,10 @@ export async function readSession(
   }
 }
 
-async function requireSession(request: Request, secret: string): Promise<SessionPayload | null> {
-  return readSession(request, secret);
-}
-
-function mapDomainError(c: { json: (body: unknown, status?: any) => Response }, err: unknown): Response {
+function mapDomainError(
+  c: { json: (body: unknown, status?: any) => Response },
+  err: unknown,
+): Response {
   if (err instanceof AuthorizationError) {
     return c.json({ error: err.message }, 403);
   }
@@ -879,7 +510,10 @@ function mapDomainError(c: { json: (body: unknown, status?: any) => Response }, 
   if (message.includes("not found") || message.includes("does not exist")) {
     return c.json({ error: message }, 404);
   }
-  if (message.includes("requires explicitly acknowledging") || message.includes("ACTIVE_AGENT_RUNNING")) {
+  if (
+    message.includes("requires explicitly acknowledging") ||
+    message.includes("ACTIVE_AGENT_RUNNING")
+  ) {
     return c.json({ error: message }, 409);
   }
   return c.json({ error: message }, 500);
@@ -932,7 +566,8 @@ export function buildSimulatedGitHubWebhook(
             merged: true,
             draft: false,
             updated_at: nowIso,
-            html_url: meta?.htmlUrl ?? `https://github.com/${input.owner}/${input.repo}/pull/${input.number}`,
+            html_url:
+              meta?.htmlUrl ?? `https://github.com/${input.owner}/${input.repo}/pull/${input.number}`,
             head: { ref: headRef, sha },
             base: { ref: baseRef },
           },
@@ -979,7 +614,8 @@ export function buildSimulatedGitHubWebhook(
             merged: false,
             draft: false,
             updated_at: nowIso,
-            html_url: meta?.htmlUrl ?? `https://github.com/${input.owner}/${input.repo}/pull/${input.number}`,
+            html_url:
+              meta?.htmlUrl ?? `https://github.com/${input.owner}/${input.repo}/pull/${input.number}`,
             head: { ref: headRef, sha },
             base: { ref: baseRef },
           },
@@ -999,11 +635,53 @@ export function buildSimulatedGitHubWebhook(
             state: "open",
             state_reason: "reopened",
             updated_at: nowIso,
-            html_url: meta?.htmlUrl ?? `https://github.com/${input.owner}/${input.repo}/issues/${input.number}`,
+            html_url:
+              meta?.htmlUrl ??
+              `https://github.com/${input.owner}/${input.repo}/issues/${input.number}`,
             user: { login: meta?.authorLogin ?? input.owner },
             labels: [{ name: "bug" }],
           },
         },
       };
   }
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function renderStandaloneResourceHtml(params: {
+  title: string;
+  subtitle: string;
+  content: string;
+}): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(params.title)} · Starling</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; line-height: 1.5; background: Canvas; color: CanvasText; }
+    header { padding: 14px 20px; border-bottom: 1px solid color-mix(in srgb, CanvasText 14%, transparent); display: flex; flex-direction: column; gap: 2px; }
+    h1 { margin: 0; font-size: 15px; font-weight: 600; }
+    p { margin: 0; font-size: 12px; opacity: 0.7; }
+    main { padding: 20px; max-width: 960px; }
+    pre { margin: 0; padding: 14px 16px; border-radius: 10px; border: 1px solid color-mix(in srgb, CanvasText 14%, transparent); overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>${escapeHtml(params.title)}</h1>
+    <p>${escapeHtml(params.subtitle)}</p>
+  </header>
+  <main><pre>${escapeHtml(params.content)}</pre></main>
+</body>
+</html>`;
 }

@@ -4,12 +4,14 @@
  * Runs natively on Node 24/26 TypeScript stripping with zero external build step.
  *
  * Enforces:
- *  1. Zero circular imports across `src/`
- *  2. Pure `src/domain/` boundary (no worker/web/integrations/cloudflare/node:fs/child_process/HTTP clients)
+ *  1. Zero circular imports across `src/` (including `@sync/` alias)
+ *  2. Pure `src/domain/` boundary (no worker/web/sync/integrations/cloudflare/node:fs/child_process/HTTP clients)
  *  3. Zero raw hex (#xxx) or rgb()/rgba()/hsl()/hsla() colors in `src/web/` outside `src/web/styles/theme.css`
- *  4. Zero competing DB/infra dependencies in `package.json` or `wrangler.jsonc`
- *  5. Zero fabricated Claude/Gemini/Grok coding-agent provider stubs in `src/`
- *  6. Canonical product vocabulary (sidebar sections Attention/Working/Snoozed/Settled + `docs/GLOSSARY.md`)
+ *  4. Zero competing DB, infra, frontend state/query, external AI SDK, or legacy GitHub OAuth dependencies
+ *  5. Cloudflare Workers AI exclusive — zero external AI coding agent runtimes or BYOK API-key settings in `src/`
+ *  6. Clerk exclusive authentication & zero integrated viewers in `src/`
+ *  7. SQLite replication boundary enforcement (`src/sync/schema.ts`, `primitives.ts`, `react.tsx`)
+ *  8. Canonical product vocabulary & glossary integrity (`docs/GLOSSARY.md`, `ThreadSection`, `ThreadsPane.tsx`)
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -79,6 +81,8 @@ function resolveSrcImport(fromFile: string, specifier: string): string | null {
     candidateBase = path.resolve(path.dirname(fromFile), specifier);
   } else if (specifier.startsWith("@domain/")) {
     candidateBase = path.join(SRC_DIR, "domain", specifier.slice("@domain/".length));
+  } else if (specifier.startsWith("@sync/")) {
+    candidateBase = path.join(SRC_DIR, "sync", specifier.slice("@sync/".length));
   } else if (specifier.startsWith("@integrations/")) {
     candidateBase = path.join(SRC_DIR, "integrations", specifier.slice("@integrations/".length));
   } else if (specifier.startsWith("@worker/")) {
@@ -102,6 +106,31 @@ function resolveSrcImport(fromFile: string, specifier: string): string | null {
     }
   }
   return null;
+}
+
+function readPackageJson(): {
+  dependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+} {
+  const pkgPath = path.join(ROOT, "package.json");
+  return JSON.parse(readFileSync(pkgPath, "utf8")) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+    optionalDependencies?: Record<string, string>;
+    peerDependencies?: Record<string, string>;
+  };
+}
+
+function hasNamedExport(source: string, exportName: string): boolean {
+  const escaped = exportName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const directPattern = new RegExp(
+    `\\bexport\\s+(?:async\\s+)?(?:const|let|var|function|class|type|interface)\\s+${escaped}\\b`,
+  );
+  if (directPattern.test(source)) return true;
+  const bracePattern = new RegExp(`\\bexport\\s+(?:type\\s+)?\\{[^}]*\\b${escaped}\\b[^}]*\\}`);
+  return bracePattern.test(source);
 }
 
 // ----------------------------------------------------------------------------
@@ -192,15 +221,21 @@ function checkDomainPurity(): CheckResult {
     "superagent",
     "openai",
     "hono",
+    "react",
+    "react-dom",
   ]);
 
   const forbiddenPrefixes = [
     "cloudflare:",
     "@worker/",
     "@web/",
+    "@sync/",
     "@integrations/",
     "@octokit/",
     "@cloudflare/",
+    "@clerk/",
+    "@sqlite.org/",
+    "@heroui/",
   ];
 
   for (const file of domainFiles) {
@@ -255,7 +290,6 @@ function checkWebColorTokens(): CheckResult {
       if (hexMatches) {
         for (const raw of hexMatches) {
           const token = raw.trim().replace(/^['"`(\[,=]+/, "");
-          // Ignore issue/PR number template interpolation like `#${num}` (already excluded) or pure numeric prose after "PR " / "Issue "
           if (/PR\s+$|Issue\s+$/i.test(line.slice(0, Math.max(0, line.indexOf(token))))) {
             continue;
           }
@@ -278,19 +312,14 @@ function checkWebColorTokens(): CheckResult {
 }
 
 // ----------------------------------------------------------------------------
-// Check 4: Zero competing DB/infra dependencies
+// Check 4: Zero competing DB/infra/state/AI/OAuth dependencies
 // ----------------------------------------------------------------------------
 function checkNoCompetingInfraDeps(): CheckResult {
   const violations: string[] = [];
-  const pkgPath = path.join(ROOT, "package.json");
-  const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
-    dependencies?: Record<string, string>;
-    devDependencies?: Record<string, string>;
-    optionalDependencies?: Record<string, string>;
-    peerDependencies?: Record<string, string>;
-  };
+  const pkg = readPackageJson();
 
   const bannedPackages = new Set([
+    // Competing databases, ORMs, queues, BaaS
     "prisma",
     "@prisma/client",
     "drizzle-orm",
@@ -319,6 +348,25 @@ function checkNoCompetingInfraDeps(): CheckResult {
     "@cloudflare/kv-asset-handler",
     "amqplib",
     "kafkajs",
+    // Competing frontend state/query libraries (replaced by SQLite WASM reactive sync)
+    "redux",
+    "@reduxjs/toolkit",
+    "zustand",
+    "@tanstack/react-query",
+    "swr",
+    "mobx",
+    "recoil",
+    "jotai",
+    // External AI SDKs (Cloudflare Workers AI exclusive)
+    "openai",
+    "@openai/codex",
+    "@anthropic-ai/sdk",
+    "@google/genai",
+    "@google/generative-ai",
+    "@crvouga/mockingbird-service-openai",
+    // Legacy GitHub OAuth / App packages (Clerk manages GitHub OAuth)
+    "@octokit/auth-app",
+    "@octokit/oauth-methods",
   ]);
 
   const sections: readonly (keyof typeof pkg)[] = [
@@ -332,7 +380,7 @@ function checkNoCompetingInfraDeps(): CheckResult {
     if (!deps) continue;
     for (const depName of Object.keys(deps)) {
       if (bannedPackages.has(depName)) {
-        violations.push(`package.json (${section}): competing DB/infra dependency '${depName}' is disallowed`);
+        violations.push(`package.json (${section}): disallowed dependency '${depName}'`);
       }
     }
   }
@@ -346,42 +394,67 @@ function checkNoCompetingInfraDeps(): CheckResult {
         violations.push(`wrangler.jsonc: competing Cloudflare storage/queue binding '${binding}' is disallowed`);
       }
     }
+    if (/"ThreadDO"\b|"THREADS"\b/.test(wranglerText)) {
+      violations.push("wrangler.jsonc: legacy ThreadDO/THREADS binding is disallowed (2-DO architecture: UserDO + SandboxDO only)");
+    }
   }
 
-  return { name: "Zero competing DB/infra dependencies", violations };
+  return { name: "Zero competing DB/infra/state dependencies", violations };
 }
 
 // ----------------------------------------------------------------------------
-// Check 5: Zero fabricated Claude/Gemini/Grok coding-agent provider stubs
+// Check 5: Cloudflare Workers AI exclusive — zero external AI coding agent runtimes
 // ----------------------------------------------------------------------------
-function checkNoFabricatedAgentStubs(srcFiles: readonly string[]): CheckResult {
+function checkWorkersAiExclusive(srcFiles: readonly string[]): CheckResult {
   const violations: string[] = [];
-  const bannedFilePattern = /(?:^|\/)(?:claude|anthropic|gemini|grok|xai)(?:[._/-]|$)/i;
-  const bannedImportPattern = /^(@anthropic-ai\/|@google\/gen|@google\/generative-ai|xai-sdk|grok)/i;
+
+  const requiredFiles = [
+    path.join(SRC_DIR, "domain", "ai-config.ts"),
+    path.join(SRC_DIR, "integrations", "workers-ai", "agent.ts"),
+  ];
+  for (const reqFile of requiredFiles) {
+    if (!existsSync(reqFile)) {
+      violations.push(`Missing required Workers AI module: ${rel(reqFile)}`);
+    }
+  }
+
+  const bannedFilePattern = /(?:^|\/)(?:codex|openai|siwc|claude|anthropic|gemini|grok|xai)(?:[._/-]|$)/i;
+  const bannedImportPattern =
+    /^(?:openai|@openai\/|@anthropic-ai\/|@google\/gen|@google\/generative-ai|xai-sdk|grok|@crvouga\/mockingbird-service-openai)/i;
   const bannedCodePatterns: readonly { label: string; regex: RegExp }[] = [
     {
-      label: "fabricated provider class/adapter",
-      regex: /\b(?:class|interface|type|function|const)\s+(?:Claude|Anthropic|Gemini|Grok|Xai)[A-Za-z0-9_]*(?:Provider|Client|Agent|Adapter|Stub)\b/,
+      label: "external AI coding-agent provider class/adapter",
+      regex:
+        /\b(?:class|interface|type|function|const)\s+(?:Codex|OpenAI|OpenAi|Siwc|SIWC|Claude|Anthropic|Gemini|Grok|Xai)[A-Za-z0-9_]*(?:Provider|Client|Agent|Adapter|Stub|Transport|Server)\b/,
     },
     {
-      label: "non-Codex providerId literal",
-      regex: /\bproviderId\s*[:=]\s*["'](?:claude|anthropic|gemini|grok|xai)["']/i,
+      label: "external AI providerId literal",
+      regex: /\bproviderId\s*[:=]\s*["'](?:codex|openai|claude|anthropic|gemini|grok|xai)["']/i,
     },
     {
-      label: "non-Codex CodingAgentProvider implementation",
-      regex: /implements\s+CodingAgentProvider[\s\S]{0,160}?(?:claude|anthropic|gemini|grok)/i,
+      label: "legacy CodingAgentProvider or codex app-server runtime reference",
+      regex: /\bCodingAgentProvider\b|\bcodex\s+app-server\b/i,
+    },
+    {
+      label: "disallowed BYOK / external AI API-key or SIWC setting",
+      regex:
+        /\b(?:openaiApiKey|OPENAI_API_KEY|OPENAI_SIWC_CLIENT_ID|OPENAI_SIWC_CLIENT_SECRET|anthropicApiKey|ANTHROPIC_API_KEY|geminiApiKey|GEMINI_API_KEY|allowApiKeyFallbackOnSubscriptionExhausted|getSiwcFeatureStatus)\b/,
+    },
+    {
+      label: "direct external AI vendor API endpoint",
+      regex: /https?:\/\/(?:api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com)/i,
     },
   ];
 
   for (const file of srcFiles) {
     const relative = rel(file);
     if (bannedFilePattern.test(relative)) {
-      violations.push(`${relative}: fabricated multi-agent provider filename is disallowed`);
+      violations.push(`${relative}: external AI coding-agent adapter filename is disallowed`);
     }
     const content = readFileSync(file, "utf8");
     for (const spec of extractModuleSpecifiers(content)) {
       if (bannedImportPattern.test(spec)) {
-        violations.push(`${relative}: disallowed coding-agent provider SDK import '${spec}'`);
+        violations.push(`${relative}: disallowed external AI SDK import '${spec}'`);
       }
     }
     const cleaned = stripComments(content);
@@ -392,16 +465,129 @@ function checkNoFabricatedAgentStubs(srcFiles: readonly string[]): CheckResult {
     }
   }
 
-  return { name: "Zero fabricated Claude/Gemini/Grok provider stubs", violations };
+  return {
+    name: "Cloudflare Workers AI exclusive — zero external AI coding agent runtimes",
+    violations,
+  };
 }
 
 // ----------------------------------------------------------------------------
-// Check 6: Canonical product vocabulary & glossary integrity
+// Check 6: Clerk exclusive authentication & zero integrated viewers
+// ----------------------------------------------------------------------------
+function checkClerkAndZeroViewers(srcFiles: readonly string[]): CheckResult {
+  const violations: string[] = [];
+
+  const clerkAuthPath = path.join(SRC_DIR, "integrations", "clerk", "auth.ts");
+  if (!existsSync(clerkAuthPath)) {
+    violations.push("src/integrations/clerk/auth.ts is missing");
+  }
+
+  const pkg = readPackageJson();
+  if (!pkg.dependencies?.["@clerk/react"]) {
+    violations.push("package.json (dependencies): required '@clerk/react' is missing");
+  }
+  if (!pkg.dependencies?.["@clerk/backend"]) {
+    violations.push("package.json (dependencies): required '@clerk/backend' is missing");
+  }
+
+  const webDirPrefix = path.normalize(path.join(SRC_DIR, "web")) + path.sep;
+
+  const bannedAuthRules: readonly { label: string; regex: RegExp }[] = [
+    { label: "custom GitHub OAuth start route '/auth/github/start'", regex: /\/auth\/github\/start\b/ },
+    { label: "custom GitHub OAuth callback route '/auth/github/callback'", regex: /\/auth\/github\/callback\b/ },
+    { label: "legacy credential table 'private_github_credentials'", regex: /\bprivate_github_credentials\b/ },
+    { label: "legacy OAuth table 'private_oauth_transactions'", regex: /\bprivate_oauth_transactions\b/ },
+  ];
+
+  const bannedViewerRules: readonly { label: string; regex: RegExp; webOnly?: boolean }[] = [
+    { label: "integrated viewer symbol 'ResourceViewer'", regex: /\bResourceViewer\b/ },
+    { label: "legacy inspection metadata helper 'defaultInspectionForType'", regex: /\bdefaultInspectionForType\b/ },
+    { label: "embedded <iframe> element in src/web/", regex: /<iframe\b/i, webOnly: true },
+  ];
+
+  for (const file of srcFiles) {
+    const relative = rel(file);
+    const normalized = path.normalize(file);
+    const isWebFile = normalized.startsWith(webDirPrefix);
+    const cleaned = stripComments(readFileSync(file, "utf8"));
+
+    for (const rule of bannedAuthRules) {
+      if (rule.regex.test(cleaned)) {
+        violations.push(`${relative}: disallowed ${rule.label}`);
+      }
+    }
+    for (const rule of bannedViewerRules) {
+      if (rule.webOnly && !isWebFile) continue;
+      if (rule.regex.test(cleaned)) {
+        violations.push(`${relative}: disallowed ${rule.label}`);
+      }
+    }
+  }
+
+  return {
+    name: "Clerk exclusive authentication & zero integrated viewers",
+    violations,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// Check 7: SQLite replication boundary enforcement
+// ----------------------------------------------------------------------------
+function checkSqliteReplicationBoundary(): CheckResult {
+  const violations: string[] = [];
+
+  const schemaPath = path.join(SRC_DIR, "sync", "schema.ts");
+  if (!existsSync(schemaPath)) {
+    violations.push("src/sync/schema.ts is missing");
+  } else {
+    const schemaText = stripComments(readFileSync(schemaPath, "utf8"));
+    const requiredExports = [
+      "REPLICATED_TABLES",
+      "PRIVATE_SERVER_TABLES",
+      "FORBIDDEN_REPLICATED_COLUMNS",
+      "sanitizeRowForReplication",
+    ];
+    for (const name of requiredExports) {
+      if (!hasNamedExport(schemaText, name)) {
+        violations.push(`src/sync/schema.ts: missing required replication boundary export '${name}'`);
+      }
+    }
+  }
+
+  const primitivesPath = path.join(SRC_DIR, "sync", "primitives.ts");
+  if (!existsSync(primitivesPath)) {
+    violations.push("src/sync/primitives.ts is missing");
+  } else {
+    const text = stripComments(readFileSync(primitivesPath, "utf8"));
+    for (const name of ["defineQuery", "defineMutation"]) {
+      if (!hasNamedExport(text, name)) {
+        violations.push(`src/sync/primitives.ts: missing required sync primitive '${name}'`);
+      }
+    }
+  }
+
+  const reactSyncPath = path.join(SRC_DIR, "sync", "react.tsx");
+  if (!existsSync(reactSyncPath)) {
+    violations.push("src/sync/react.tsx is missing");
+  } else {
+    const text = stripComments(readFileSync(reactSyncPath, "utf8"));
+    for (const name of ["useQuery", "useMutation"]) {
+      if (!hasNamedExport(text, name)) {
+        violations.push(`src/sync/react.tsx: missing required React sync hook '${name}'`);
+      }
+    }
+  }
+
+  return { name: "SQLite replication boundary enforcement", violations };
+}
+
+// ----------------------------------------------------------------------------
+// Check 8: Canonical product vocabulary & glossary integrity
 // ----------------------------------------------------------------------------
 function checkCanonicalVocabulary(): CheckResult {
   const violations: string[] = [];
 
-  // 6a. docs/GLOSSARY.md exists and contains all required canonical terms.
+  // 8a. docs/GLOSSARY.md exists and contains all required canonical terms (zero-viewer model).
   const glossaryPath = path.join(ROOT, "docs", "GLOSSARY.md");
   if (!existsSync(glossaryPath)) {
     violations.push("docs/GLOSSARY.md is missing");
@@ -411,20 +597,19 @@ function checkCanonicalVocabulary(): CheckResult {
       // Core concepts
       "Thread",
       "Resource",
-      "Viewer",
       "Association",
       "Agent",
       "Message",
       "Run",
       "Sandbox",
       "Checkpoint",
-      // External resources
+      "Emulator",
+      // External & runtime resources
       "Repository",
       "Branch",
       "Pull Request",
       "Issue",
       "Deployment",
-      "Service",
       "File",
       "URL",
       "Preview",
@@ -445,7 +630,7 @@ function checkCanonicalVocabulary(): CheckResult {
     }
   }
 
-  // 6b. Domain ThreadSection must be strictly attention | working | snoozed | settled.
+  // 8b. Domain ThreadSection must be strictly attention | working | snoozed | settled.
   const lifecyclePath = path.join(SRC_DIR, "domain", "lifecycle.ts");
   if (!existsSync(lifecyclePath)) {
     violations.push("src/domain/lifecycle.ts is missing");
@@ -468,7 +653,7 @@ function checkCanonicalVocabulary(): CheckResult {
     }
   }
 
-  // 6c. UI sidebar sections in ThreadsPane.tsx must be strictly Attention, Working, Snoozed, Settled.
+  // 8c. UI sidebar sections in ThreadsPane.tsx must be strictly Attention, Working, Snoozed, Settled.
   const threadsPanePath = path.join(SRC_DIR, "web", "components", "ThreadsPane.tsx");
   if (!existsSync(threadsPanePath)) {
     violations.push("src/web/components/ThreadsPane.tsx is missing");
@@ -505,7 +690,9 @@ function main(): void {
     checkDomainPurity(),
     checkWebColorTokens(),
     checkNoCompetingInfraDeps(),
-    checkNoFabricatedAgentStubs(srcFiles),
+    checkWorkersAiExclusive(srcFiles),
+    checkClerkAndZeroViewers(srcFiles),
+    checkSqliteReplicationBoundary(),
     checkCanonicalVocabulary(),
   ];
 

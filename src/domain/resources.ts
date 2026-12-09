@@ -11,7 +11,8 @@ export type ResourceType =
   | "sandbox"
   | "preview"
   | "mockingbird_fleet"
-  | "artifact";
+  | "artifact"
+  | "url";
 
 export type ResourceRole = "blocking" | "informational";
 
@@ -26,7 +27,6 @@ export type ResourceResolution =
 export type ResourceSource = "user" | "agent_tool" | "webhook" | "system";
 
 export type ResourceActionKind =
-  | "inspect"
   | "open_external"
   | "open_preview"
   | "enable_automerge"
@@ -37,7 +37,6 @@ export type ResourceActionKind =
   | "checkpoint_sandbox"
   | "reset_fleet"
   | "export_fleet_snapshot"
-  | "capture_screenshot"
   | "remove_association";
 
 export interface ResourceAction {
@@ -45,25 +44,6 @@ export interface ResourceAction {
   readonly label: string;
   readonly destructive?: boolean;
   readonly requiresApproval?: boolean;
-}
-
-export interface InspectionCapabilities {
-  readonly surface:
-    | "preview"
-    | "services"
-    | "changes"
-    | "pull_request"
-    | "issue"
-    | "checks"
-    | "logs"
-    | "artifacts"
-    | "none";
-  readonly canInspectDiff: boolean;
-  readonly canInspectLogs: boolean;
-  readonly canInspectPreview: boolean;
-  readonly canInspectServices: boolean;
-  readonly canInspectChecks: boolean;
-  readonly canInspectArtifact: boolean;
 }
 
 export interface ResourceMetadata {
@@ -95,6 +75,11 @@ export interface ResourceMetadata {
   readonly environment?: string;
 }
 
+/**
+ * Pure, destination-first resource association.
+ * Clicking a resource opens its destination URL in a separate browser tab —
+ * never inside an embedded viewer.
+ */
 export interface ResourceAssociation {
   readonly id: string;
   readonly type: ResourceType;
@@ -106,7 +91,6 @@ export interface ResourceAssociation {
   readonly source: ResourceSource;
   readonly url?: string;
   readonly availableActions: readonly ResourceAction[];
-  readonly inspection: InspectionCapabilities;
   readonly metadata: ResourceMetadata;
   readonly lastSyncedAtMs: number;
   readonly staleAfterMs: number | null;
@@ -125,7 +109,8 @@ export type CanonicalResourceKeyInput =
   | { type: "sandbox"; sandboxId: string }
   | { type: "preview"; sandboxId: string; port: number }
   | { type: "mockingbird_fleet"; sandboxId: string; fleetId?: string }
-  | { type: "artifact"; artifactId: string };
+  | { type: "artifact"; artifactId: string }
+  | { type: "url"; url: string };
 
 export function canonicalResourceId(input: CanonicalResourceKeyInput): string {
   switch (input.type) {
@@ -151,99 +136,34 @@ export function canonicalResourceId(input: CanonicalResourceKeyInput): string {
       return `mockingbird:${input.sandboxId}:${input.fleetId ?? "default"}`;
     case "artifact":
       return `artifact:${input.artifactId}`;
+    case "url":
+      return `url:${input.url.trim().toLowerCase()}`;
     default:
       return assertNever(input, "Unknown resource key type");
   }
 }
 
-export function defaultInspectionForType(type: ResourceType): InspectionCapabilities {
-  switch (type) {
-    case "preview":
-      return {
-        surface: "preview",
-        canInspectDiff: false,
-        canInspectLogs: true,
-        canInspectPreview: true,
-        canInspectServices: false,
-        canInspectChecks: false,
-        canInspectArtifact: false,
-      };
-    case "mockingbird_fleet":
-      return {
-        surface: "services",
-        canInspectDiff: false,
-        canInspectLogs: true,
-        canInspectPreview: false,
-        canInspectServices: true,
-        canInspectChecks: false,
-        canInspectArtifact: false,
-      };
-    case "github_branch":
-    case "github_repo":
-      return {
-        surface: "changes",
-        canInspectDiff: true,
-        canInspectLogs: false,
-        canInspectPreview: false,
-        canInspectServices: false,
-        canInspectChecks: false,
-        canInspectArtifact: false,
-      };
-    case "github_pr":
-      return {
-        surface: "pull_request",
-        canInspectDiff: true,
-        canInspectLogs: false,
-        canInspectPreview: false,
-        canInspectServices: false,
-        canInspectChecks: true,
-        canInspectArtifact: false,
-      };
-    case "github_issue":
-      return {
-        surface: "issue",
-        canInspectDiff: false,
-        canInspectLogs: false,
-        canInspectPreview: false,
-        canInspectServices: false,
-        canInspectChecks: false,
-        canInspectArtifact: false,
-      };
-    case "github_check":
-    case "github_release":
-      return {
-        surface: "checks",
-        canInspectDiff: false,
-        canInspectLogs: true,
-        canInspectPreview: false,
-        canInspectServices: false,
-        canInspectChecks: true,
-        canInspectArtifact: false,
-      };
-    case "sandbox":
-    case "agent_session":
-      return {
-        surface: "logs",
-        canInspectDiff: type === "sandbox",
-        canInspectLogs: true,
-        canInspectPreview: false,
-        canInspectServices: type === "sandbox",
-        canInspectChecks: false,
-        canInspectArtifact: false,
-      };
-    case "artifact":
-      return {
-        surface: "artifacts",
-        canInspectDiff: false,
-        canInspectLogs: false,
-        canInspectPreview: false,
-        canInspectServices: false,
-        canInspectChecks: false,
-        canInspectArtifact: true,
-      };
-    default:
-      return assertNever(type, "Unknown resource type");
+/**
+ * Resolves the browser-tab destination URL for any associated resource.
+ * External resources open directly on GitHub / Mockingbird / isolated Preview origins;
+ * internal resources (files, artifacts, sandbox logs) open on a standalone, directly
+ * addressable authenticated route in a new browser tab.
+ */
+export function resolveResourceDestinationUrl(
+  resource: ResourceAssociation,
+  threadId: string,
+  appOrigin = "",
+): string {
+  const direct =
+    resource.url ??
+    resource.metadata.previewUrl ??
+    resource.metadata.dashboardUrl ??
+    resource.metadata.workflowUrl;
+  if (direct && (direct.startsWith("https://") || direct.startsWith("http://") || direct.startsWith("/"))) {
+    return direct;
   }
+  const base = appOrigin.replace(/\/+$/, "");
+  return `${base}/resources/${encodeURIComponent(threadId)}/${encodeURIComponent(resource.id)}`;
 }
 
 export function derivePullRequestResolution(params: {
@@ -362,7 +282,6 @@ export function upsertResourceAssociation(
   const merged: ResourceAssociation = {
     ...current,
     ...incoming,
-    // Preserve explicit blocking role if upgraded by user or system unless explicitly changed by user
     role: incoming.source === "user" ? incoming.role : current.role === "blocking" ? "blocking" : incoming.role,
     metadata: { ...current.metadata, ...incoming.metadata },
   };

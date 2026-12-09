@@ -1,89 +1,124 @@
 # Starling Security Model
 
-This document defines Starling's threat model, distinguishes controls that are **verifiable in this repository** from controls that are **platform-enforced by Cloudflare**, and specifies every boundary protecting user credentials, tenant data, and browser sessions.
+This document defines Starling's threat model, distinguishes controls **verifiable in this repository** from controls **platform-enforced by Cloudflare and Clerk**, and documents every boundary protecting user identities, GitHub OAuth tokens, tenant data, sandboxes, and browser sessions.
 
 ---
 
 ## Threat Model
 
 ### Protected Assets
-1. **Provider & VCS Credentials**: User OpenAI API keys, Sign in with ChatGPT OAuth access/refresh tokens, and GitHub OAuth tokens stored in `UserDO`.
-2. **Control-Plane Sessions**: `starling_session` cookies granting API and WebSocket access to a user's threads, settings, and sandboxes.
-3. **Tenant State**: SQLite Durable Object records (`UserDO`, `ThreadDO`, `SandboxDO`) and R2 checkpoint archives.
-4. **Repository & Supply-Chain Integrity**: Preventing untrusted repository code, malicious GitHub issue text, or compromised previews from executing unauthorized actions or exfiltrating secrets.
+1. **User Identity & Sessions**: Clerk session JWTs granting access to a user's `UserDO` sync endpoints, threads, preferences, and sandboxes.
+2. **GitHub OAuth Access Tokens**: Delegated GitHub credentials held exclusively by Clerk (`app_3NDv5ePG46m06SIFWzAEdUqx9oY`) and fetched on demand server-side (`repo`, `workflow`, `read:org`, `read:user`, `user:email`).
+3. **Tenant State**: Per-user `UserDO` SQLite tables, `SandboxDO` SQLite leases/manifests, local browser SQLite WASM OPFS replicas, and tenant-scoped R2 checkpoint archives.
+4. **Workers AI Inference & Compute Quotas**: Per-user monthly budget caps, run token budgets, and sandbox concurrency limits enforced outside the agent loop.
+5. **Repository & Supply-Chain Integrity**: Preventing untrusted repository code, malicious GitHub issue text, or untrusted app previews from executing unauthorized actions or exfiltrating credentials.
 
 ### Adversaries & Untrusted Inputs
-- **Malicious repository code / dependencies** executing inside a `Sandbox` (build scripts, tests, dev servers).
-- **Prompt injection** embedded in GitHub issue bodies, PR comments, repository files, or tool outputs.
-- **Untrusted preview pages** rendered in the user's browser while inspecting a running sandbox application.
-- **External internet callers** attempting CSRF, webhook forgery/replay, or cross-tenant ID enumeration.
+- **Malicious repository code / dependencies** executing inside a disposable `Sandbox` (build scripts, tests, dev servers).
+- **Prompt injection** embedded in GitHub issue bodies, PR comments, repository files, or command outputs.
+- **Untrusted preview pages** opened in a separate browser tab while inspecting a running sandbox application.
+- **External internet callers** attempting CSRF, webhook forgery/replay, cross-tenant ID enumeration, or SSRF against internal endpoints.
 
 ---
 
-## Verifiable vs Platform-Enforced Boundaries
+## Verifiable vs. Platform-Enforced Boundaries
 
-Starling never overclaims security guarantees that application code cannot independently verify:
+Starling explicitly separates guarantees verifiable inside this repository from guarantees provided by Cloudflare and Clerk infrastructure:
 
 | Security Property | Boundary Type | How It Works / Limits |
 | --- | --- | --- |
-| Tenant ownership checks on Threads & Sandboxes | **Verifiable (in-repo)** | `assertTenantOwnsResource` enforced in `ThreadCore` and `SandboxCore`; covered by unit/security tests. |
-| Tenant-scoped R2 key isolation & traversal prevention | **Verifiable (in-repo)** | `tenantR2Key` strips unsafe path characters and rejects `.` / `..` segments. |
-| Outbound allowlist, HTTPS-only credential injection, SSRF IP blocklist | **Verifiable (in-repo policy)** + **Platform-enforced (wiring)** | `decideOutboundRequest` and `Outbound.fetch` are unit-tested in-repo; actual interception of all container egress depends on Cloudflare Containers outbound routing configuration. |
-| Container kernel / VM / memory isolation between tenants | **Platform-enforced (Cloudflare)** | Enforced by Cloudflare Containers runtime isolation; Starling cannot independently audit the underlying hypervisor. |
-| Durable Object SQLite & R2 encryption at rest, edge TLS | **Platform-enforced (Cloudflare)** | Provided by Cloudflare infrastructure; Starling relies on Cloudflare TLS termination and storage encryption. |
-| Session cookie signing, CSRF origin checks, security headers | **Verifiable (in-repo)** | HMAC-SHA256 signed cookies, `verifyCsrfOrigin`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`. |
-| Preview origin isolation & short-lived preview tickets | **Verifiable (in-repo)** + **Platform-enforced (DNS/TLS)** | Worker routes `*.preview.starling.codes` exclusively via `verifyPreviewTicket`; DNS and wildcard TLS certificate isolation are configured in Cloudflare. |
-| GitHub webhook HMAC-SHA256 verification & replay deduplication | **Verifiable (in-repo)** | `verifyGitHubWebhookSignature` (constant-time comparison) + `UserDO.recordWebhookDeliveryIfNew` + monotonic `version` merge. |
-| Secret scrubbing & log redaction inside container supervisor | **Verifiable (in-repo)** | `sandbox-supervisor.mjs` strips sensitive env vars before spawning app processes and runs `redactSecrets` on logs and JSON output. |
+| Clerk JWT signature & `authorizedParties` verification | **Verifiable (in-repo)** + **Platform-enforced (Clerk)** | `authenticateClerkRequest` ([`src/integrations/clerk/auth.ts`](../src/integrations/clerk/auth.ts)) calls `@clerk/backend` `authenticateRequest()` (HTTP) and `verifyToken()` (WebSocket `?token=`) on every protected request before any DO access. Key issuance & session revocation are managed by Clerk. |
+| Server-side-only GitHub OAuth token lifecycle | **Verifiable (in-repo)** + **Platform-enforced (Clerk)** | `getClerkGitHubOAuthToken` calls `clerk.users.getUserOauthAccessToken(userId, "github")` strictly server-side; `arch:check` forbids legacy credential/OAuth tables and custom OAuth routes. Encrypted OAuth token storage at rest is provided by Clerk. |
+| SQLite replication allowlist & secret column blocklist | **Verifiable (in-repo)** | `REPLICATED_TABLES`, `PRIVATE_SERVER_TABLES`, `FORBIDDEN_REPLICATED_COLUMNS`, `assertTableReplicable`, and `sanitizeRowForReplication` ([`src/sync/schema.ts`](../src/sync/schema.ts)) mechanically prevent server-private tables or token columns from replicating to clients. |
+| Tenant ownership checks & R2 key isolation | **Verifiable (in-repo)** | `assertTenantOwnsResource` guards tool/thread/sandbox operations; `tenantR2Key` strips unsafe characters and rejects `.` / `..` path traversal. |
+| Outbound allowlist, HTTPS-only GitHub injection, SSRF blocklist | **Verifiable (in-repo policy)** + **Platform-enforced (wiring)** | `decideOutboundRequest` and `Outbound.fetch` are unit-tested in-repo; actual container egress interception depends on Cloudflare Containers outbound routing. |
+| Container kernel / VM / memory isolation & storage encryption at rest | **Platform-enforced (Cloudflare)** | Enforced by Cloudflare Containers hypervisor isolation, Cloudflare edge TLS, and Cloudflare DO SQLite / R2 encryption at rest. |
+| Signed webhook user routing + GitHub HMAC-SHA256 + replay dedup | **Verifiable (in-repo)** | `verifySignedWebhookUserParam`, `verifyGitHubWebhookSignature` (constant-time), `UserDO.recordWebhookDeliveryIfNew`, and monotonic `upsertResourceAssociation`. |
+| Preview origin isolation & short-lived signed preview tickets | **Verifiable (in-repo)** + **Platform-enforced (DNS/TLS)** | `*.preview.starling.codes` authenticates exclusively with `verifyPreviewTicket` (`PREVIEW_SIGNING_SECRET`); DNS and wildcard edge TLS are managed in Cloudflare. |
+| Secret scrubbing & log redaction inside container supervisor | **Verifiable (in-repo)** | `redactSecrets` ([`src/domain/security.ts`](../src/domain/security.ts)) and `container/sandbox-supervisor.mjs` strip sensitive env vars and redact tokens/keys before output. |
 
 ---
 
-## Credential Isolation & Outbound Brokering
+## Clerk Exclusive Authentication & JWT Verification
 
-1. **Zero Raw Secrets in Sandboxes**: OpenAI API keys, SIWC access tokens, and GitHub tokens reside only in `UserDO` SQLite storage. Sandbox processes receive opaque proxy sentinels (`starling-outbound-brokered-token`, `starling-outbound-brokered-key`) and app processes spawn with sensitive environment keys stripped.
-2. **Worker-Side HTTPS Injection (`Outbound`)**: `Outbound.fetch` ([`src/worker/durable-objects.ts`](../src/worker/durable-objects.ts)) checks every container request with `decideOutboundRequest`:
-   - Rejects malformed URLs, `localhost`, `*.local`, `*.internal`, `metadata.google.internal`, and private/link-local IP ranges (`127/8`, `10/8`, `169.254/16`, `172.16/12`, `192.168/16`, `0/8`, `::1`, `fc00::/7`, `fe80::/10`).
-   - Enforces the default egress allowlist (`registry.npmjs.org`, `github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`, `api.openai.com`).
-   - Injects `Authorization: Bearer ...` **only** when the scheme is `https:` and the host is an exact match (`api.openai.com` for OpenAI; `github.com` / `api.github.com` for GitHub).
-   - **Residual risk**: Malicious code running inside a sandbox can still invoke the allowlisted OpenAI or GitHub APIs on the user's behalf during an active run; it cannot read the raw token string or exfiltrate it to an arbitrary third-party host. Approval gates (`approvalPolicy: "on-request"`) and per-user spend caps bound this impact.
-3. **Log & Artifact Redaction**: `redactSecrets` ([`src/domain/security.ts`](../src/domain/security.ts)) and `container/sandbox-supervisor.mjs` scrub OpenAI keys (`sk-...`), GitHub tokens (`ghp_...`, `github_pat_...`), JWTs, `Bearer` headers, PEM private keys, and Mockingbird admin keys before output. Mockingbird private connection manifests are written mode `0600` inside a `0700` state directory.
+Starling uses **Clerk exclusively** (`app_3NDv5ePG46m06SIFWzAEdUqx9oY`) for user authentication and GitHub OAuth—there are no custom `/auth/github/*` OAuth routes, no custom session cookies, and no GitHub credentials stored in `UserDO` SQLite.
 
----
-
-## Preview Origin Isolation (`*.preview.starling.codes`)
-
-Running untrusted user web applications on the same origin as the IDE would let arbitrary preview JavaScript steal session cookies or call `/api/*` directly. Starling enforces strict origin separation:
-
-1. **Separate Subdomain Origin**: Production previews are served from `<sandboxId>-<port>.preview.starling.codes` (`staging`: `*.preview-staging.starling.codes`), distinct from `https://starling.codes`.
-2. **Host-Only Session Cookie**: `starling_session` is issued without a `Domain` attribute (`Path=/; HttpOnly; SameSite=Lax; Secure`), so browsers never transmit it to `*.preview.starling.codes`.
-3. **Scoped HMAC Preview Tickets**: Preview requests are authenticated exclusively by a short-lived HMAC-SHA256 ticket (`signPreviewTicket` / `verifyPreviewTicket`) bound to `(userId, sandboxId, port, expMs)`. Missing, expired, tampered, or cross-sandbox tickets return HTTP `401`.
-4. **Sandboxed Embed**: The Preview Viewer renders previews inside `<iframe sandbox="allow-scripts allow-forms allow-same-origin">` pointing at the isolated preview origin.
-5. **Local Development Note**: On `127.0.0.1`, previews run on a dedicated separate preview port (`--preview-port 8788`, distinct origin from `:8787`). The path-based `/preview/:sandboxId/:port/*` route also requires a valid HMAC preview ticket and ignores session cookies, and production deployments should always direct browsers to `*.preview.starling.codes`.
+1. **Mandatory Login Gate**: Unauthenticated users see a blocking sign-in modal (`LoginRequiredModal` in [`src/web/App.tsx`](../src/web/App.tsx)) rendering Clerk's `<SignIn />` flow. Local dev login (`/auth/local`) is strictly disabled in production (`ALLOW_LOCAL_DEV_LOGIN` is absent from `wrangler.jsonc` and returns HTTP `403`).
+2. **HTTP Request Verification**: Every `/api/*` and `/resources/*` request passes the Clerk session JWT in `Authorization: Bearer <jwt>` and is verified by `clerk.authenticateRequest(request, { authorizedParties })` (`authenticateClerkRequest` in [`src/integrations/clerk/auth.ts`](../src/integrations/clerk/auth.ts)) using `CLERK_SECRET_KEY` and optional `CLERK_JWT_KEY` (PEM public key for zero-latency networkless verification).
+3. **WebSocket Upgrade Verification**: Because browser `WebSocket` constructors cannot attach custom `Authorization` headers, `/api/sync/ws` passes `?token=<jwt>` and cryptographically verifies the token via `@clerk/backend` `verifyToken()` before routing to `env.USERS.getByName(userId)`.
+4. **Multi-Tab Logout & Local Replica Wipe**: Signing out invokes `syncClient.wipeAndDisconnect(true)` before `clerk.signOut()`, wiping the user's OPFS SQLite replica (`activePoolUtil.wipeFiles()`) and broadcasting `"logout"` on `BroadcastChannel("starling-sync-tabs")` so all open tabs immediately disconnect and clear local state.
 
 ---
 
-## Webhook HMAC & Replay Protection
+## Server-Side-Only GitHub OAuth Token Handling
 
-`POST /webhooks/github` ([`src/worker/app.ts`](../src/worker/app.ts)):
+GitHub access tokens are retrieved strictly server-side per operation via `clerk.users.getUserOauthAccessToken(userId, "github")` (`getClerkGitHubOAuthToken` in [`src/integrations/clerk/auth.ts`](../src/integrations/clerk/auth.ts)):
 
-1. Requires `X-GitHub-Delivery`, `X-GitHub-Event`, and `X-Hub-Signature-256` headers.
-2. Computes HMAC-SHA256 over the raw request body using `GITHUB_WEBHOOK_SECRET` and compares signatures in constant time (`constantTimeEqual`). Invalid or missing signatures return `401` before JSON parsing.
-3. Records `X-GitHub-Delivery` in `UserDO` (`recordWebhookDeliveryIfNew`); duplicate deliveries are ignored (`deduplicated: true`).
-4. Applies resource updates monotonically via `upsertResourceAssociation` (older event timestamps never overwrite newer state).
+### Zero Token Exposure Invariant
+Raw GitHub OAuth access tokens MUST NEVER appear in:
+- **Browser memory, cookies, `localStorage`, or HTTP responses** (`/api/me` returns only normalized non-secret profile metadata, `githubConnected`, `githubLogin`, and `missingGitHubScopes`).
+- **Replicated SQLite tables** (`user_profile` and all 8 other tables in `REPLICATED_TABLES` contain zero credential columns, mechanically enforced by `FORBIDDEN_REPLICATED_COLUMNS` and `sanitizeRowForReplication`).
+- **Workers AI prompts or tool outputs** (every tool output and error message passes through `redactSecrets` before entering conversation history or timeline items).
+- **Worker or Sandbox logs** (`redactSecrets` scrubs `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `Bearer ...`, JWTs, and PEM private keys).
+- **Untrusted Sandbox filesystems or environment variables** (sandboxes never receive raw GitHub tokens; git/API auth is injected strictly at the `Outbound` Worker boundary).
+
+### Revocation, Expiry, Missing-Scope & Org-Restriction Handling
+
+Starling explicitly detects and surfaces every GitHub OAuth failure mode instead of failing silently:
+
+| Condition | Detection | Behavior |
+| --- | --- | --- |
+| **Shared Clerk dev credentials** | Clerk returns `shared_credentials` error | Classified as `shared_credentials_unsupported`; instructs operator to configure Custom GitHub OAuth App credentials in Clerk Dashboard. |
+| **Missing required scopes** (`repo`, `workflow`, `read:org`, `read:user`, `user:email`) | `findMissingScopes()` on Clerk external account / token scopes, or `GitHubAuthorizationError` (`code: "missing_scope"`) comparing `X-OAuth-Scopes` vs `X-Accepted-OAuth-Scopes` | Highlights exact missing scopes in `SettingsModal` and prompts the user to sign out and re-authorize with GitHub. |
+| **Revoked or expired token** | Clerk 401/`invalid_grant` or `expiresAt <= nowMs`, or GitHub HTTP 401 (`GitHubAuthorizationError` `revoked` / `expired`) | Fails the operation cleanly with an actionable re-authorization prompt; never falls back to unauthenticated requests. |
+| **Organization SAML SSO / third-party restriction** | GitHub HTTP 403 with `X-GitHub-SSO` header or org OAuth restriction message (`GitHubAuthorizationError` `org_restricted`) | Surfaces the exact organization authorization / SAML SSO URL (`ssoUrl`) so the user can approve the OAuth App for that org. |
 
 ---
 
-## CSRF, Session & Browser Defenses
+## Outbound WorkerEntrypoint Credential Isolation
 
-- **CSRF Protection**: `verifyCsrfOrigin` guards all state-changing `/api/*` requests (`POST`, `PATCH`, `PUT`, `DELETE`), rejecting `Sec-Fetch-Site: cross-site` and any `Origin` header that does not match `APP_ORIGIN`.
-- **Signed Sessions**: `starling_session` uses HMAC-SHA256 with `SESSION_SECRET` and constant-time verification, 7-day TTL, `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS origins.
-- **Hardened Headers**: Every control-plane response sets `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and `X-Frame-Options: DENY` (omitted only on preview routes).
-- **Local Dev Login Disabled in Production**: `ALLOW_LOCAL_DEV_LOGIN` is absent from `wrangler.jsonc`; `POST /auth/local` returns `403` unless explicitly enabled in local development.
+`Outbound` (`WorkerEntrypoint` in [`src/worker/durable-objects.ts`](../src/worker/durable-objects.ts)) intercepts outbound traffic from disposable Cloudflare Sandboxes:
+
+1. **SSRF & Allowlist Enforcement (`decideOutboundRequest` in [`src/domain/security.ts`](../src/domain/security.ts))**:
+   - Rejects malformed URLs, `localhost`, `*.local`, `*.internal`, `metadata.google.internal`, and private/loopback/link-local/ULA IPs (`127/8`, `10/8`, `169.254/16`, `172.16/12`, `192.168/16`, `0/8`, `::1`, `fc00::/7`, `fe80::/10`).
+   - Allows only `DEFAULT_ALLOWED_SANDBOX_HOSTS`: `registry.npmjs.org`, `github.com`, `api.github.com`, `codeload.github.com`, and `objects.githubusercontent.com`.
+   - External AI vendor endpoints are **not allowlisted**—all AI inference runs privately through Cloudflare Workers AI (`env.AI`) outside the sandbox.
+2. **HTTPS-Only GitHub Token Injection**:
+   - Injects `Authorization: Bearer <token>` (retrieved freshly server-side from Clerk via `getUserOauthAccessToken(userId, "github")`) **only** when `protocol === "https:"` and the host is an exact match (`github.com` or `api.github.com`). Plaintext `http:` requests targeting GitHub are unconditionally denied (`403`).
+3. **Residual Risk & Mitigation**:
+   - Untrusted code inside an active sandbox can still make HTTPS calls to `github.com` / `api.github.com` through the brokered egress path during an active session, though it cannot read the raw token or exfiltrate it to arbitrary hosts. Destructive/mutating agent tools (`exec_command`, `fs_write`, `github_pr_create`, `github_repo_create`) enforce approval gates (`requiresApproval: true`) and per-user concurrency/spend quotas.
 
 ---
 
-## Untrusted Input Containment & Automation Authorization
+## Signed GitHub Webhook Routing & HMAC-SHA256 Verification
 
-- **Prompt-Injection Envelopes**: External GitHub issue bodies, PR comments, repository snippets, and agent outputs passed into prompts are wrapped with `wrapUntrustedExternalContent` inside `<untrusted_input source="..." id="...">...</untrusted_input>`, stripping any nested closing tags (`[stripped-tag]`) and explicitly instructing the agent to treat contents strictly as data.
-- **Explicit Automation Allowlisting**: Webhook-driven automatic thread creation (`issues` `opened`/`labeled`) is disabled by default. `isAuthorizedIssueAutomation` requires **both** the repository (`issueAutomationRepos`) **and** the issue author (`issueAutomationTrustedActors`) to be explicitly allowlisted in the user's preferences. Free-form issue text can never grant authorization.
-- **No Silent Billing Escalation**: Exhausting a ChatGPT subscription pauses execution rather than silently falling back to a configured OpenAI API key.
+Because Starling has no shared cross-user index database, incoming GitHub repository webhooks must be routed to the owning Clerk user's `UserDO` without allowing arbitrary user-ID spoofing:
+
+1. **Tamper-Proof Callback URL (`buildSignedWebhookCallbackUrl` in [`src/integrations/clerk/auth.ts`](../src/integrations/clerk/auth.ts))**:
+   - Generates `https://starling.codes/webhooks/github?u=<clerkUserId>&sig=<hmac>`, where `sig = HMAC-SHA256(GITHUB_WEBHOOK_SECRET, "wh_user:" + clerkUserId)`.
+2. **Dual Constant-Time Verification on `POST /webhooks/github`**:
+   - Verifies `?u=<clerkUserId>&sig=<hmac>` via `verifySignedWebhookUserParam` (`constantTimeEqual`).
+   - Requires `X-GitHub-Delivery`, `X-GitHub-Event`, and `X-Hub-Signature-256`, and verifies the payload signature against the raw request body via `verifyGitHubWebhookSignature` (`constantTimeEqual`) before parsing JSON. Invalid or missing signatures return HTTP `401`.
+3. **Replay Protection & Monotonic State Updates**:
+   - `UserDO` records `X-GitHub-Delivery` in server-private `private_webhook_deliveries` (`recordWebhookDeliveryIfNew`); duplicate deliveries are ignored (`deduplicated: true`).
+   - Resource state updates merge monotonically via `upsertResourceAssociation` so out-of-order deliveries never overwrite newer state.
+
+---
+
+## Isolated Preview Origin (`*.preview.starling.codes`) & Signed Tickets
+
+Running untrusted user web apps on `starling.codes` would allow preview JavaScript to access IDE origin storage or invoke `/api/*`. Starling enforces strict origin isolation:
+
+1. **Separate Subdomain Origin & Separate Browser Tab**: Production previews serve exclusively on `<sandboxId>-<port>.preview.starling.codes` (`*.preview-staging.starling.codes` in staging) and open directly in a new browser tab (`target="_blank" rel="noopener noreferrer"`). Starling never embeds untrusted previews inside IDE `<iframe>` viewers.
+2. **Short-Lived Scoped HMAC Preview Tickets**: Preview requests are authenticated exclusively by an HMAC-SHA256 ticket (`signPreviewTicket` / `verifyPreviewTicket` in [`src/domain/security.ts`](../src/domain/security.ts)) signed with `PREVIEW_SIGNING_SECRET` and scoped strictly to `(userId, sandboxId, port, expMs)`. Missing, expired, tampered, or cross-sandbox tickets return HTTP `401`. Clerk session tokens are never transmitted to preview origins.
+3. **Standalone Internal Resource Tabs**: Internal files, artifacts, and sandbox logs served on `/resources/:threadId/:resourceId` escape all HTML and enforce `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'`.
+
+---
+
+## CSRF, Headers, Untrusted Input Containment & Quotas
+
+- **CSRF Protection**: `verifyCsrfOrigin` guards all state-changing `/api/*` requests (`POST`, `PATCH`, `PUT`, `DELETE`), rejecting `Sec-Fetch-Site: cross-site` and any `Origin` header not matching `APP_ORIGIN`.
+- **Hardened Response Headers**: Control-plane responses set `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and `X-Frame-Options: DENY`.
+- **Prompt-Injection Containment**: External GitHub issue bodies, PR comments, repository files, and command outputs are wrapped via `wrapUntrustedExternalContent` inside `<untrusted_input source="..." id="...">...</untrusted_input>`, stripping nested tags (`[stripped-tag]`) and instructing the Workers AI agent to treat contents strictly as untrusted data.
+- **Explicit Issue Automation Allowlisting**: Webhook-driven automatic thread creation is disabled by default and requires **both** the repository (`issueAutomationRepos`) and author (`issueAutomationTrustedActors`) to be explicitly allowlisted (`isAuthorizedIssueAutomation`).
+- **Hard External Quotas**: Monthly budget caps, per-run token budgets (`MAX_RUN_TOKENS`), max step limits (`MAX_AGENT_STEPS`), and concurrent sandbox limits are checked in `UserDO` outside the model loop before every inference step or sandbox start.

@@ -31,8 +31,9 @@ export const INTENT_SHORTCUTS: readonly IntentShortcut[] = [
   },
   {
     id: "add_service",
-    label: "Add Service",
-    description: "Configure a Mockingbird service in mockingbird.json and wire it into the app.",
+    label: "Add Emulator",
+    description:
+      "Configure an emulated service exposing a stable URL in repository config and wire it into the app.",
     category: "service",
   },
   {
@@ -44,13 +45,15 @@ export const INTENT_SHORTCUTS: readonly IntentShortcut[] = [
   {
     id: "start_preview",
     label: "Start Preview",
-    description: "Boot the application dev server and attach an isolated Preview resource.",
+    description:
+      "Boot the application dev server alongside its emulated services exposing stable URLs and attach an isolated Preview resource.",
     category: "service",
   },
   {
     id: "configure_environment",
     label: "Configure Environment",
-    description: "Discover repo conventions and set up portable repository-owned config.",
+    description:
+      "Discover repo conventions and set up portable repository-owned config with emulated services exposing stable URLs.",
     category: "repository",
   },
   {
@@ -68,7 +71,8 @@ export const INTENT_SHORTCUTS: readonly IntentShortcut[] = [
   {
     id: "add_dependency",
     label: "Add Dependency",
-    description: "Install a dependency and integrate it with local Mockingbird emulation if needed.",
+    description:
+      "Install a dependency and integrate it with an emulated service exposing a stable URL if needed.",
     category: "repository",
   },
   {
@@ -80,13 +84,15 @@ export const INTENT_SHORTCUTS: readonly IntentShortcut[] = [
   {
     id: "reproduce_bug",
     label: "Reproduce Bug",
-    description: "Write a deterministic failing test reproducing the reported issue.",
+    description:
+      "Write a deterministic failing test reproducing the reported issue against emulated services.",
     category: "verification",
   },
   {
     id: "run_tests",
     label: "Run Tests",
-    description: "Execute the repository test suite and summarize failures or coverage.",
+    description:
+      "Execute the repository test suite against emulated services and summarize failures or coverage.",
     category: "verification",
   },
 ];
@@ -132,7 +138,7 @@ export function composeIntentInstruction(params: {
       };
     case "add_service":
       return {
-        text: `Configure the required infrastructure service using Mockingbird in mockingbird.json${ref}, integrate the emulated endpoint into the application, verify it end-to-end, and associate the Service resource with this thread.${extra}`,
+        text: `Configure the required infrastructure service as an Emulator exposing a stable URL in portable repository config${ref}, integrate the emulated endpoint into the application, verify it end-to-end, and associate the Emulator resource with this thread.${extra}`,
         attachments,
       };
     case "add_repository":
@@ -142,12 +148,12 @@ export function composeIntentInstruction(params: {
       };
     case "start_preview":
       return {
-        text: `Start the application development process${ref} with its Mockingbird services, verify readiness, and associate the live Preview resource with this thread.${extra}`,
+        text: `Start the application development process${ref} with its emulated services exposing stable URLs, verify readiness, and associate the live Preview resource with this thread.${extra}`,
         attachments,
       };
     case "configure_environment":
       return {
-        text: `Inspect repository conventions (package.json, .env.example, mockingbird.json)${ref}, configure a portable local/cloud development environment in the repository without storing secrets, and verify startup.${extra}`,
+        text: `Inspect repository conventions (package.json, .env.example, and portable emulator config)${ref}, configure a portable local/cloud development environment using emulated services with stable URLs without storing secrets, and verify startup.${extra}`,
         attachments,
       };
     case "fix_ci":
@@ -162,7 +168,7 @@ export function composeIntentInstruction(params: {
       };
     case "add_dependency":
       return {
-        text: `Add and integrate the needed dependency${ref} in package.json, ensuring any external service dependency is emulated through Mockingbird by default.${extra}`,
+        text: `Add and integrate the needed dependency${ref} in package.json, ensuring any external service dependency uses an emulated service exposing a stable URL in portable repository config by default.${extra}`,
         attachments,
       };
     case "configure_deployment":
@@ -172,12 +178,12 @@ export function composeIntentInstruction(params: {
       };
     case "reproduce_bug":
       return {
-        text: `Reproduce the reported bug${ref} with a deterministic automated test using Mockingbird where external dependencies are involved, then report findings.${extra}`,
+        text: `Reproduce the reported bug${ref} with a deterministic automated test using emulated services with stable URLs where external dependencies are involved, then report findings.${extra}`,
         attachments,
       };
     case "run_tests":
       return {
-        text: `Run the repository test suite${ref} using Mockingbird emulated dependencies and report the results.${extra}`,
+        text: `Run the repository test suite${ref} using emulated services with stable URLs and report the results.${extra}`,
         attachments,
       };
     default:

@@ -28,10 +28,10 @@ concurrency:
 
 jobs:
   verify:
-    name: Full Static, Type, Unit & Build Verification
+    name: Full Static, Type, Unit, Benchmark & Build Verification
     if: ${{ github.event.inputs.rollback_version_id == '' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -42,6 +42,9 @@ jobs:
         env:
           HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npm run verify
+      - run: npm run bench
+      - name: Validate Worker bundle & wrangler.jsonc (dry-run)
+        run: npx wrangler deploy --dry-run --outdir .wrangler/dry-run
       - name: Upload built dist bundle
         uses: actions/upload-artifact@v4
         with:
@@ -103,7 +106,7 @@ jobs:
           docker run --rm --entrypoint bash starling-sandbox:${{ github.sha }} -lc '
             test -x /usr/local/bin/sandbox-shim
             test -x /usr/local/bin/sandbox-supervisor.mjs
-            command -v git curl rg jq python3 pnpm codex mockingbird-fleet
+            command -v git curl rg jq python3 pnpm mockingbird-fleet
             node /usr/local/bin/sandbox-supervisor.mjs --help
             node /usr/local/bin/sandbox-supervisor.mjs health
           '
@@ -125,32 +128,79 @@ jobs:
         id: creds
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
-            echo "CLOUDFLARE_API_TOKEN secret is not configured; skipping Cloudflare deployment."
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not configured; skipping Cloudflare deployment."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install dependencies & build production assets
+      - name: Install dependencies & build production SPA
         if: steps.creds.outputs.enabled == 'true'
         run: npm ci && npm run build
         env:
           HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
 
-      - name: Deploy Worker, Durable Objects, R2 bindings & Sandbox container
+      - name: Provision R2 storage bucket (idempotent)
         if: steps.creds.outputs.enabled == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
           TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
         run: |
+          BUCKET="starling-storage"
           if [ "$TARGET_ENV" = "staging" ]; then
-            npx wrangler deploy --env staging
-          else
-            npx wrangler deploy
+            BUCKET="starling-storage-staging"
           fi
+          npx wrangler r2 bucket create "$BUCKET" 2>/dev/null || echo "R2 bucket ${BUCKET} already exists."
+
+      - name: Sync Cloudflare Worker runtime secrets from GitHub Secrets
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
+          CLERK_JWT_KEY: ${{ secrets.CLERK_JWT_KEY }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+          PREVIEW_SIGNING_SECRET: ${{ secrets.PREVIEW_SIGNING_SECRET }}
+          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
+        run: |
+          node -e '
+            const keys = ["CLERK_SECRET_KEY", "CLERK_JWT_KEY", "GITHUB_WEBHOOK_SECRET", "PREVIEW_SIGNING_SECRET"];
+            const payload = {};
+            for (const k of keys) {
+              if (process.env[k] && process.env[k].trim()) payload[k] = process.env[k].trim();
+            }
+            if (Object.keys(payload).length === 0) {
+              console.log("No runtime secrets configured in GitHub Secrets; preserving existing Cloudflare Worker secrets.");
+              process.exit(0);
+            }
+            console.log("Syncing Cloudflare Worker runtime secrets:", Object.keys(payload).join(", "));
+            const { execFileSync } = require("node:child_process");
+            const args = ["wrangler", "secret", "bulk"];
+            if (process.env.TARGET_ENV === "staging") args.push("--env", "staging");
+            execFileSync("npx", args, { input: JSON.stringify(payload), stdio: ["pipe", "inherit", "inherit"] });
+          '
+
+      - name: Deploy Worker, Workers AI, Durable Objects, R2 & Sandbox container
+        if: steps.creds.outputs.enabled == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
+          TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
+        run: |
+          DEPLOY_ARGS=()
+          if [ "$TARGET_ENV" = "staging" ]; then
+            DEPLOY_ARGS+=(--env staging)
+          fi
+          if [ -n "${VITE_CLERK_PUBLISHABLE_KEY:-}" ]; then
+            DEPLOY_ARGS+=(--var "CLERK_PUBLISHABLE_KEY:${VITE_CLERK_PUBLISHABLE_KEY}")
+          fi
+          npx wrangler deploy "${DEPLOY_ARGS[@]}"
 
       - name: Post-deploy smoke test
         if: steps.creds.outputs.enabled == 'true'
@@ -172,9 +222,19 @@ jobs:
           grep -iq "x-content-type-options: nosniff" /tmp/health.headers
           grep -iq "x-frame-options: DENY" /tmp/health.headers
 
-          echo "Checking auth enforcement on /api/threads..."
-          API_STATUS="$(curl -s -o /dev/null -w "%{http_code}" "${BASE_URL}/api/threads")"
+          echo "Checking Clerk auth enforcement on /api/sync/snapshot..."
+          API_STATUS="$(curl -s -o /dev/null -w "%{http_code}" "${BASE_URL}/api/sync/snapshot")"
           test "$API_STATUS" = "401"
+
+          echo "Checking local dev login disabled on /auth/local..."
+          LOCAL_STATUS="$(curl -s -o /dev/null -w "%{http_code}" -X POST "${BASE_URL}/auth/local")"
+          test "$LOCAL_STATUS" = "403"
+
+          echo "Checking unsigned webhook rejection on /webhooks/github..."
+          WH_STATUS="$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H 'x-github-delivery: smoke-1' -H 'x-github-event: ping' \
+            -d '{}' "${BASE_URL}/webhooks/github")"
+          test "$WH_STATUS" = "401"
 
           echo "Checking isolated preview ticket enforcement on ${PREVIEW_HOST}..."
           PREVIEW_STATUS="$(curl -s -o /dev/null -w "%{http_code}" "https://${PREVIEW_HOST}/" || echo "000")"
@@ -184,7 +244,7 @@ jobs:
           fi
           echo "Post-deploy smoke test passed."
 
-  # Manual rollback procedure (see docs/DEPLOYMENT.md#rollback for runbook details).
+  # Manual rollback procedure (see docs/DEPLOYMENT.md#8-rollback for runbook details).
   rollback:
     name: Rollback Cloudflare Worker Deployment
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.rollback_version_id != '' }}
@@ -200,16 +260,17 @@ jobs:
       - name: Verify Cloudflare credentials for rollback
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
-            echo "CLOUDFLARE_API_TOKEN secret is required to execute rollback." >&2
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required to execute rollback." >&2
             exit 1
           fi
       - run: npm ci
       - name: Execute Wrangler rollback
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
           TARGET_ENV: ${{ github.event.inputs.target_environment || 'production' }}
           VERSION_ID: ${{ github.event.inputs.rollback_version_id }}
         run: |

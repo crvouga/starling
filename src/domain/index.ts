@@ -1,3 +1,4 @@
+export * from "./ai-config.ts";
 export * from "./types.ts";
 export * from "./resources.ts";
 export * from "./lifecycle.ts";

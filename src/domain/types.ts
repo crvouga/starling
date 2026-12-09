@@ -37,28 +37,33 @@ export function assertNever(value: never, context = "Unexpected discriminant"): 
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
-export type ProviderAuthMode = "none" | "openai_api_key" | "openai_siwc";
 
 export interface UserPreferences {
   theme: ThemeMode;
-  defaultModel: string;
   defaultEffort: ReasoningEffort;
   inactivityTimeoutMs: number;
   maxConcurrentSandboxes: number;
   monthlyBudgetUsd: number;
-  allowApiKeyFallbackOnSubscriptionExhausted: false;
   issueAutomationRepos: readonly string[];
   issueAutomationTrustedActors: readonly string[];
 }
 
+export interface UserProfile {
+  readonly userId: string;
+  readonly login: string;
+  readonly name: string | null;
+  readonly avatarUrl: string | null;
+  readonly githubConnected: boolean;
+  readonly githubLogin: string | null;
+  readonly preferences: UserPreferences;
+}
+
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   theme: "system",
-  defaultModel: "gpt-5.3-codex",
   defaultEffort: "medium",
   inactivityTimeoutMs: 10 * 60 * 1_000,
   maxConcurrentSandboxes: 2,
   monthlyBudgetUsd: 25,
-  allowApiKeyFallbackOnSubscriptionExhausted: false,
   issueAutomationRepos: [],
   issueAutomationTrustedActors: [],
 };

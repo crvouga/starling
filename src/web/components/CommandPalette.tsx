@@ -20,9 +20,12 @@ import {
 } from "lucide-react";
 import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
-import type { ResourceAssociation } from "../../domain/resources.ts";
+import {
+  resolveResourceDestinationUrl,
+  type ResourceAssociation,
+} from "../../domain/resources.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
-import type { ThreadListResponse } from "../api.ts";
+import type { ThreadsBySectionResult } from "../../sync/queries.ts";
 import { ResourceTypeIcon } from "./ThreadPane.tsx";
 
 interface CommandPaletteProps {
@@ -30,12 +33,11 @@ interface CommandPaletteProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly query: string;
   readonly onQueryChange: (value: string) => void;
-  readonly threads: ThreadListResponse;
+  readonly threads: ThreadsBySectionResult;
   readonly activeThread: ThreadSnapshot | null;
   readonly resolvedTheme: "light" | "dark";
   readonly onSelectThread: (threadId: string) => void;
   readonly onCreateThread: () => void;
-  readonly onOpenResource: (resourceId: string) => void;
   readonly onToggleThreadsSidebar: () => void;
   readonly onToggleResourcesPane: () => void;
   readonly onToggleTheme: () => void;
@@ -81,7 +83,7 @@ const FILTER_CHIPS: readonly { readonly prefix: string; readonly label: string }
 ];
 
 const INTENT_ACTIONS: readonly { readonly id: IntentShortcutId; readonly label: string; readonly keywords: string }[] = [
-  { id: "add_service", label: "Add Service", keywords: "mockingbird postgres redis stripe resend s3" },
+  { id: "add_service", label: "Add Emulator", keywords: "emulator service postgres redis stripe resend s3 url" },
   { id: "add_script", label: "Add Script", keywords: "package script command setup" },
   { id: "start_preview", label: "Start Preview", keywords: "preview dev server port browser" },
   { id: "configure_ci", label: "Configure CI", keywords: "github actions workflow checks" },
@@ -201,6 +203,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
 
     if (includeResources && props.activeThread) {
+      const activeThreadId = props.activeThread.id;
       for (const res of props.activeThread.resources as readonly ResourceAssociation[]) {
         const hay = `${res.displayName} ${res.subtitle} ${res.type} ${res.state}`;
         if (!matchesTerms(hay, terms)) continue;
@@ -213,7 +216,13 @@ export function CommandPalette(props: CommandPaletteProps) {
           badgeTone: "neutral",
           keywords: hay,
           icon: <ResourceTypeIcon type={res.type} />,
-          onSelect: () => props.onOpenResource(res.id),
+          onSelect: () => {
+            window.open(
+              resolveResourceDestinationUrl(res, activeThreadId),
+              "_blank",
+              "noopener,noreferrer",
+            );
+          },
         });
       }
     }
@@ -311,9 +320,9 @@ export function CommandPalette(props: CommandPaletteProps) {
           id: "action:toggle-resources",
           group: "Actions",
           title: "Toggle Resources pane",
-          subtitle: "Show or hide the right Resources & Viewer pane",
+          subtitle: "Show or hide the right Resources pane",
           shortcut: "⌘.",
-          keywords: "toggle resources right viewer inspector pane",
+          keywords: "toggle resources right pane panel",
           icon: <Layers className="size-3.5 shrink-0 text-muted" />,
           onSelect: props.onToggleResourcesPane,
         },
@@ -337,7 +346,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           title: "Open Settings",
           subtitle: "Connections, preferences, and usage limits",
           shortcut: "⌘,",
-          keywords: "settings preferences connections usage github openai api key",
+          keywords: "settings preferences usage limits workers ai github",
           icon: <Settings className="size-3.5 shrink-0 text-muted" />,
           onSelect: props.onOpenSettings,
         },

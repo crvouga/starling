@@ -1,13 +1,19 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_WORKERS_AI_MODEL,
+  WORKERS_AI_DEFAULT_MODEL_SPEC,
+  WORKERS_AI_RUN_LIMITS,
+} from "../src/domain/ai-config.ts";
+import {
   addSandboxUsage,
   checkComputeQuota,
+  checkInferenceQuota,
   CLOUDFLARE_PRICING_2026,
   CONTAINER_PROFILES,
   createEmptyUsageCounters,
   estimateMonthlyCost,
-  evaluateSubscriptionAllowance,
+  estimateWorkersAiInferenceUsd,
 } from "../src/domain/cost.ts";
 import {
   createDeterministicIdGenerator,
@@ -15,8 +21,7 @@ import {
   type Clock,
 } from "../src/domain/types.ts";
 import type { SqlCursor, SqlStoragePort } from "../src/worker/storage.ts";
-import { ThreadCore } from "../src/worker/thread-core.ts";
-import { UserCore } from "../src/worker/user-core.ts";
+import { UserStore } from "../src/worker/user-store.ts";
 
 function wrapNodeSqlite(db: DatabaseSync): SqlStoragePort {
   return {
@@ -35,14 +40,32 @@ function wrapNodeSqlite(db: DatabaseSync): SqlStoragePort {
           },
         };
       }
+      if (bindings.length === 0 && /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(trimmed)) {
+        db.exec(trimmed);
+        return {
+          toArray: () => [],
+          one: () => {
+            throw new Error("Transaction statement returned no rows");
+          },
+        };
+      }
       const stmt = db.prepare(trimmed);
       const normalized = bindings.map((b) => (b === undefined ? null : b) as SQLInputValue);
-      const rows = stmt.all(...normalized) as T[];
+      if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+        const rows = stmt.all(...normalized) as T[];
+        return {
+          toArray: () => rows,
+          one: () => {
+            if (rows.length === 0) throw new Error("Expected row");
+            return rows[0]!;
+          },
+        };
+      }
+      stmt.run(...normalized);
       return {
-        toArray: () => rows,
+        toArray: () => [],
         one: () => {
-          if (rows.length === 0) throw new Error("Expected row");
-          return rows[0]!;
+          throw new Error("Non-SELECT statement returned no rows");
         },
       };
     },
@@ -66,17 +89,28 @@ class FakeClock implements Clock {
   }
 }
 
-describe("2026 Cloudflare pricing estimation & usage metering", () => {
+describe("2026 Cloudflare & Workers AI pricing estimation & usage metering", () => {
   it("tags all figures as source: 'estimate' with idleHourlyCostUsd: 0 and accurate 2026 container rates", () => {
     expect(CLOUDFLARE_PRICING_2026.effectiveDate).toBe("2026-12");
     expect(CLOUDFLARE_PRICING_2026.r2EgressPerGbUsd).toBe(0);
+    expect(DEFAULT_WORKERS_AI_MODEL).toBe(WORKERS_AI_DEFAULT_MODEL_SPEC.id);
+    expect(CLOUDFLARE_PRICING_2026.workersAiDefaultInputPerMillionUsd).toBe(
+      WORKERS_AI_DEFAULT_MODEL_SPEC.inputUsdPerMillion,
+    );
+    expect(CLOUDFLARE_PRICING_2026.workersAiDefaultCachedInputPerMillionUsd).toBe(
+      WORKERS_AI_DEFAULT_MODEL_SPEC.cachedInputUsdPerMillion,
+    );
+    expect(CLOUDFLARE_PRICING_2026.workersAiDefaultOutputPerMillionUsd).toBe(
+      WORKERS_AI_DEFAULT_MODEL_SPEC.outputUsdPerMillion,
+    );
 
     const empty = createEmptyUsageCounters("2026-12");
     const basicEstimate = estimateMonthlyCost(empty, CONTAINER_PROFILES.basic, false);
 
     expect(basicEstimate.source).toBe("estimate");
     expect(basicEstimate.idleHourlyCostUsd).toBe(0);
-    expect(basicEstimate.disclaimer).toContain("2026 Cloudflare published list prices");
+    expect(basicEstimate.disclaimer).toContain("2026 published list prices");
+    expect(basicEstimate.workersAiInferenceUsd).toBe(0);
     expect(basicEstimate.totalVariableUsd).toBe(0);
     // basic: 3600 * (0.25 * 0.00002 + 1 * 0.0000025 + 4 * 0.00000007) = 0.028008 -> 0.028
     expect(basicEstimate.marginalHourlyActiveSandboxUsd).toBe(0.028);
@@ -92,7 +126,58 @@ describe("2026 Cloudflare pricing estimation & usage metering", () => {
     expect(std1Estimate.idleHourlyCostUsd).toBe(0);
   });
 
-  it("accumulates sandbox, DO, R2, and Worker usage and computes costs with and without platform free allowances", () => {
+  it("computes Workers AI inference cost with accurate prefix-cache discount and defensive clamping", () => {
+    // 1M uncached input ($0.30) + 1M output ($1.20) = $1.50
+    const uncachedUsd = estimateWorkersAiInferenceUsd({
+      inputTokens: 1_000_000,
+      cachedInputTokens: 0,
+      outputTokens: 1_000_000,
+    });
+    expect(uncachedUsd).toBeCloseTo(1.5, 6);
+
+    // 1M input with 800k cached (200k * $0.30/M + 800k * $0.006/M) + 1M output ($1.20)
+    // = 0.06 + 0.0048 + 1.2 = $1.2648
+    const cachedUsd = estimateWorkersAiInferenceUsd({
+      inputTokens: 1_000_000,
+      cachedInputTokens: 800_000,
+      outputTokens: 1_000_000,
+    });
+    expect(cachedUsd).toBeCloseTo(1.2648, 6);
+    expect(cachedUsd).toBeLessThan(uncachedUsd);
+
+    // 100% cached input is 50x cheaper than uncached input on DeepSeek V4 Flash
+    const fullCacheInputOnly = estimateWorkersAiInferenceUsd({
+      inputTokens: 1_000_000,
+      cachedInputTokens: 1_000_000,
+      outputTokens: 0,
+    });
+    const noCacheInputOnly = estimateWorkersAiInferenceUsd({
+      inputTokens: 1_000_000,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+    });
+    expect(fullCacheInputOnly).toBeCloseTo(0.006, 6);
+    expect(noCacheInputOnly / fullCacheInputOnly).toBeCloseTo(50, 4);
+
+    // Clamping: cachedInputTokens > inputTokens never produces negative uncached input
+    const overCached = estimateWorkersAiInferenceUsd({
+      inputTokens: 500_000,
+      cachedInputTokens: 900_000,
+      outputTokens: 0,
+    });
+    expect(overCached).toBeCloseTo(0.003, 6);
+
+    // Negative values clamp to 0
+    expect(
+      estimateWorkersAiInferenceUsd({
+        inputTokens: -100,
+        cachedInputTokens: -50,
+        outputTokens: -200,
+      }),
+    ).toBe(0);
+  });
+
+  it("accumulates Workers AI, sandbox, DO, R2, and Worker usage and computes costs with and without platform free allowances", () => {
     let counters = createEmptyUsageCounters("2026-12");
     // Negative durations are safely clamped to 0
     counters = addSandboxUsage(counters, -500, CONTAINER_PROFILES.basic);
@@ -115,21 +200,28 @@ describe("2026 Cloudflare pricing estimation & usage metering", () => {
       r2StorageBytes: 10 * 1024 * 1024 * 1024, // 10 GiB
       r2ClassAOps: 1_000_000, // $4.50
       r2ClassBOps: 1_000_000, // $0.36
+      agentInputTokens: 2_000_000, // 1.5M cached + 0.5M uncached -> 0.15 + 0.009 = $0.159
+      agentCachedInputTokens: 1_500_000,
+      agentOutputTokens: 1_000_000, // $1.20 -> Workers AI total $1.359
     };
 
     const gross = estimateMonthlyCost(counters, CONTAINER_PROFILES.basic, false);
     expect(gross.source).toBe("estimate");
     expect(gross.idleHourlyCostUsd).toBe(0);
+    expect(gross.workersAiInferenceUsd).toBe(1.359);
     // 100h * $0.028008 = $2.8008
     expect(gross.sandboxComputeUsd).toBe(2.8008);
     // R2: 10 * 0.015 + 4.5 + 0.36 = $5.01
     expect(gross.r2StorageAndOpsUsd).toBe(5.01);
     // Workers: 12M * 0.3 = $3.60
     expect(gross.workersComputeUsd).toBe(3.6);
-    expect(gross.totalVariableUsd).toBeGreaterThan(gross.sandboxComputeUsd);
+    expect(gross.totalVariableUsd).toBeGreaterThan(
+      gross.workersAiInferenceUsd + gross.sandboxComputeUsd,
+    );
 
     // With included free allowances subtracted, variable cost drops strictly below gross
     const net = estimateMonthlyCost(counters, CONTAINER_PROFILES.basic, true);
+    expect(net.workersAiInferenceUsd).toBe(gross.workersAiInferenceUsd);
     expect(net.sandboxComputeUsd).toBeLessThan(gross.sandboxComputeUsd);
     expect(net.workersComputeUsd).toBe(0.6); // 2M * $0.30/M
     expect(net.durableObjectsUsd).toBeLessThan(gross.durableObjectsUsd);
@@ -137,8 +229,8 @@ describe("2026 Cloudflare pricing estimation & usage metering", () => {
   });
 });
 
-describe("Concurrency cap & monthly spending cap enforcement", () => {
-  it("enforces pure checkComputeQuota rules for concurrency and budget limits", () => {
+describe("Concurrency cap, monthly spending cap & Workers AI inference quota enforcement", () => {
+  it("enforces pure checkComputeQuota and checkInferenceQuota bounds", () => {
     expect(
       checkComputeQuota({
         activeSandboxes: 1,
@@ -171,23 +263,73 @@ describe("Concurrency cap & monthly spending cap enforcement", () => {
       allowed: false,
       code: "MONTHLY_BUDGET_EXCEEDED",
     });
+
+    // Workers AI inference quotas
+    expect(
+      checkInferenceQuota({
+        estimatedMonthlyUsd: 5,
+        monthlyBudgetUsd: 25,
+        runTokensUsed: 12_000,
+        maxTotalTokensPerRun: WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
+        stepIndex: 3,
+        maxStepsPerRun: WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
+      }),
+    ).toEqual({ allowed: true });
+
+    expect(
+      checkInferenceQuota({
+        estimatedMonthlyUsd: 25,
+        monthlyBudgetUsd: 25,
+        runTokensUsed: 0,
+        maxTotalTokensPerRun: WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
+        stepIndex: 0,
+        maxStepsPerRun: WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
+      }),
+    ).toMatchObject({ allowed: false, code: "MONTHLY_BUDGET_EXCEEDED" });
+
+    expect(
+      checkInferenceQuota({
+        estimatedMonthlyUsd: 1,
+        monthlyBudgetUsd: 25,
+        runTokensUsed: 5_000,
+        maxTotalTokensPerRun: WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
+        stepIndex: WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
+        maxStepsPerRun: WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
+      }),
+    ).toMatchObject({ allowed: false, code: "MAX_STEPS_EXCEEDED" });
+
+    expect(
+      checkInferenceQuota({
+        estimatedMonthlyUsd: 1,
+        monthlyBudgetUsd: 25,
+        runTokensUsed: WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
+        maxTotalTokensPerRun: WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
+        stepIndex: 2,
+        maxStepsPerRun: WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
+      }),
+    ).toMatchObject({ allowed: false, code: "RUN_TOKEN_BUDGET_EXCEEDED" });
   });
 
-  it("enforces maxConcurrentSandboxes in UserCore and meters elapsed active seconds on stop", () => {
+  it("enforces maxConcurrentSandboxes in UserStore and meters elapsed active seconds on stop", () => {
     const clock = new FakeClock("2026-12-08T12:00:00.000Z");
-    const userCore = new UserCore(wrapNodeSqlite(new DatabaseSync(":memory:")), clock);
-    userCore.ensureProfile({ userId: "user_quota", login: "alice" });
-    userCore.updatePreferences({ maxConcurrentSandboxes: 2, monthlyBudgetUsd: 25 });
+    const store = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
+      clock,
+      ids: createDeterministicIdGenerator(1),
+    });
+    store.ensureProfile({ userId: "user_quota", login: "alice" });
+    expect(DEFAULT_USER_PREFERENCES.maxConcurrentSandboxes).toBe(2);
+    expect(DEFAULT_USER_PREFERENCES.monthlyBudgetUsd).toBe(25);
+    store.updatePreferences({ maxConcurrentSandboxes: 2, monthlyBudgetUsd: 25 });
 
     // Start 2 concurrent sandboxes -> allowed
-    expect(userCore.checkAndRegisterSandboxStart("sbx_1", "thr_1")).toEqual({ allowed: true });
-    expect(userCore.checkAndRegisterSandboxStart("sbx_2", "thr_2")).toEqual({ allowed: true });
+    expect(store.checkAndRegisterSandboxStart("sbx_1", "thr_1")).toEqual({ allowed: true });
+    expect(store.checkAndRegisterSandboxStart("sbx_2", "thr_2")).toEqual({ allowed: true });
 
     // Re-registering already-running sandbox is idempotent
-    expect(userCore.checkAndRegisterSandboxStart("sbx_1", "thr_1")).toEqual({ allowed: true });
+    expect(store.checkAndRegisterSandboxStart("sbx_1", "thr_1")).toEqual({ allowed: true });
 
     // 3rd concurrent sandbox is blocked by CONCURRENCY_LIMIT_REACHED
-    const denied = userCore.checkAndRegisterSandboxStart("sbx_3", "thr_3");
+    const denied = store.checkAndRegisterSandboxStart("sbx_3", "thr_3");
     expect(denied).toMatchObject({
       allowed: false,
       code: "CONCURRENCY_LIMIT_REACHED",
@@ -195,13 +337,13 @@ describe("Concurrency cap & monthly spending cap enforcement", () => {
 
     // Run for 1 full hour, then stop sbx_1 -> meters 3600s and frees slot
     clock.advance(3600 * 1_000);
-    const activeSec = userCore.recordSandboxStopped("sbx_1");
+    const activeSec = store.recordSandboxStopped("sbx_1");
     expect(activeSec).toBe(3600);
 
     // Slot freed -> sbx_3 is now allowed
-    expect(userCore.checkAndRegisterSandboxStart("sbx_3", "thr_3")).toEqual({ allowed: true });
+    expect(store.checkAndRegisterSandboxStart("sbx_3", "thr_3")).toEqual({ allowed: true });
 
-    const report = userCore.getUsageReport();
+    const report = store.getUsageReport();
     expect(report.counters.periodKey).toBe("2026-12");
     expect(report.counters.sandboxActiveSeconds).toBe(3600);
     expect(report.cost.source).toBe("estimate");
@@ -210,152 +352,127 @@ describe("Concurrency cap & monthly spending cap enforcement", () => {
     expect(new Set(report.activeSandboxes)).toEqual(new Set(["sbx_2", "sbx_3"]));
   });
 
-  it("enforces monthlyBudgetUsd cap in UserCore and resets cleanly on new billing month", () => {
+  it("enforces monthlyBudgetUsd for both sandbox compute and Workers AI inference in UserStore and resets cleanly on new month", () => {
     const clock = new FakeClock("2026-12-15T00:00:00.000Z");
-    const userCore = new UserCore(wrapNodeSqlite(new DatabaseSync(":memory:")), clock);
-    userCore.ensureProfile({ userId: "user_budget", login: "bob" });
-    userCore.updatePreferences({ maxConcurrentSandboxes: 4, monthlyBudgetUsd: 5.0 });
+    const store = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
+      clock,
+      ids: createDeterministicIdGenerator(1),
+    });
+    store.ensureProfile({ userId: "user_budget", login: "bob" });
+    store.updatePreferences({ maxConcurrentSandboxes: 4, monthlyBudgetUsd: 5.0 });
 
-    // Record usage pushing estimated variable spend above $5.00
-    userCore.recordUsage({
-      sandboxActiveSeconds: 100 * 3600, // ~$2.8008
-      r2ClassAOps: 1_000_000, // $4.50 -> total ~$7.3008 >= $5.00
+    // Record Workers AI + sandbox usage pushing estimated variable spend above $5.00
+    // 5M output tokens ($6.00) + 1M input (500k cached -> $0.153) = $6.153
+    store.recordUsage({
+      agentInputTokens: 1_000_000,
+      agentCachedInputTokens: 500_000,
+      agentOutputTokens: 5_000_000,
     });
 
-    const report = userCore.getUsageReport();
+    const report = store.getUsageReport();
+    expect(report.cost.workersAiInferenceUsd).toBe(6.153);
     expect(report.cost.totalVariableUsd).toBeGreaterThanOrEqual(5.0);
 
-    // Starting any new sandbox is blocked by MONTHLY_BUDGET_EXCEEDED
-    const blocked = userCore.checkAndRegisterSandboxStart("sbx_new", "thr_new");
-    expect(blocked).toMatchObject({
+    // Both new sandbox starts AND new Workers AI inference steps are blocked!
+    expect(store.checkAndRegisterSandboxStart("sbx_new", "thr_new")).toMatchObject({
+      allowed: false,
+      code: "MONTHLY_BUDGET_EXCEEDED",
+    });
+    expect(
+      store.checkInferenceQuota({ stepIndex: 0, runTokensUsed: 0 }),
+    ).toMatchObject({
       allowed: false,
       code: "MONTHLY_BUDGET_EXCEEDED",
     });
 
-    // Raising the budget cap unblocks sandbox start
-    userCore.updatePreferences({ monthlyBudgetUsd: 20.0 });
-    expect(userCore.checkAndRegisterSandboxStart("sbx_new", "thr_new")).toEqual({ allowed: true });
-    userCore.recordSandboxStopped("sbx_new");
+    // Raising the budget cap unblocks both compute and inference
+    store.updatePreferences({ monthlyBudgetUsd: 20.0 });
+    expect(store.checkAndRegisterSandboxStart("sbx_new", "thr_new")).toEqual({ allowed: true });
+    expect(store.checkInferenceQuota({ stepIndex: 0, runTokensUsed: 0 })).toEqual({ allowed: true });
+    // Step and per-run token budgets still apply even when monthly budget has headroom
+    expect(
+      store.checkInferenceQuota({ stepIndex: WORKERS_AI_RUN_LIMITS.maxStepsPerRun, runTokensUsed: 100 }),
+    ).toMatchObject({ allowed: false, code: "MAX_STEPS_EXCEEDED" });
+    expect(
+      store.checkInferenceQuota({
+        stepIndex: 1,
+        runTokensUsed: WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
+      }),
+    ).toMatchObject({ allowed: false, code: "RUN_TOKEN_BUDGET_EXCEEDED" });
+    store.recordSandboxStopped("sbx_new");
 
-    // Lower cap back to $5.00 and advance to next month -> fresh 2027-01 period has $0 usage
-    userCore.updatePreferences({ monthlyBudgetUsd: 5.0 });
+    // Lower cap back to $5.00 and advance to next billing month -> fresh 2027-01 period has $0 usage
+    store.updatePreferences({ monthlyBudgetUsd: 5.0 });
     clock.setIso("2027-01-01T00:00:00.000Z");
-    const janReport = userCore.getUsageReport();
+    const janReport = store.getUsageReport();
     expect(janReport.counters.periodKey).toBe("2027-01");
+    expect(janReport.cost.workersAiInferenceUsd).toBe(0);
     expect(janReport.cost.totalVariableUsd).toBe(0);
-    expect(userCore.checkAndRegisterSandboxStart("sbx_jan", "thr_jan")).toEqual({ allowed: true });
-  });
-});
-
-describe("ChatGPT subscription exhaustion hard invariant (no silent paid API fallback)", () => {
-  it("pauses and notifies when ChatGPT subscription allowance reaches 0% even if an OpenAI API key is configured", () => {
-    const exhaustedWithApiKey = evaluateSubscriptionAllowance({
-      authMode: "openai_siwc",
-      subscriptionRemainingPct: 0,
-      hasApiKeyConfigured: true,
-    });
-    expect(exhaustedWithApiKey.action).toBe("pause_and_notify");
-    if (exhaustedWithApiKey.action === "pause_and_notify") {
-      expect(exhaustedWithApiKey.reason).toMatch(/paused/i);
-      expect(exhaustedWithApiKey.reason).toMatch(/paid OpenAI API billing/i);
-    }
-
-    // Negative remaining percentage also pauses
-    expect(
-      evaluateSubscriptionAllowance({
-        authMode: "openai_siwc",
-        subscriptionRemainingPct: -1,
-        hasApiKeyConfigured: true,
-      }).action,
-    ).toBe("pause_and_notify");
-
-    // Remaining allowance > 0 allows inference
-    expect(
-      evaluateSubscriptionAllowance({
-        authMode: "openai_siwc",
-        subscriptionRemainingPct: 12,
-        hasApiKeyConfigured: true,
-      }),
-    ).toEqual({ action: "allow_inference" });
-
-    // Unknown remaining percentage (null) allows inference until server reports exhaustion
-    expect(
-      evaluateSubscriptionAllowance({
-        authMode: "openai_siwc",
-        subscriptionRemainingPct: null,
-        hasApiKeyConfigured: false,
-      }),
-    ).toEqual({ action: "allow_inference" });
-
-    // Explicit API key mode allows inference normally
-    expect(
-      evaluateSubscriptionAllowance({
-        authMode: "openai_api_key",
-        subscriptionRemainingPct: 0,
-        hasApiKeyConfigured: true,
-      }),
-    ).toEqual({ action: "allow_inference" });
+    expect(store.checkAndRegisterSandboxStart("sbx_jan", "thr_jan")).toEqual({ allowed: true });
+    expect(store.checkInferenceQuota({ stepIndex: 0, runTokensUsed: 0 })).toEqual({ allowed: true });
   });
 
-  it("forces allowApiKeyFallbackOnSubscriptionExhausted to false in UserCore preferences", () => {
-    expect(DEFAULT_USER_PREFERENCES.allowApiKeyFallbackOnSubscriptionExhausted).toBe(false);
-
-    const userCore = new UserCore(wrapNodeSqlite(new DatabaseSync(":memory:")));
-    userCore.ensureProfile({ userId: "user_siwc", login: "carol" });
-    // Even if a caller attempts to force true via unsafe cast, UserCore enforces false!
-    const updated = userCore.updatePreferences({
-      allowApiKeyFallbackOnSubscriptionExhausted: true as unknown as false,
-    });
-    expect(updated.preferences.allowApiKeyFallbackOnSubscriptionExhausted).toBe(false);
-  });
-
-  it("moves an active thread to Ready (provider_failure) when ChatGPT subscription allowance is exhausted", () => {
-    const clock = new FakeClock();
-    const thread = new ThreadCore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
+  it("meters Workers AI token usage through UserStore.applyAgentEvent and enforces cap automatically", () => {
+    const clock = new FakeClock("2026-12-16T00:00:00.000Z");
+    const store = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
       clock,
       ids: createDeterministicIdGenerator(1),
     });
+    store.ensureProfile({ userId: "user_ai_meter", login: "carol" });
+    store.updatePreferences({ monthlyBudgetUsd: 2.0 });
 
-    thread.create({
-      threadId: "thr_quota",
-      userId: "user_siwc",
-      title: "Build dashboard",
-      model: "gpt-5.3-codex",
-      effort: "medium",
+    store.executeClientMutation({
+      actorUserId: "user_ai_meter",
+      mutationId: "mut_thr_1",
+      name: "createThread",
+      input: { threadId: "thr_quota", title: "Build dashboard" },
     });
-    const run = thread.submitMessage({
-      actorUserId: "user_siwc",
-      commandId: "cmd_q1",
-      text: "Implement analytics chart",
+    const sent = store.executeClientMutation({
+      actorUserId: "user_ai_meter",
+      mutationId: "mut_msg_1",
+      name: "sendMessage",
+      input: {
+        threadId: "thr_quota",
+        messageId: "msg_1",
+        runId: "run_1",
+        text: "Implement analytics chart",
+      },
     });
-    expect(run.snapshot.lifecycle.section).toBe("working");
+    expect(sent.result.runId).toBe("run_1");
 
-    // Provider reports 100% subscription usage + quota exhaustion pause
-    thread.applyAgentEvent("user_siwc", run.runId!, {
-      type: "rate_limits_updated",
-      primaryUsedPercent: 100,
-      resetAtMs: clock.now() + 3_600_000,
-      planType: "plus",
+    // 2M output tokens ($2.40) + 1M input (800k cached -> $0.0648) = $2.4648 > $2.00 cap
+    store.applyAgentEvent("thr_quota", "run_1", {
+      type: "token_usage_updated",
+      inputTokens: 1_000_000,
+      cachedInputTokens: 800_000,
+      outputTokens: 2_000_000,
     });
-    const decision = evaluateSubscriptionAllowance({
-      authMode: "openai_siwc",
-      subscriptionRemainingPct: 100 - 100,
-      hasApiKeyConfigured: true,
-    });
-    expect(decision.action).toBe("pause_and_notify");
 
-    const pausedSnap = thread.applyAgentEvent("user_siwc", run.runId!, {
+    const thread = store.getThread("thr_quota");
+    expect(thread?.tokenUsage).toEqual({
+      inputTokens: 1_000_000,
+      cachedInputTokens: 800_000,
+      outputTokens: 2_000_000,
+    });
+
+    const quotaDecision = store.checkInferenceQuota({ stepIndex: 1, runTokensUsed: 3_000_000 });
+    expect(quotaDecision).toMatchObject({
+      allowed: false,
+      code: "MONTHLY_BUDGET_EXCEEDED",
+    });
+
+    // Recording provider_error moves thread cleanly to Attention (provider_failure)
+    store.applyAgentEvent("thr_quota", "run_1", {
       type: "provider_error",
-      code: "SUBSCRIPTION_EXHAUSTED",
-      message:
-        decision.action === "pause_and_notify" ? decision.reason : "Subscription exhausted",
+      code: "MONTHLY_BUDGET_EXCEEDED",
+      message: quotaDecision.allowed ? "" : quotaDecision.message,
       kind: "quota",
       recoverable: true,
     });
 
-    expect(pausedSnap.lifecycle.section).toBe("attention");
-    expect(pausedSnap.lifecycle.reasonCode).toBe("provider_failure");
-    expect(pausedSnap.providerFailure?.kind).toBe("quota");
-    expect(pausedSnap.providerFailure?.message).toMatch(/paid OpenAI API billing/i);
+    const afterCap = store.getThread("thr_quota");
+    expect(afterCap?.lifecycle.section).toBe("attention");
+    expect(afterCap?.lifecycle.reasonCode).toBe("provider_failure");
+    expect(afterCap?.providerFailure?.kind).toBe("quota");
   });
 });

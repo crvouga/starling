@@ -22,6 +22,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@domain": resolve(import.meta.dirname, "src/domain"),
+      "@sync": resolve(import.meta.dirname, "src/sync"),
       "@integrations": resolve(import.meta.dirname, "src/integrations"),
       "@worker": resolve(import.meta.dirname, "src/worker"),
       "@web": resolve(import.meta.dirname, "src/web"),
@@ -30,6 +31,12 @@ export default defineConfig({
         hasHeroUIPro ? "src/web/ui/pro-kit.tsx" : "src/web/ui/oss-kit.tsx",
       ),
     },
+  },
+  optimizeDeps: {
+    exclude: ["@sqlite.org/sqlite-wasm"],
+  },
+  worker: {
+    format: "es",
   },
   define: {
     __HEROUI_PRO_ENABLED__: JSON.stringify(hasHeroUIPro),
@@ -41,6 +48,7 @@ export default defineConfig({
       "/api": "http://127.0.0.1:8787",
       "/auth": "http://127.0.0.1:8787",
       "/webhooks": "http://127.0.0.1:8787",
+      "/resources": "http://127.0.0.1:8787",
       "/healthz": "http://127.0.0.1:8787",
     },
   },

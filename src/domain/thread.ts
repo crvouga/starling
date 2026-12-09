@@ -118,11 +118,7 @@ export interface ThreadSnapshot {
   readonly executionFailure: ExecutionFailureState | null;
   readonly tokenUsage: {
     readonly inputTokens: number;
+    readonly cachedInputTokens: number;
     readonly outputTokens: number;
   };
-  readonly rateLimits: {
-    readonly primaryUsedPercent: number | null;
-    readonly resetAtMs: number | null;
-    readonly planType: string | null;
-  } | null;
 }

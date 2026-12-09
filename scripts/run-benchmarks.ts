@@ -11,23 +11,32 @@ import { createRuntime as createStripeRuntime } from "@crvouga/mockingbird-servi
 import {
   deriveThreadLifecycle,
   type ThreadLifecycleInput,
-  type ThreadSection,
 } from "../src/domain/lifecycle.ts";
 import {
   canonicalResourceId,
-  defaultInspectionForType,
   type ResourceAssociation,
 } from "../src/domain/resources.ts";
-import type { ThreadSummary } from "../src/domain/thread.ts";
 import type { Clock, IdGenerator } from "../src/domain/types.ts";
 import { MockingbirdFleetClient } from "../src/integrations/mockingbird/client.ts";
+import {
+  compactConversationMessages,
+  consumeWorkersAiResponse,
+  STARLING_SYSTEM_PROMPT,
+  type WorkersAiChatMessage,
+} from "../src/integrations/workers-ai/agent.ts";
+import { LocalReplicaEngine } from "../src/sync/client-engine.ts";
+import {
+  createThreadMutation,
+  sendMessageMutation,
+  type SyncMutationName,
+} from "../src/sync/mutations.ts";
+import { getThreads, getThreadSnapshot } from "../src/sync/queries.ts";
 import type { SqlStoragePort } from "../src/worker/storage.ts";
-import { ThreadCore } from "../src/worker/thread-core.ts";
-import { UserCore } from "../src/worker/user-core.ts";
+import { UserStore } from "../src/worker/user-store.ts";
 
 interface BenchmarkResult {
   readonly name: string;
-  readonly category: "domain" | "sqlite_core" | "mockingbird_fleet";
+  readonly category: "domain" | "sync_sqlite" | "workers_ai" | "mockingbird_fleet";
   readonly samples: number;
   readonly minMs: number;
   readonly p50Ms: number;
@@ -57,19 +66,26 @@ function wrapNodeSqlite(db: DatabaseSync): SqlStoragePort {
   return {
     exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
       const trimmed = query.trim();
-      if (
-        bindings.length === 0 &&
-        trimmed.includes(";") &&
-        /^CREATE\s+TABLE/i.test(trimmed)
-      ) {
-        db.exec(query);
+      const nonEmpty = trimmed
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (bindings.length === 0 && nonEmpty.length > 1) {
+        db.exec(trimmed);
         return {
           toArray: () => [] as T[],
           one: () => ({}) as T,
         };
       }
-      const stmt = db.prepare(query);
-      const sqlBindings = bindings as SQLInputValue[];
+      if (bindings.length === 0 && /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(trimmed)) {
+        db.exec(trimmed);
+        return {
+          toArray: () => [] as T[],
+          one: () => ({}) as T,
+        };
+      }
+      const stmt = db.prepare(trimmed);
+      const sqlBindings = bindings.map((b) => (b === undefined ? null : b) as SQLInputValue);
       if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
         const rows = stmt.all(...sqlBindings) as T[];
         return {
@@ -161,8 +177,7 @@ function buildFiftyResourceLifecycleInput(
         role: i < 20 ? "blocking" : "informational",
         source: "webhook",
         url: `https://github.com/starling-org/repo-${seed % 4}/pull/${idx}`,
-        availableActions: [{ kind: "inspect", label: "Inspect PR" }],
-        inspection: defaultInspectionForType("github_pr"),
+        availableActions: [{ kind: "open_external", label: "Open PR" }],
         metadata: {
           owner: "starling-org",
           repo: `repo-${seed % 4}`,
@@ -196,8 +211,7 @@ function buildFiftyResourceLifecycleInput(
         resolution: i === 1 ? "in_progress" : "resolved",
         role: i < 15 ? "blocking" : "informational",
         source: "webhook",
-        availableActions: [{ kind: "inspect", label: "Inspect check" }],
-        inspection: defaultInspectionForType("github_check"),
+        availableActions: [{ kind: "open_external", label: "Open check" }],
         metadata: { checkName: `ci/job-${idx}`, conclusion: i === 1 ? null : "success" },
         lastSyncedAtMs: nowMs - 5_000,
         staleAfterMs: 15 * 60 * 1_000,
@@ -218,8 +232,7 @@ function buildFiftyResourceLifecycleInput(
         resolution: "resolved",
         role: "informational",
         source: "user",
-        availableActions: [{ kind: "inspect", label: "Inspect issue" }],
-        inspection: defaultInspectionForType("github_issue"),
+        availableActions: [{ kind: "open_external", label: "Open issue" }],
         metadata: { owner: "starling-org", repo: `repo-${seed % 4}`, number: idx + 100 },
         lastSyncedAtMs: nowMs - 60_000,
         staleAfterMs: 60 * 60 * 1_000,
@@ -238,8 +251,7 @@ function buildFiftyResourceLifecycleInput(
         resolution: "resolved",
         role: "informational",
         source: "system",
-        availableActions: [{ kind: "inspect", label: "Inspect services" }],
-        inspection: defaultInspectionForType("mockingbird_fleet"),
+        availableActions: [{ kind: "open_external", label: "Open fleet" }],
         metadata: {
           sandboxId: `sbx-${seed}-${idx}`,
           services: ["postgres", "stripe", "resend", "aws"],
@@ -261,8 +273,7 @@ function buildFiftyResourceLifecycleInput(
         resolution: "resolved",
         role: "informational",
         source: "agent_tool",
-        availableActions: [{ kind: "inspect", label: "Inspect artifact" }],
-        inspection: defaultInspectionForType("artifact"),
+        availableActions: [{ kind: "open_external", label: "Open artifact" }],
         metadata: { artifactKey: `artifacts/${seed}/${idx}.png`, mimeType: "image/png" },
         lastSyncedAtMs: nowMs - 1_000,
         staleAfterMs: null,
@@ -412,229 +423,419 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
     );
   }
 
-  // 2. Real node:sqlite UserCore.listThreads (100 threads sidebar load — <100ms warm IDE target)
+  // 2. LocalReplicaEngine local SQLite getThreads (100 threads sidebar — <20ms p95 target)
   {
-    const db = new DatabaseSync(":memory:");
+    const serverDb = new DatabaseSync(":memory:");
+    const clientDb = new DatabaseSync(":memory:");
     let clockNow = baseNowMs;
     const clock: Clock = { now: () => clockNow };
-    const userCore = new UserCore(wrapNodeSqlite(db), clock);
-    userCore.ensureProfile({
+    let seq = 0;
+    const ids: IdGenerator = { next: (prefix) => `${prefix}_${++seq}` };
+
+    const server = new UserStore(wrapNodeSqlite(serverDb), { clock, ids });
+    server.ensureProfile({
       userId: "user-bench",
       login: "bench-dev",
       name: "Benchmark Dev",
     });
 
-    const sections: readonly ThreadSection[] = [
-      "attention",
-      "working",
-      "snoozed",
-      "settled",
-    ];
     for (let i = 0; i < 100; i++) {
       clockNow = baseNowMs + i * 1_000;
-      const section = sections[i % sections.length]!;
-      const summary: ThreadSummary = {
-        id: `thr-${String(i).padStart(3, "0")}`,
+      const threadId = `thr-${String(i).padStart(3, "0")}`;
+      const createInput = createThreadMutation.inputSchema.parse({
+        threadId,
         title: `Implement feature #${i + 1} with Mockingbird verification`,
-        section,
-        reasonCode:
-          section === "working"
-            ? "autonomous_operation_in_progress"
-            : section === "attention"
-              ? "awaiting_user_feedback"
-              : section === "snoozed"
-                ? "snoozed_until_time"
-                : "auto_settled",
-        statusLabel:
-          section === "working"
-            ? "Waiting on CI"
-            : section === "attention"
-              ? "Needs attention"
-              : section === "snoozed"
-                ? "Snoozed"
-                : "Merged",
-        updatedAtMs: clockNow,
-        createdAtMs: clockNow - 60_000,
-        blockingCount: section === "settled" ? 0 : 2,
-        resourceBadges: [`PR #${i + 1}`, "CI", "Fleet"],
-        hasPendingApproval: section === "attention" && i % 8 === 0,
-        hasActiveAgent: section === "working" && i % 4 === 0,
-        snoozedUntilMs: section === "snoozed" ? clockNow + 3_600_000 : null,
-      };
-      userCore.upsertThreadSummary(summary, [
-        `github:pr:starling-org/app#${i + 1}`,
-        `sandbox:sbx-${i + 1}`,
-      ]);
+        ...(i % 4 === 1
+          ? {
+              initialMessage: `Run tests for feature #${i + 1}`,
+              messageId: `msg-init-${i}`,
+              runId: `run-init-${i}`,
+            }
+          : {}),
+      });
+      server.executeClientMutation({
+        actorUserId: "user-bench",
+        mutationId: `mut-create-${i}`,
+        name: createThreadMutation.name as SyncMutationName,
+        input: createInput,
+      });
+      server.upsertResource(threadId, {
+        id: canonicalResourceId({
+          type: "github_pr",
+          owner: "starling-org",
+          repo: "app",
+          number: i + 1,
+        }),
+        type: "github_pr",
+        displayName: `starling-org/app#${i + 1}`,
+        subtitle: `PR #${i + 1}`,
+        state: i % 4 === 3 ? "merged" : "open_ready_for_review",
+        resolution: i % 4 === 3 ? "resolved" : "unresolved",
+        role: "blocking",
+        source: "webhook",
+        url: `https://github.com/starling-org/app/pull/${i + 1}`,
+        availableActions: [{ kind: "open_external", label: "Open PR" }],
+        metadata: { owner: "starling-org", repo: "app", number: i + 1 },
+        lastSyncedAtMs: clockNow,
+        staleAfterMs: 30 * 60 * 1_000,
+        version: clockNow,
+      });
+      if (i % 4 === 2) {
+        server.executeClientMutation({
+          actorUserId: "user-bench",
+          mutationId: `mut-snooze-${i}`,
+          name: "snoozeThread",
+          input: {
+            threadId,
+            rule: { kind: "until_time", wakeAtMs: clockNow + 3_600_000 },
+          },
+        });
+      }
     }
+
+    const replica = new LocalReplicaEngine(wrapNodeSqlite(clientDb));
+    replica.initializeForUser("user-bench");
+    replica.applySnapshot(server.getSnapshot());
 
     // Warm-up
     for (let i = 0; i < 20; i++) {
-      userCore.listThreads();
+      replica.runQuery(getThreads, {});
     }
 
     const samples: number[] = [];
     for (let i = 0; i < 200; i++) {
       const start = performance.now();
-      const listed = userCore.listThreads();
+      const listed = replica.runQuery(getThreads, {});
       const elapsed = performance.now() - start;
       if (listed.total !== 100) {
         throw new Error(`Expected 100 listed threads, got ${listed.total}`);
       }
       samples.push(elapsed);
     }
-    db.close();
+    clientDb.close();
+    serverDb.close();
 
     results.push(
       summarizeSamples({
-        name: "UserCore.listThreads (node:sqlite, 100 threads sidebar)",
-        category: "sqlite_core",
+        name: "LocalReplicaEngine getThreads (100 threads sidebar)",
+        category: "sync_sqlite",
         samples,
-        budgetP95Ms: 100,
+        budgetP95Ms: 20,
       }),
     );
   }
 
-  // 3. Real node:sqlite ThreadCore.getSnapshot (thread switching latency)
+  // 3. LocalReplicaEngine local SQLite getThreadSnapshot (thread switching — <20ms p95 target)
   {
-    const db = new DatabaseSync(":memory:");
+    const serverDb = new DatabaseSync(":memory:");
+    const clientDb = new DatabaseSync(":memory:");
     let clockNow = baseNowMs;
     const clock: Clock = { now: () => clockNow };
     let seq = 0;
     const ids: IdGenerator = { next: (prefix) => `${prefix}_${++seq}` };
 
-    const initialResources = buildFiftyResourceLifecycleInput(
-      1,
-      baseNowMs,
-    ).resources.slice(0, 15);
-    const threadCore = new ThreadCore(wrapNodeSqlite(db), { clock, ids });
-    threadCore.create({
-      threadId: "thr-switch-bench",
-      userId: "user-bench",
-      title: "Refactor checkout flow with Stripe + Resend",
-      model: "gpt-5.4",
-      effort: "high",
-      initialResources,
+    const server = new UserStore(wrapNodeSqlite(serverDb), { clock, ids });
+    server.ensureProfile({ userId: "user-bench", login: "bench-dev" });
+    server.executeClientMutation({
+      actorUserId: "user-bench",
+      mutationId: "mut-switch-create",
+      name: createThreadMutation.name as SyncMutationName,
+      input: createThreadMutation.inputSchema.parse({
+        threadId: "thr-switch-bench",
+        title: "Refactor checkout flow with Stripe + Resend",
+        effort: "high",
+      }),
     });
 
-    // Populate realistic conversation history (25 messages + runs)
+    const seedResources = buildFiftyResourceLifecycleInput(1, baseNowMs).resources.slice(0, 15);
+    for (const res of seedResources) {
+      server.upsertResource("thr-switch-bench", res);
+    }
+
     for (let i = 0; i < 25; i++) {
       clockNow += 5_000;
-      threadCore.submitMessage({
+      server.executeClientMutation({
         actorUserId: "user-bench",
-        commandId: `seed-cmd-${i}`,
-        text: `Iteration ${i + 1}: update tests and verify Mockingbird archive consistency.`,
+        mutationId: `seed-msg-${i}`,
+        name: sendMessageMutation.name as SyncMutationName,
+        input: sendMessageMutation.inputSchema.parse({
+          threadId: "thr-switch-bench",
+          messageId: `msg-seed-${i}`,
+          runId: `run-seed-${i}`,
+          queuedId: `qcmd-seed-${i}`,
+          text: `Iteration ${i + 1}: update tests and verify Mockingbird archive consistency.`,
+        }),
       });
     }
 
+    const replica = new LocalReplicaEngine(wrapNodeSqlite(clientDb));
+    replica.initializeForUser("user-bench");
+    replica.applySnapshot(server.getSnapshot());
+
     // Warm-up
     for (let i = 0; i < 20; i++) {
-      threadCore.getSnapshot("user-bench");
+      replica.runQuery(getThreadSnapshot, { threadId: "thr-switch-bench", nowMs: clockNow });
     }
 
     const samples: number[] = [];
     for (let i = 0; i < 200; i++) {
       const start = performance.now();
-      const snapshot = threadCore.getSnapshot("user-bench");
+      const snapshot = replica.runQuery(getThreadSnapshot, {
+        threadId: "thr-switch-bench",
+        nowMs: clockNow,
+      });
       const elapsed = performance.now() - start;
-      if (snapshot.messages.length !== 25 || snapshot.resources.length !== 15) {
-        throw new Error("Unexpected snapshot shape during benchmark");
+      if (!snapshot || snapshot.messages.length !== 25 || snapshot.resources.length !== 15) {
+        throw new Error("Unexpected snapshot shape during thread-switch benchmark");
       }
       samples.push(elapsed);
     }
-    db.close();
+    clientDb.close();
+    serverDb.close();
 
     results.push(
       summarizeSamples({
-        name: "ThreadCore.getSnapshot (node:sqlite, thread switch)",
-        category: "sqlite_core",
+        name: "LocalReplicaEngine getThreadSnapshot (thread switch)",
+        category: "sync_sqlite",
         samples,
-        budgetP95Ms: 100,
+        budgetP95Ms: 20,
       }),
     );
   }
 
-  // 4. Real ThreadCore.submitMessage + idempotent persistence
+  // 4. Optimistic sendMessageMutation local apply + authoritative UserStore commit + SyncPatch apply + idempotent replay
   {
-    const db = new DatabaseSync(":memory:");
+    const serverDb = new DatabaseSync(":memory:");
+    const clientDb = new DatabaseSync(":memory:");
     let clockNow = baseNowMs;
     const clock: Clock = { now: () => clockNow };
     let seq = 0;
     const ids: IdGenerator = { next: (prefix) => `${prefix}_${++seq}` };
 
-    const threadCore = new ThreadCore(wrapNodeSqlite(db), { clock, ids });
-    threadCore.create({
-      threadId: "thr-submit-bench",
-      userId: "user-bench",
-      title: "Submit benchmark thread",
-      model: "gpt-5.4",
-      effort: "medium",
+    const server = new UserStore(wrapNodeSqlite(serverDb), { clock, ids });
+    server.ensureProfile({ userId: "user-bench", login: "bench-dev" });
+    server.executeClientMutation({
+      actorUserId: "user-bench",
+      mutationId: "mut-submit-create",
+      name: createThreadMutation.name as SyncMutationName,
+      input: createThreadMutation.inputSchema.parse({
+        threadId: "thr-submit-bench",
+        title: "Submit benchmark thread",
+      }),
     });
+
+    const replica = new LocalReplicaEngine(wrapNodeSqlite(clientDb));
+    replica.initializeForUser("user-bench");
+    replica.applySnapshot(server.getSnapshot());
 
     // Warm-up
     for (let i = 0; i < 10; i++) {
       clockNow += 1_000;
-      threadCore.submitMessage({
-        actorUserId: "user-bench",
-        commandId: `warmup-${i}`,
+      const input = sendMessageMutation.inputSchema.parse({
+        threadId: "thr-submit-bench",
+        messageId: `msg-warm-${i}`,
+        runId: `run-warm-${i}`,
+        queuedId: `qcmd-warm-${i}`,
         text: `Warmup prompt ${i}`,
       });
+      replica.enqueueOptimisticMutation({
+        mutationId: `warm-${i}`,
+        name: sendMessageMutation.name as SyncMutationName,
+        input,
+        createdAtMs: clockNow,
+      });
+      const commit = server.executeClientMutation({
+        actorUserId: "user-bench",
+        mutationId: `warm-${i}`,
+        name: sendMessageMutation.name as SyncMutationName,
+        input,
+      });
+      if (commit.patch) replica.applyPatch(commit.patch);
     }
 
-    const writeSamples: number[] = [];
+    const roundTripSamples: number[] = [];
     const replaySamples: number[] = [];
 
     for (let i = 0; i < 100; i++) {
       clockNow += 1_000;
-      const commandId = `bench-cmd-${i}`;
-
-      const writeStart = performance.now();
-      const first = threadCore.submitMessage({
-        actorUserId: "user-bench",
-        commandId,
+      const mutationId = `bench-mut-${i}`;
+      const input = sendMessageMutation.inputSchema.parse({
+        threadId: "thr-submit-bench",
+        messageId: `msg-bench-${i}`,
+        runId: `run-bench-${i}`,
+        queuedId: `qcmd-bench-${i}`,
         text: `Submit benchmark message ${i}: inspect PR checks and update snapshot`,
       });
-      writeSamples.push(performance.now() - writeStart);
 
-      if (first.action === "deduplicated") {
-        throw new Error(`Expected fresh submitMessage, got deduplicated for ${commandId}`);
+      const rtStart = performance.now();
+      replica.enqueueOptimisticMutation({
+        mutationId,
+        name: sendMessageMutation.name as SyncMutationName,
+        input,
+        createdAtMs: clockNow,
+      });
+      const committed = server.executeClientMutation({
+        actorUserId: "user-bench",
+        mutationId,
+        name: sendMessageMutation.name as SyncMutationName,
+        input,
+      });
+      const patchRes = replica.applyPatch(committed.patch!);
+      roundTripSamples.push(performance.now() - rtStart);
+
+      if (committed.deduplicated || patchRes.status !== "applied") {
+        throw new Error(`Unexpected sync round-trip result for ${mutationId}`);
       }
 
       const replayStart = performance.now();
-      const duplicate = threadCore.submitMessage({
+      const duplicate = server.executeClientMutation({
         actorUserId: "user-bench",
-        commandId,
-        text: `Submit benchmark message ${i}: inspect PR checks and update snapshot`,
+        mutationId,
+        name: sendMessageMutation.name as SyncMutationName,
+        input,
       });
+      const dupApply = replica.applyPatch(duplicate.patch!);
       replaySamples.push(performance.now() - replayStart);
 
-      if (
-        duplicate.action !== "deduplicated" ||
-        duplicate.messageId !== first.messageId
-      ) {
-        throw new Error(`Idempotency check failed for ${commandId}`);
+      if (!duplicate.deduplicated || dupApply.status !== "duplicate") {
+        throw new Error(`Idempotency check failed for ${mutationId}`);
       }
     }
-    db.close();
+
+    if (replica.getPendingMutations().length !== 0) {
+      throw new Error("Expected 0 pending mutations after benchmark round-trips");
+    }
+    clientDb.close();
+    serverDb.close();
 
     results.push(
       summarizeSamples({
-        name: "ThreadCore.submitMessage (node:sqlite, new write)",
-        category: "sqlite_core",
-        samples: writeSamples,
-        budgetP95Ms: 50,
+        name: "Sync sendMessage (optimistic + UserStore commit + SyncPatch apply)",
+        category: "sync_sqlite",
+        samples: roundTripSamples,
+        budgetP95Ms: 25,
       }),
     );
     results.push(
       summarizeSamples({
-        name: "ThreadCore.submitMessage (node:sqlite, idempotent replay)",
-        category: "sqlite_core",
+        name: "Sync sendMessage (idempotent replay + duplicate patch)",
+        category: "sync_sqlite",
         samples: replaySamples,
-        budgetP95Ms: 50,
+        budgetP95Ms: 10,
       }),
     );
   }
 
-  // 5a. Real Mockingbird in-process 4-service fleet startup & readiness
+  // 5. Workers AI SSE stream parsing + context compaction latency
+  {
+    const encoder = new TextEncoder();
+    const ssePayload = [
+      ...Array.from(
+        { length: 40 },
+        (_, i) => `data: {"choices":[{"delta":{"content":"token_${i} "}}]}\n\n`,
+      ),
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"fs_read","arguments":"{\\"sandboxId\\":\\"sbx_1\\",\\"path\\":\\"src/app.ts\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+      'data: {"choices":[],"usage":{"prompt_tokens":3200,"completion_tokens":120,"prompt_tokens_details":{"cached_tokens":2400}}}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    const sseChunks: Uint8Array[] = [];
+    for (let i = 0; i < ssePayload.length; i += 64) {
+      sseChunks.push(encoder.encode(ssePayload.slice(i, i + 64)));
+    }
+
+    const makeStream = () =>
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          for (const c of sseChunks) ctrl.enqueue(c);
+          ctrl.close();
+        },
+      });
+
+    // Warm-up
+    for (let i = 0; i < 20; i++) {
+      await consumeWorkersAiResponse(makeStream());
+    }
+
+    const sseSamples: number[] = [];
+    for (let i = 0; i < 150; i++) {
+      let deltaCount = 0;
+      const start = performance.now();
+      const parsed = await consumeWorkersAiResponse(makeStream(), {
+        onTextDelta: () => {
+          deltaCount += 1;
+        },
+      });
+      sseSamples.push(performance.now() - start);
+      if (deltaCount !== 40 || parsed.toolCalls.length !== 1 || parsed.usage.cachedInputTokens !== 2400) {
+        throw new Error("Unexpected Workers AI SSE parse result");
+      }
+    }
+
+    results.push(
+      summarizeSamples({
+        name: "Workers AI SSE stream parse (40 deltas + tool call + usage)",
+        category: "workers_ai",
+        samples: sseSamples,
+        budgetP95Ms: 15,
+      }),
+    );
+
+    const longHistory: WorkersAiChatMessage[] = [
+      { role: "system", content: STARLING_SYSTEM_PROMPT },
+    ];
+    for (let i = 0; i < 20; i++) {
+      longHistory.push({
+        role: "user",
+        content: `Turn ${i}: inspect module ${i} and verify checkout flow ${"details ".repeat(40)}`,
+      });
+      longHistory.push({
+        role: "assistant",
+        content: `Inspected module ${i} and patched assertions ${"analysis ".repeat(40)}`,
+        tool_calls: [
+          {
+            id: `call_${i}`,
+            type: "function",
+            function: { name: "fs_read", arguments: `{"sandboxId":"sbx_1","path":"src/m${i}.ts"}` },
+          },
+        ],
+      });
+      longHistory.push({
+        role: "tool",
+        tool_call_id: `call_${i}`,
+        name: "fs_read",
+        content: `export const m${i} = ${i};\n${"// line\n".repeat(120)}`,
+      });
+    }
+
+    // Warm-up
+    for (let i = 0; i < 20; i++) {
+      compactConversationMessages(longHistory, { triggerTokens: 1_000, keepRecentMessages: 8 });
+    }
+
+    const compactSamples: number[] = [];
+    for (let i = 0; i < 200; i++) {
+      const start = performance.now();
+      const compacted = compactConversationMessages(longHistory, {
+        triggerTokens: 1_000,
+        keepRecentMessages: 8,
+      });
+      compactSamples.push(performance.now() - start);
+      if (!compacted.compacted || compacted.droppedCount !== 52) {
+        throw new Error("Unexpected context compaction result");
+      }
+    }
+
+    results.push(
+      summarizeSamples({
+        name: "Workers AI context compaction (60 messages)",
+        category: "workers_ai",
+        samples: compactSamples,
+        budgetP95Ms: 15,
+      }),
+    );
+  }
+
+  // 6a. Real Mockingbird in-process 4-service fleet startup & readiness
   {
     const startupSamples: number[] = [];
     for (let i = 0; i < 20; i++) {
@@ -645,7 +846,6 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
         if (!status.ready || status.services.length !== 4) {
           throw new Error("Mockingbird fleet failed readiness check");
         }
-        // Boot all 4 lazy services so startup measures real initialization cost
         for (const svc of ["stripe", "resend", "aws"] as const) {
           const res = await fleet.fetch(
             svc,
@@ -673,7 +873,7 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
     );
   }
 
-  // 5b. Real Mockingbird portable archive export -> reset -> import round-trip
+  // 6b. Real Mockingbird portable archive export -> reset -> import round-trip
   {
     const { fleet, client } = createBenchmarkFleet();
     try {
@@ -728,7 +928,6 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
         );
       });
 
-      // Warm-up single round-trip
       const warmArchive = await client.exportArchive({ namespace: "default" });
       await client.reset("default");
       await client.importArchive(warmArchive, "default");
@@ -741,7 +940,6 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
         await client.importArchive(archive, "default");
         archiveSamples.push(performance.now() - start);
 
-        // Verify state integrity after every import
         await fleet.run("postgres", (pg) => {
           const rows = pg.value("default").query("SELECT id FROM bench_orders");
           if (rows.length !== 1) {

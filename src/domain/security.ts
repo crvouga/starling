@@ -39,7 +39,7 @@ export function redactSecrets(
 }
 
 export type OutboundDecision =
-  | { readonly action: "allow"; readonly injectCredential?: "openai" | "github" }
+  | { readonly action: "allow"; readonly injectCredential?: "github" }
   | { readonly action: "deny"; readonly reason: string };
 
 export const DEFAULT_ALLOWED_SANDBOX_HOSTS: readonly string[] = [
@@ -48,7 +48,6 @@ export const DEFAULT_ALLOWED_SANDBOX_HOSTS: readonly string[] = [
   "api.github.com",
   "codeload.github.com",
   "objects.githubusercontent.com",
-  "api.openai.com",
 ];
 
 const PRIVATE_OR_METADATA_IP =
@@ -57,7 +56,6 @@ const PRIVATE_OR_METADATA_IP =
 export function decideOutboundRequest(params: {
   urlString: string;
   allowedHosts?: readonly string[];
-  allowOpenAiInjection?: boolean;
   allowGitHubInjection?: boolean;
 }): OutboundDecision {
   let parsed: URL;
@@ -93,13 +91,6 @@ export function decideOutboundRequest(params: {
   }
 
   // Credentials are NEVER injected over plaintext HTTP.
-  if (host === "api.openai.com" && params.allowOpenAiInjection) {
-    if (parsed.protocol !== "https:") {
-      return { action: "deny", reason: "OpenAI credential injection requires HTTPS" };
-    }
-    return { action: "allow", injectCredential: "openai" };
-  }
-
   if (
     (host === "github.com" || host === "api.github.com") &&
     params.allowGitHubInjection

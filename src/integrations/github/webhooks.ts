@@ -1,7 +1,6 @@
 import type { SnoozeWakeEventType } from "../../domain/lifecycle.ts";
 import {
   canonicalResourceId,
-  defaultInspectionForType,
   type ResourceAssociation,
 } from "../../domain/resources.ts";
 import { wrapUntrustedExternalContent } from "../../domain/security.ts";
@@ -279,8 +278,7 @@ export function parseGitHubWebhookEvent(params: {
         role: "informational",
         source: "webhook",
         url: typeof release.html_url === "string" ? release.html_url : undefined,
-        availableActions: [{ kind: "open_external", label: "View release" }],
-        inspection: defaultInspectionForType("github_release"),
+        availableActions: [{ kind: "open_external", label: "Open on GitHub" }],
         metadata: { owner, repo, releaseTag: release.tag_name },
         lastSyncedAtMs: params.receivedAtMs,
         staleAfterMs: null,

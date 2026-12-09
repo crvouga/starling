@@ -11,15 +11,17 @@ import {
 import {
   AlertTriangle,
   ArrowUp,
-  Bot,
   CheckCheck,
   CircleDot,
   Clock,
+  Cpu,
+  ExternalLink,
   FileText,
   FolderGit2,
   GitPullRequest,
   Globe,
   Layers,
+  Link2,
   ListPlus,
   Loader2,
   PanelLeft,
@@ -36,9 +38,11 @@ import {
   parseMessageMentions,
   type MentionKind,
 } from "../../domain/mentions.ts";
-import type { ResourceAssociation } from "../../domain/resources.ts";
+import {
+  resolveResourceDestinationUrl,
+  type ResourceAssociation,
+} from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
-import { CODEX_DEFAULT_MODELS } from "../../integrations/codex/client.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { ApprovalPromptCard, MessageCard, ToolStepCard } from "#ui-kit";
 
@@ -55,10 +59,10 @@ interface ThreadPaneProps {
   readonly onUnsnooze: () => void;
   readonly onSettle: (acknowledgedObligations: readonly string[]) => void;
   readonly onReactivate: () => void;
-  readonly onOpenResource: (resourceId?: string) => void;
   readonly threadsPaneOpen: boolean;
   readonly onToggleThreadsPane: () => void;
   readonly resourcesPaneOpen: boolean;
+  readonly onToggleResourcesPane: () => void;
   readonly settleRequestSeq?: number;
   readonly composerFocusSeq?: number;
 }
@@ -77,7 +81,7 @@ const STATIC_FILE_SUGGESTIONS: readonly string[] = [
   "README.md",
 ];
 
-const STATIC_SERVICE_SUGGESTIONS: readonly string[] = [
+const STATIC_EMULATOR_SUGGESTIONS: readonly string[] = [
   "postgres",
   "aws",
   "stripe",
@@ -106,7 +110,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     if (el) el.scrollTop = el.scrollHeight;
   }, [thread?.messages.length, thread?.timeline.length, thread?.approvals.length]);
 
-  // Smooth auto-sizing textarea inside the floating composer
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
@@ -131,13 +134,18 @@ export function ThreadPane(props: ThreadPaneProps) {
   const mentionSuggestions = useMemo<MentionSuggestion[]>(() => {
     if (!activeMention) return [];
     const all: MentionSuggestion[] = [
-      { token: "@agent:codex", kind: "agent", label: "@agent:codex", detail: "Default Codex agent" },
-      ...CODEX_DEFAULT_MODELS.map((m) => ({
-        token: `@agent:${m.id}`,
-        kind: "agent" as const,
-        label: `@agent:${m.id}`,
-        detail: m.label,
-      })),
+      {
+        token: "@model:deepseek-v4-flash",
+        kind: "model",
+        label: "@model:deepseek-v4-flash",
+        detail: "Default Workers AI model (1M ctx)",
+      },
+      {
+        token: "@model:glm-5.3-flash",
+        kind: "model",
+        label: "@model:glm-5.3-flash",
+        detail: "Workers AI GLM-5.3 Flash",
+      },
       { token: "@effort:low", kind: "effort", label: "@effort:low", detail: "Fast reasoning" },
       { token: "@effort:medium", kind: "effort", label: "@effort:medium", detail: "Balanced reasoning" },
       { token: "@effort:high", kind: "effort", label: "@effort:high", detail: "Deep reasoning" },
@@ -154,11 +162,11 @@ export function ThreadPane(props: ThreadPaneProps) {
         label: `@file:${filePath}`,
         detail: "File resource",
       })),
-      ...STATIC_SERVICE_SUGGESTIONS.map((svc) => ({
-        token: `@service:${svc}`,
-        kind: "service" as const,
-        label: `@service:${svc}`,
-        detail: "Mockingbird service",
+      ...STATIC_EMULATOR_SUGGESTIONS.map((svc) => ({
+        token: `@emulator:${svc}`,
+        kind: "emulator" as const,
+        label: `@emulator:${svc}`,
+        detail: "Emulated dependency (stable URL)",
       })),
     ];
 
@@ -228,7 +236,7 @@ export function ThreadPane(props: ThreadPaneProps) {
 
   return (
     <main aria-label="Thread" className="flex h-full min-w-0 flex-1 flex-col bg-background">
-      {/* Minimal Thread Sub-Header (h-10, aligned with Threads & Resources pane headers) */}
+      {/* Aligned h-10 Thread Sub-Header (NO duplicate resource strip below it!) */}
       <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background px-3">
         <div className="flex min-w-0 items-center gap-2">
           <Button
@@ -336,7 +344,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           <Button
             size="sm"
             variant={props.resourcesPaneOpen ? "secondary" : "ghost"}
-            onPress={() => props.onOpenResource()}
+            onPress={props.onToggleResourcesPane}
             aria-label="Toggle resources pane"
             className="h-7 rounded-lg px-2 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
           >
@@ -351,24 +359,6 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </header>
 
-      {/* Compact contextual resource bar when resources exist */}
-      {thread && thread.resources.length > 0 && (
-        <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/60 bg-surface/40 px-3 py-1.5">
-          {thread.resources.map((resource) => (
-            <button
-              key={resource.id}
-              type="button"
-              onClick={() => props.onOpenResource(resource.id)}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-border/70 bg-surface px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-default/60"
-            >
-              <ResourceTypeIcon type={resource.type} />
-              <span className="max-w-44 truncate">{resource.displayName}</span>
-              <span className="text-[10px] text-muted">{resource.state}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
       {/* Conversation Timeline */}
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
@@ -379,27 +369,31 @@ export function ThreadPane(props: ThreadPaneProps) {
                   Start a thread with a message
                 </p>
                 <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-muted">
-                  Reference agents, effort, repos, or files inline with{" "}
+                  Use{" "}
                   <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    @agent:codex
+                    @model:
                   </code>{" "}
+                  and{" "}
                   <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
-                    @effort:high
+                    @effort:
                   </code>{" "}
+                  for execution settings, or{" "}
                   <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
                     @repo:
                   </code>{" "}
-                  or{" "}
                   <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
                     @file:
-                  </code>
-                  .
+                  </code>{" "}
+                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
+                    @emulator:
+                  </code>{" "}
+                  to associate stateful resources.
                 </p>
                 <div className="mt-5 flex flex-wrap justify-center gap-2">
                   {[
-                    "@agent:codex @effort:high Run the Lark Goods demo and verify checkout with Postgres, S3, Stripe, and email",
-                    "@agent:codex Review open PRs and check CI failures",
-                    "@agent:gpt-5.3-codex-spark @file:examples/commerce-demo/src/app.ts Fix checkout tax calculation and open a PR",
+                    "@model:deepseek-v4-flash @effort:high Run the Lark Goods demo and verify checkout against the Postgres, S3, Stripe, and email emulator",
+                    "Review open PRs and check CI failures",
+                    "@file:examples/commerce-demo/src/app.ts Fix checkout tax calculation and open a PR",
                   ].map((prompt) => (
                     <button
                       key={prompt}
@@ -422,7 +416,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   </Alert.Indicator>
                   <Alert.Content>
                     <Alert.Title className="text-xs font-semibold">
-                      Provider issue ({thread.providerFailure.code})
+                      Workers AI issue ({thread.providerFailure.code})
                     </Alert.Title>
                     <Alert.Description className="text-xs">
                       {thread.providerFailure.message}
@@ -466,10 +460,11 @@ export function ThreadPane(props: ThreadPaneProps) {
                       inlineResources.length > 0 ? (
                         <>
                           {inlineResources.map((res) => (
-                            <button
+                            <a
                               key={res.id}
-                              type="button"
-                              onClick={() => props.onOpenResource(res.id)}
+                              href={resolveResourceDestinationUrl(res, thread.id)}
+                              target="_blank"
+                              rel="noopener noreferrer"
                               className="inline-flex items-center gap-1.5 rounded-lg border border-border/80 bg-surface px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-default/60"
                             >
                               <ResourceTypeIcon type={res.type} />
@@ -477,7 +472,8 @@ export function ThreadPane(props: ThreadPaneProps) {
                               <span className="rounded-full bg-default/80 px-1.5 py-0.25 text-[10px] font-medium text-muted">
                                 {res.state}
                               </span>
-                            </button>
+                              <ExternalLink className="size-2.5 text-muted" />
+                            </a>
                           ))}
                         </>
                       ) : undefined
@@ -488,27 +484,34 @@ export function ThreadPane(props: ThreadPaneProps) {
 
               {thread.timeline.length > 0 && (
                 <div className="space-y-0.5">
-                  {thread.timeline.map((item) => (
-                    <ToolStepCard
-                      key={item.id}
-                      title={item.title}
-                      status={item.status}
-                      summary={item.summary}
-                      output={item.output}
-                      diff={item.diff}
-                      action={
-                        item.resourceId ? (
-                          <button
-                            type="button"
-                            onClick={() => props.onOpenResource(item.resourceId)}
-                            className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent-soft"
-                          >
-                            View
-                          </button>
-                        ) : undefined
-                      }
-                    />
-                  ))}
+                  {thread.timeline.map((item) => {
+                    const linkedRes = item.resourceId
+                      ? thread.resources.find((r) => r.id === item.resourceId)
+                      : undefined;
+                    return (
+                      <ToolStepCard
+                        key={item.id}
+                        title={item.title}
+                        status={item.status}
+                        summary={item.summary}
+                        output={item.output}
+                        diff={item.diff}
+                        action={
+                          linkedRes ? (
+                            <a
+                              href={resolveResourceDestinationUrl(linkedRes, thread.id)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-accent-soft"
+                            >
+                              <span>Open</span>
+                              <ExternalLink className="size-2.5" />
+                            </a>
+                          ) : undefined
+                        }
+                      />
+                    );
+                  })}
                 </div>
               )}
 
@@ -542,10 +545,9 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </div>
 
-      {/* Ultra-Minimal Floating Composer (no agent selector, no effort picker, no file picker — use @mentions) */}
+      {/* Ultra-Minimal Floating Composer (no dropdowns or file pickers — use @model:, @effort:, @repo:, @file:, @emulator:) */}
       <div className="shrink-0 bg-background px-4 pt-2 pb-[max(0.875rem,env(safe-area-inset-bottom))]">
         <div className="relative mx-auto w-full max-w-3xl">
-          {/* Lightweight inline @mention autocomplete */}
           {mentionSuggestions.length > 0 && (
             <div
               role="listbox"
@@ -590,8 +592,8 @@ export function ThreadPane(props: ThreadPaneProps) {
               aria-label="Message composer"
               placeholder={
                 activeRun
-                  ? "Steer or queue — type @agent:codex, @effort:high, @file:, @repo:…"
-                  : "Message — type @agent:codex, @effort:high, @repo:, or @file:…"
+                  ? "Steer or queue — type @model:, @effort:high, @repo:, @file:, @emulator:…"
+                  : "Message — type @model:, @effort:high, @repo:, @file:, or @emulator:…"
               }
               value={props.draft}
               onChange={(e) => {
@@ -641,7 +643,6 @@ export function ThreadPane(props: ThreadPaneProps) {
               className="w-full resize-none border-0 bg-transparent p-0 text-sm leading-relaxed text-foreground placeholder:text-muted/80 outline-none focus:outline-none"
             />
 
-            {/* Minimal Bottom Row: Detected @resource pills (or subtle hint) + Send/Steer/Queue/Stop */}
             <div className="mt-2 flex items-center justify-between gap-2">
               <div className="flex min-w-0 flex-wrap items-center gap-1">
                 {parsedMentions.mentions.length > 0 ? (
@@ -656,7 +657,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                   ))
                 ) : (
                   <span className="truncate font-mono text-[10px] text-muted/75">
-                    @agent:codex · @effort:high · @repo: · @file:
+                    @model:deepseek-v4-flash · @effort:high · @repo: · @file: · @emulator:
                   </span>
                 )}
               </div>
@@ -779,8 +780,8 @@ export function ThreadPane(props: ThreadPaneProps) {
 
 function MentionKindIcon({ kind }: { kind: MentionKind }) {
   switch (kind) {
-    case "agent":
-      return <Bot className="size-3 shrink-0 text-accent" />;
+    case "model":
+      return <Cpu className="size-3 shrink-0 text-accent" />;
     case "effort":
       return <Zap className="size-3 shrink-0 text-muted" />;
     case "repo":
@@ -791,8 +792,11 @@ function MentionKindIcon({ kind }: { kind: MentionKind }) {
       return <CircleDot className="size-3 shrink-0 text-success" />;
     case "file":
       return <FileText className="size-3 shrink-0 text-muted" />;
+    case "emulator":
     case "service":
       return <Server className="size-3 shrink-0 text-success" />;
+    case "url":
+      return <Link2 className="size-3 shrink-0 text-muted" />;
   }
 }
 
@@ -836,11 +840,12 @@ export function ResourceTypeIcon({ type }: { type: ResourceAssociation["type"] }
     case "github_repo":
     case "github_branch":
       return <FolderGit2 className="size-3.5 text-muted" />;
-    case "agent_session":
-      return <Bot className="size-3.5 text-accent" />;
     case "artifact":
       return <FileText className="size-3.5 text-muted" />;
+    case "url":
+      return <Link2 className="size-3.5 text-muted" />;
     case "sandbox":
+    case "agent_session":
       return <Terminal className="size-3.5 text-muted" />;
     default:
       return <Layers className="size-3.5 text-muted" />;

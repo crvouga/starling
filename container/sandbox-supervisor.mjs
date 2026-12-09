@@ -6,10 +6,9 @@
  *  - Background application processes (start, stop, status, logs)
  *  - Mockingbird fleet startup, readiness, quiesce (`wait-idle`), and portable archive export/import
  *  - Git repository bundle + uncommitted patch capture & restore for durable R2 checkpoints
- *  - Codex app-server lifecycle & non-secret resumable session metadata
  *
  * Security invariants:
- *  - Never persists or prints raw provider credentials (OpenAI/GitHub/admin keys).
+ *  - Never persists or prints raw GitHub tokens or admin keys.
  *  - Strips sensitive parent environment variables before spawning untrusted app processes.
  *  - Redacts credential patterns from all logs, status reports, and error output.
  *  - Writes private Mockingbird connection manifests under mode 0600 inside a 0700 state directory.
@@ -43,10 +42,9 @@ const DEFAULT_MOCKINGBIRD_ROOT =
 const PROCS_DIR = path.join(STATE_DIR, "processes");
 const LOGS_DIR = path.join(STATE_DIR, "logs");
 const MOCKINGBIRD_DIR = path.join(STATE_DIR, "mockingbird");
-const CODEX_DIR = path.join(STATE_DIR, "codex");
 
 const SENSITIVE_ENV_KEY_PATTERN =
-  /^(OPENAI_API_KEY|GITHUB_TOKEN|GH_TOKEN|SESSION_SECRET|MOCKINGBIRD_ADMIN_KEY|AWS_SESSION_TOKEN|CLOUDFLARE_API_TOKEN|HEROUI_AUTH_TOKEN|.*_SECRET|.*_PRIVATE_KEY)$/i;
+  /^(GITHUB_TOKEN|GH_TOKEN|SESSION_SECRET|MOCKINGBIRD_ADMIN_KEY|AWS_SESSION_TOKEN|CLOUDFLARE_API_TOKEN|HEROUI_AUTH_TOKEN|.*_SECRET|.*_PRIVATE_KEY)$/i;
 
 const SECRET_VALUE_PATTERNS = [
   /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}\b/g,
@@ -97,7 +95,7 @@ function sanitizeName(name) {
 }
 
 async function ensureStateDirs() {
-  for (const dir of [STATE_DIR, PROCS_DIR, LOGS_DIR, MOCKINGBIRD_DIR, CODEX_DIR]) {
+  for (const dir of [STATE_DIR, PROCS_DIR, LOGS_DIR, MOCKINGBIRD_DIR]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await chmod(dir, 0o700).catch(() => {});
   }
@@ -881,169 +879,7 @@ async function handleGitCommand(subcommand, rawArgs) {
 }
 
 // ============================================================================
-// 4. Codex App-Server Lifecycle & Resumable Session Metadata (Zero Secret Leak)
-// ============================================================================
-
-function buildCodexSiwcArgs(baseUrl) {
-  return [
-    "-c",
-    'model_provider="openai_chatgpt_plan"',
-    "-c",
-    'model_providers.openai_chatgpt_plan.name="ChatGPT plan"',
-    "-c",
-    `model_providers.openai_chatgpt_plan.base_url="${baseUrl}"`,
-    "-c",
-    'model_providers.openai_chatgpt_plan.env_key="ACCESS_TOKEN"',
-    "-c",
-    'model_providers.openai_chatgpt_plan.wire_api="responses"',
-    "-c",
-    "model_providers.openai_chatgpt_plan.requires_openai_auth=false",
-    "-c",
-    "model_providers.openai_chatgpt_plan.supports_websockets=false",
-  ];
-}
-
-async function handleCodexCommand(subcommand, rawArgs) {
-  const { flags } = parseFlags(rawArgs);
-  await ensureStateDirs();
-  const metaPath = path.join(CODEX_DIR, "server.json");
-  const sessionPath = path.join(CODEX_DIR, "session-state.json");
-
-  switch (subcommand) {
-    case "start": {
-      const existing = await readJsonFile(metaPath);
-      if (existing && isPidAlive(existing.pid)) {
-        return emitJson({
-          ok: true,
-          status: "already_running",
-          pid: existing.pid,
-          mode: existing.mode,
-          listen: existing.listen,
-        });
-      }
-
-      const mode = flags.mode === "siwc" ? "siwc" : "api-key";
-      const baseUrl = String(flags["base-url"] || "https://api.openai.com/v1");
-      const listen = String(flags.listen || "ws://127.0.0.1:4500");
-      const cwd = path.resolve(flags.cwd ? String(flags.cwd) : WORKSPACE_DIR);
-      const logPath = path.join(LOGS_DIR, "codex-app-server.log");
-
-      const args = ["app-server", "--listen", listen];
-      if (mode === "siwc") {
-        args.push(...buildCodexSiwcArgs(baseUrl));
-      }
-
-      // Raw bearer credentials NEVER enter the sandbox. The Cloudflare Worker `Outbound`
-      // WorkerEntrypoint injects the real Authorization header over HTTPS.
-      const env = sanitizeEnvForAppProcess({
-        CODEX_HOME: CODEX_DIR,
-        ...(mode === "siwc"
-          ? { ACCESS_TOKEN: "starling-outbound-brokered-token" }
-          : { OPENAI_API_KEY: "starling-outbound-brokered-key" }),
-      });
-
-      const logFd = openSync(logPath, "a", 0o600);
-      const child = spawn("codex", args, {
-        cwd,
-        env,
-        detached: true,
-        stdio: ["ignore", logFd, logFd],
-      });
-      closeSync(logFd);
-      child.unref();
-
-      const record = {
-        pid: child.pid,
-        mode,
-        listen,
-        cwd,
-        logPath,
-        startedAtMs: Date.now(),
-      };
-      await writePrivateJson(metaPath, record);
-
-      const listenUrl = new URL(listen);
-      const port = Number(listenUrl.port || 4500);
-      const deadline = Date.now() + Number(flags.timeout || 10000);
-      let ready = false;
-      while (Date.now() < deadline) {
-        if (!isPidAlive(child.pid)) break;
-        if (await checkTcpPort(port, listenUrl.hostname || "127.0.0.1", 400)) {
-          ready = true;
-          break;
-        }
-        await sleep(150);
-      }
-
-      return emitJson({
-        ok: true,
-        status: isPidAlive(child.pid) ? (ready ? "running" : "starting") : "exited",
-        pid: child.pid,
-        mode,
-        listen,
-        ready,
-      });
-    }
-
-    case "stop": {
-      const meta = await readJsonFile(metaPath);
-      if (!meta) return emitJson({ ok: true, status: "not_running" });
-      const res = await stopPidGracefully(meta.pid);
-      await rm(metaPath, { force: true });
-      return emitJson({ ok: true, pid: meta.pid, ...res });
-    }
-
-    case "status": {
-      const meta = await readJsonFile(metaPath);
-      const running = Boolean(meta && isPidAlive(meta.pid));
-      return emitJson({
-        ok: true,
-        running,
-        pid: running ? meta.pid : null,
-        mode: meta?.mode ?? null,
-        listen: meta?.listen ?? null,
-        startedAtMs: meta?.startedAtMs ?? null,
-      });
-    }
-
-    case "session-export": {
-      // Export only non-secret resumable session metadata (never auth.json or token files).
-      const state = (await readJsonFile(sessionPath)) ?? {
-        version: 1,
-        exportedAtMs: Date.now(),
-        threads: {},
-      };
-      const scrubbed = JSON.parse(redactSecrets(JSON.stringify(state)));
-      return emitJson({ ok: true, state: scrubbed });
-    }
-
-    case "session-import": {
-      const raw = flags.in
-        ? await readFile(path.resolve(String(flags.in)), "utf8")
-        : await readStdinText();
-      const parsed = JSON.parse(raw);
-      const state = parsed.state ?? parsed;
-      // Strip any accidental credential keys before writing.
-      const { auth, tokens, apiKey, accessToken, refreshToken, ...safeState } = state;
-      void auth;
-      void tokens;
-      void apiKey;
-      void accessToken;
-      void refreshToken;
-      await writePrivateJson(sessionPath, {
-        ...safeState,
-        restoredAtMs: Date.now(),
-      });
-      return emitJson({ ok: true, imported: true });
-    }
-
-    default:
-      throw new Error(`Unknown codex subcommand '${subcommand}'`);
-  }
-}
-
-// ============================================================================
-// 5. Health Summary & CLI Entrypoint
+// 4. Health Summary & CLI Entrypoint
 // ============================================================================
 
 async function handleHealthCommand() {
@@ -1063,7 +899,6 @@ async function handleHealthCommand() {
   }
 
   const mbMeta = await loadMockingbirdMeta();
-  const codexMeta = await readJsonFile(path.join(CODEX_DIR, "server.json"));
   const workspaceExists = await stat(WORKSPACE_DIR)
     .then(() => true)
     .catch(() => false);
@@ -1078,11 +913,6 @@ async function handleHealthCommand() {
       adminBase: mbMeta?.adminBase ?? null,
       dashboard: mbMeta?.dashboard ?? null,
     },
-    codex: {
-      running: Boolean(codexMeta && isPidAlive(codexMeta.pid)),
-      mode: codexMeta?.mode ?? null,
-      listen: codexMeta?.listen ?? null,
-    },
   });
 }
 
@@ -1096,7 +926,6 @@ function printHelp() {
       "  process     start|stop|status|logs",
       "  mockingbird start|stop|status|wait-idle|export|import",
       "  git         capture|restore",
-      "  codex       start|stop|status|session-export|session-import",
       "",
     ].join("\n"),
   );
@@ -1122,9 +951,6 @@ async function main() {
       return;
     case "git":
       await handleGitCommand(subcommand, rest);
-      return;
-    case "codex":
-      await handleCodexCommand(subcommand, rest);
       return;
     default:
       throw new Error(`Unknown domain '${domain}'. Run with --help for usage.`);

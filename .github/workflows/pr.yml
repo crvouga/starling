@@ -14,9 +14,9 @@ concurrency:
 
 jobs:
   verify:
-    name: Arch, Typecheck, Unit Tests & Bundle Budget
+    name: Arch, Typecheck, Tests, Benchmarks, Build & Wrangler Dry-Run
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,17 +32,13 @@ jobs:
         env:
           HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
 
-      - name: Architecture & invariant check
-        run: npm run arch:check
+      - name: Full static, type, unit & build verification
+        run: npm run verify
+        env:
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY }}
 
-      - name: TypeScript typecheck
-        run: npm run check
-
-      - name: Unit & property tests (Vitest)
-        run: npm test
-
-      - name: Production web bundle build (Vite)
-        run: npm run build
+      - name: Run performance benchmarks
+        run: npm run bench
 
       - name: Verify bundle size budgets
         run: |
@@ -59,7 +55,7 @@ jobs:
               if (file.endsWith(".map")) continue;
               const buf = fs.readFileSync(path.join(assetsDir, file));
               const gz = zlib.gzipSync(buf).length;
-              console.log(`${file.padEnd(36)} raw=${(buf.length / 1024).toFixed(1)} KB  gzip=${(gz / 1024).toFixed(1)} KB`);
+              console.log(`${file.padEnd(40)} raw=${(buf.length / 1024).toFixed(1)} KB  gzip=${(gz / 1024).toFixed(1)} KB`);
               if (file.endsWith(".js")) {
                 jsRaw += buf.length;
                 jsGzip += gz;
@@ -69,9 +65,9 @@ jobs:
               }
             }
 
-            const MAX_JS_RAW_KB = 1200;
-            const MAX_JS_GZIP_KB = 350;
-            const MAX_CSS_GZIP_KB = 100;
+            const MAX_JS_RAW_KB = 1800;
+            const MAX_JS_GZIP_KB = 550;
+            const MAX_CSS_GZIP_KB = 120;
 
             console.log(`\nTotals: JS raw=${(jsRaw / 1024).toFixed(1)} KB (budget ${MAX_JS_RAW_KB} KB), JS gzip=${(jsGzip / 1024).toFixed(1)} KB (budget ${MAX_JS_GZIP_KB} KB), CSS gzip=${(cssGzip / 1024).toFixed(1)} KB (budget ${MAX_CSS_GZIP_KB} KB)`);
 
@@ -84,3 +80,45 @@ jobs:
               process.exit(1);
             }
           '
+
+      - name: Validate Worker bundle & wrangler.jsonc (dry-run)
+        run: npx wrangler deploy --dry-run --outdir .wrangler/dry-run
+
+  e2e:
+    name: Playwright Desktop & Mobile E2E
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+        env:
+          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
+
+      - name: Build SPA for Localhost E2E
+        run: npm run build
+
+      - name: Install Chromium for Playwright
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Desktop (1440x900) & Mobile (390x844) E2E suite
+        run: npm run test:e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-playwright-e2e-artifacts
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7

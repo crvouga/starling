@@ -3,18 +3,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  canonicalResourceId,
-  defaultInspectionForType,
-  type ResourceAssociation,
-} from "../src/domain/resources.ts";
+import { DEFAULT_WORKERS_AI_MODEL } from "../src/domain/ai-config.ts";
+import { canonicalResourceId, type ResourceAssociation } from "../src/domain/resources.ts";
 import { AuthorizationError } from "../src/domain/security.ts";
 import { createDeterministicIdGenerator, type Clock } from "../src/domain/types.ts";
 import { pullRequestToResource } from "../src/integrations/github/client.ts";
 import { parseGitHubWebhookEvent } from "../src/integrations/github/webhooks.ts";
-import type { SqlCursor, SqlStoragePort } from "../src/worker/storage.ts";
-import { ThreadCore, type ThreadBroadcastEvent } from "../src/worker/thread-core.ts";
-import { UserCore } from "../src/worker/user-core.ts";
+import type { SyncPatch } from "../src/sync/schema.ts";
+import { SandboxCore, type SandboxRuntimePort } from "../src/worker/sandbox-core.ts";
+import {
+  InMemoryObjectStore,
+  type ObjectStorePort,
+  type SqlCursor,
+  type SqlStoragePort,
+} from "../src/worker/storage.ts";
+import { UserStore } from "../src/worker/user-store.ts";
 
 function wrapNodeSqlite(db: DatabaseSync): SqlStoragePort {
   return {
@@ -33,14 +36,32 @@ function wrapNodeSqlite(db: DatabaseSync): SqlStoragePort {
           },
         };
       }
+      if (bindings.length === 0 && /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(trimmed)) {
+        db.exec(trimmed);
+        return {
+          toArray: () => [],
+          one: () => {
+            throw new Error("Transaction statement returned no rows");
+          },
+        };
+      }
       const stmt = db.prepare(trimmed);
       const normalized = bindings.map((b) => (b === undefined ? null : b) as SQLInputValue);
-      const rows = stmt.all(...normalized) as T[];
+      if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+        const rows = stmt.all(...normalized) as T[];
+        return {
+          toArray: () => rows,
+          one: () => {
+            if (rows.length === 0) throw new Error("Expected single row, got none");
+            return rows[0]!;
+          },
+        };
+      }
+      stmt.run(...normalized);
       return {
-        toArray: () => rows,
+        toArray: () => [],
         one: () => {
-          if (rows.length === 0) throw new Error("Expected single row, got none");
-          return rows[0]!;
+          throw new Error("Non-SELECT statement returned no rows");
         },
       };
     },
@@ -101,6 +122,164 @@ function makeOpenPrResource(params: {
   };
 }
 
+class FakeSandboxRuntime implements SandboxRuntimePort {
+  running = false;
+  destroyCount = 0;
+  startCalls: Array<{ platformSnapshotId?: string | null; inactivityTimeoutMs: number }> = [];
+  restored: {
+    gitBundle: string | null;
+    patch: string | null;
+    agentSessionState: string | null;
+    mockingbirdArchive: string | null;
+    startupConfig: string | null;
+    directoryBackupId: string | null;
+  } = {
+    gitBundle: null,
+    patch: null,
+    agentSessionState: null,
+    mockingbirdArchive: null,
+    startupConfig: null,
+    directoryBackupId: null,
+  };
+
+  readonly trace: string[];
+  readonly #clock: FakeClock;
+  platformSnapshotTtlMs: number | null;
+  gitBundlePayload = "GIT-BUNDLE-DATA-v1";
+  patchPayload = "diff --git a/app.ts b/app.ts\n+console.log('hello');\n";
+  dirtyFilesCount = 2;
+  agentSessionPayload = JSON.stringify({ threadId: "thr_1", step: 4 });
+  mockingbirdPayload = JSON.stringify({ fleet: "commerce", services: ["postgres", "stripe", "resend", "aws"] });
+  startupConfigPayload = JSON.stringify({ devCommand: "npm run dev", port: 3000 });
+
+  constructor(options: { clock: FakeClock; platformSnapshotTtlMs?: number | null; trace?: string[] }) {
+    this.#clock = options.clock;
+    this.platformSnapshotTtlMs = options.platformSnapshotTtlMs ?? null;
+    this.trace = options.trace ?? [];
+  }
+
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  crashUnexpectedly(): void {
+    this.running = false;
+  }
+
+  async start(options: { platformSnapshotId?: string | null; inactivityTimeoutMs: number }): Promise<void> {
+    this.trace.push(`runtime.start(${options.platformSnapshotId ?? "fresh"})`);
+    this.startCalls.push(options);
+    this.running = true;
+  }
+
+  async destroy(): Promise<void> {
+    this.trace.push("runtime.destroy");
+    this.destroyCount += 1;
+    this.running = false;
+  }
+
+  async exec(): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    return { exitCode: 0, stdout: "", stderr: "" };
+  }
+
+  async quiesceMockingbird(): Promise<void> {
+    this.trace.push("runtime.quiesceMockingbird");
+  }
+
+  async readGitBundleAndPatch(): Promise<{
+    gitBundle: string | null;
+    patch: string | null;
+    dirtyFilesCount: number;
+  }> {
+    this.trace.push("runtime.readGitBundleAndPatch");
+    return {
+      gitBundle: this.gitBundlePayload,
+      patch: this.patchPayload,
+      dirtyFilesCount: this.dirtyFilesCount,
+    };
+  }
+
+  async restoreGitBundleAndPatch(gitBundle: string | null, patch: string | null): Promise<void> {
+    this.trace.push("runtime.restoreGitBundleAndPatch");
+    this.restored.gitBundle = gitBundle;
+    this.restored.patch = patch;
+  }
+
+  async createDirectoryBackup(dir: string): Promise<{ id: string; sizeBytes: number }> {
+    this.trace.push(`runtime.createDirectoryBackup(${dir})`);
+    return { id: `dirbak_${this.#clock.now()}`, sizeBytes: 4096 };
+  }
+
+  async restoreDirectoryBackup(backupId: string, dir: string): Promise<void> {
+    this.trace.push(`runtime.restoreDirectoryBackup(${backupId},${dir})`);
+    this.restored.directoryBackupId = backupId;
+  }
+
+  async readAgentSessionState(): Promise<string | null> {
+    this.trace.push("runtime.readAgentSessionState");
+    return this.agentSessionPayload;
+  }
+
+  async writeAgentSessionState(stateJson: string): Promise<void> {
+    this.trace.push("runtime.writeAgentSessionState");
+    this.restored.agentSessionState = stateJson;
+  }
+
+  async exportMockingbirdArchive(): Promise<string | null> {
+    this.trace.push("runtime.exportMockingbirdArchive");
+    return this.mockingbirdPayload;
+  }
+
+  async importMockingbirdArchive(archiveJson: string): Promise<void> {
+    this.trace.push("runtime.importMockingbirdArchive");
+    this.restored.mockingbirdArchive = archiveJson;
+  }
+
+  async readStartupConfig(): Promise<string | null> {
+    this.trace.push("runtime.readStartupConfig");
+    return this.startupConfigPayload;
+  }
+
+  async writeStartupConfig(configJson: string): Promise<void> {
+    this.trace.push("runtime.writeStartupConfig");
+    this.restored.startupConfig = configJson;
+  }
+
+  async snapshotContainer(): Promise<{ id: string; expiresAtMs: number; sizeBytes: number } | null> {
+    this.trace.push("runtime.snapshotContainer");
+    if (this.platformSnapshotTtlMs === null) return null;
+    return {
+      id: `cf_snap_${this.#clock.now()}`,
+      expiresAtMs: this.#clock.now() + this.platformSnapshotTtlMs,
+      sizeBytes: 8192,
+    };
+  }
+}
+
+function traceObjectStore(inner: ObjectStorePort, trace: string[]): ObjectStorePort {
+  return {
+    async put(key, value, options) {
+      trace.push(`r2.put:${key.split("/").pop()}`);
+      return inner.put(key, value, options);
+    },
+    async get(key) {
+      trace.push(`r2.get:${key.split("/").pop()}`);
+      return inner.get(key);
+    },
+    async head(key) {
+      trace.push(`r2.head:${key.split("/").pop()}`);
+      return inner.head(key);
+    },
+    async delete(keys) {
+      trace.push(`r2.delete:${Array.isArray(keys) ? keys.length : 1}`);
+      return inner.delete(keys);
+    },
+    async list(options) {
+      return inner.list(options);
+    },
+  };
+}
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -110,45 +289,36 @@ afterEach(() => {
   }
 });
 
-describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", () => {
-  it("groups threads across Ready / Working / Snoozed / Settled and supports search filtering", () => {
+describe("UserStore Durable Object core (single authoritative per-user SQLite)", () => {
+  it("groups threads across Attention / Working / Snoozed / Settled and supports search filtering", () => {
     const clock = new FakeClock();
-    const userDb = new DatabaseSync(":memory:");
-    const userCore = new UserCore(wrapNodeSqlite(userDb), clock);
-    userCore.ensureProfile({ userId: "user_1", login: "alice", name: "Alice" });
+    const store = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
+      clock,
+      ids: createDeterministicIdGenerator(1),
+    });
+    store.ensureProfile({ userId: "user_1", login: "alice", name: "Alice" });
 
-    const createWiredThread = (id: string, title: string, resources?: ResourceAssociation[]) => {
-      const db = new DatabaseSync(":memory:");
-      const core = new ThreadCore(wrapNodeSqlite(db), {
-        clock,
-        ids: createDeterministicIdGenerator(1),
-        hooks: {
-          onSummaryChanged: (summary, resourceIds) => {
-            userCore.upsertThreadSummary(summary, resourceIds);
-          },
-        },
-      });
-      core.create({
-        threadId: id,
-        userId: "user_1",
-        title,
-        model: "gpt-5.3-codex",
-        effort: "medium",
-        initialResources: resources,
-      });
-      return core;
-    };
-
-    // 1. Ready thread (brand new)
-    createWiredThread("thr_ready", "Investigate checkout latency");
+    // 1. Attention thread (brand new)
+    store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_1",
+      name: "createThread",
+      input: { threadId: "thr_ready", title: "Investigate checkout latency" },
+    });
     clock.advance(1_000);
 
     // 2. Working thread (active agent run)
-    const workingThread = createWiredThread("thr_working", "Implement Stripe webhook retries");
-    workingThread.submitMessage({
+    store.executeClientMutation({
       actorUserId: "user_1",
-      commandId: "cmd_work",
-      text: "Add exponential backoff to Stripe webhook handler",
+      mutationId: "mut_2",
+      name: "createThread",
+      input: {
+        threadId: "thr_working",
+        title: "Implement Stripe webhook retries",
+        initialMessage: "Add exponential backoff to Stripe webhook handler",
+        messageId: "msg_work",
+        runId: "run_work",
+      },
     });
     clock.advance(1_000);
 
@@ -159,29 +329,48 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
       number: 77,
       nowMs: clock.now(),
     });
-    const snoozedThread = createWiredThread("thr_snoozed", "Upgrade Postgres driver", [prRes]);
-    snoozedThread.snooze("user_1", {
-      kind: "until_time",
-      wakeAtMs: clock.now() + 3_600_000,
-      createdAtMs: clock.now(),
-      reason: "Check after lunch",
+    store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_3",
+      name: "createThread",
+      input: { threadId: "thr_snoozed", title: "Upgrade Postgres driver" },
+    });
+    store.upsertResource("thr_snoozed", prRes);
+    store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_4",
+      name: "snoozeThread",
+      input: {
+        threadId: "thr_snoozed",
+        rule: {
+          kind: "until_time",
+          wakeAtMs: clock.now() + 3_600_000,
+          reason: "Check after lunch",
+        },
+      },
     });
     clock.advance(1_000);
 
     // 4. Settled thread (work completed, no open obligations)
-    const settledThread = createWiredThread("thr_settled", "Fix typo in README");
-    const submitted = settledThread.submitMessage({
+    store.executeClientMutation({
       actorUserId: "user_1",
-      commandId: "cmd_done",
-      text: "Fix README typo",
+      mutationId: "mut_5",
+      name: "createThread",
+      input: {
+        threadId: "thr_settled",
+        title: "Fix typo in README",
+        initialMessage: "Fix README typo",
+        messageId: "msg_done",
+        runId: "run_done",
+      },
     });
-    settledThread.completeRun({
-      actorUserId: "user_1",
-      runId: submitted.runId!,
+    store.completeRun({
+      threadId: "thr_settled",
+      runId: "run_done",
       status: "completed",
     });
 
-    const listed = userCore.listThreads();
+    const listed = store.listThreads();
     expect(listed.total).toBe(4);
     expect(listed.attention.map((t) => t.id)).toEqual(["thr_ready"]);
     expect(listed.working.map((t) => t.id)).toEqual(["thr_working"]);
@@ -189,179 +378,215 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
     expect(listed.settled.map((t) => t.id)).toEqual(["thr_settled"]);
 
     // Search by title (case-insensitive)
-    const stripeSearch = userCore.listThreads("STRIPE");
+    const stripeSearch = store.listThreads("STRIPE");
     expect(stripeSearch.total).toBe(1);
     expect(stripeSearch.working[0]?.id).toBe("thr_working");
 
-    // Search by resource badge ("acme/payments#77")
-    const badgeSearch = userCore.listThreads("payments#77");
+    // Search by resource display_name ("acme/payments#77")
+    const badgeSearch = store.listThreads("payments#77");
     expect(badgeSearch.total).toBe(1);
     expect(badgeSearch.snoozed[0]?.id).toBe("thr_snoozed");
 
-    // Delete from index clears both thread_index and reverse resource_thread_index
-    userCore.deleteThreadFromIndex("thr_snoozed");
-    expect(userCore.listThreads().total).toBe(3);
-    expect(userCore.findThreadsByResourceIds([prRes.id])).toEqual([]);
+    // Reverse lookup by resource ID
+    expect(store.findThreadsByResourceIds([prRes.id])).toEqual(["thr_snoozed"]);
   });
 
-  it("enforces idempotent command deduplication and queues/steers concurrent messages cleanly", () => {
+  it("handles idempotent mutations, message queueing, steering, approvals, interruption, and dequeueing", () => {
     const clock = new FakeClock();
-    const db = new DatabaseSync(":memory:");
-    const thread = new ThreadCore(wrapNodeSqlite(db), {
+    const patches: SyncPatch[] = [];
+    const store = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
       clock,
       ids: createDeterministicIdGenerator(1),
+      hooks: { onPatch: (p) => patches.push(p) },
     });
+    store.ensureProfile({ userId: "user_1", login: "alice" });
 
-    thread.create({
-      threadId: "thr_idem",
-      userId: "user_1",
-      title: "New thread",
-      model: "gpt-5.3-codex",
-      effort: "high",
-    });
-
-    // First submission starts a run and derives thread title
-    const first = thread.submitMessage({
+    store.executeClientMutation({
       actorUserId: "user_1",
-      commandId: "cmd_abc",
-      text: "Add unit tests for checkout flow",
+      mutationId: "mut_create",
+      name: "createThread",
+      input: { threadId: "thr_idem", title: "New thread", effort: "high" },
     });
-    expect(first.action).toBe("started_run");
-    expect(first.runId).toBeDefined();
-    expect(first.snapshot.title).toBe("Add unit tests for checkout flow");
-    expect(first.snapshot.messages).toHaveLength(1);
-    expect(first.snapshot.runs).toHaveLength(1);
-    expect(first.snapshot.lifecycle.section).toBe("working");
 
-    // Duplicate retry with identical commandId MUST NOT create a second message or run
-    const retry = thread.submitMessage({
+    // First message starts a run and derives thread title
+    const first = store.executeClientMutation({
       actorUserId: "user_1",
-      commandId: "cmd_abc",
-      text: "Add unit tests for checkout flow",
-    });
-    expect(retry.action).toBe("deduplicated");
-    expect(retry.messageId).toBe(first.messageId);
-    expect(retry.runId).toBe(first.runId);
-    expect(retry.snapshot.messages).toHaveLength(1);
-    expect(retry.snapshot.runs).toHaveLength(1);
-
-    // Second message while run is active gets queued (and its retry also deduplicates!)
-    const queued = thread.submitMessage({
-      actorUserId: "user_1",
-      commandId: "cmd_queued_1",
-      text: "Also add negative-price validation",
-    });
-    expect(queued.action).toBe("queued");
-    expect(queued.snapshot.queuedCommands).toHaveLength(1);
-
-    const queuedRetry = thread.submitMessage({
-      actorUserId: "user_1",
-      commandId: "cmd_queued_1",
-      text: "Also add negative-price validation",
-    });
-    expect(queuedRetry.action).toBe("deduplicated");
-    expect(queuedRetry.snapshot.queuedCommands).toHaveLength(1);
-
-    // Steering while active attaches to active run and records a timeline event
-    const steered = thread.submitMessage({
-      actorUserId: "user_1",
-      commandId: "cmd_steer_1",
-      text: "Make sure to use vitest",
-      mode: "steer",
-    });
-    expect(steered.action).toBe("steered");
-    expect(steered.runId).toBe(first.runId);
-    expect(steered.snapshot.timeline.some((t) => t.title === "Steered active turn")).toBe(true);
-
-    // Complete first run -> dequeue next queued command
-    thread.completeRun({
-      actorUserId: "user_1",
-      runId: first.runId!,
-      status: "completed",
-    });
-    const next = thread.dequeueNextCommand("user_1");
-    expect(next).not.toBeNull();
-    expect(next?.command.commandId).toBe("cmd_queued_1");
-    expect(thread.getSnapshot("user_1").queuedCommands).toHaveLength(0);
-    expect(thread.getSnapshot("user_1").runs).toHaveLength(2);
-  });
-
-  it("enforces strict tenant isolation (AuthorizationError) on every ThreadCore read and mutation", () => {
-    const db = new DatabaseSync(":memory:");
-    const clock = new FakeClock();
-    const thread = new ThreadCore(wrapNodeSqlite(db), {
-      clock,
-      ids: createDeterministicIdGenerator(1),
-    });
-
-    const pr = makeOpenPrResource({ owner: "acme", repo: "app", number: 1, nowMs: clock.now() });
-    thread.create({
-      threadId: "thr_private",
-      userId: "user_a",
-      title: "Secret work",
-      model: "gpt-5.3-codex",
-      effort: "medium",
-      initialResources: [pr],
-    });
-    const runRes = thread.submitMessage({
-      actorUserId: "user_a",
-      commandId: "cmd_1",
-      text: "Work on secret repo",
-    });
-    thread.requestApproval("user_a", {
-      id: "apr_1",
-      runId: runRes.runId!,
-      kind: "command_execution",
-      title: "Run deploy",
-      description: "Deploy to staging",
-    });
-
-    const webhookEffect = parseGitHubWebhookEvent({
-      eventName: "pull_request",
-      deliveryId: "del_auth_test",
-      receivedAtMs: clock.now(),
-      payload: {
-        action: "closed",
-        repository: { name: "app", owner: { login: "acme" } },
-        pull_request: { number: 1, state: "closed", merged: true, title: "PR #1" },
+      mutationId: "mut_msg_1",
+      name: "sendMessage",
+      input: {
+        threadId: "thr_idem",
+        messageId: "msg_1",
+        runId: "run_1",
+        text: "Add unit tests for checkout flow",
       },
-    })!;
+    });
+    expect(first.deduplicated).toBe(false);
+    expect(first.result.action).toBe("started_run");
+    expect(first.result.runId).toBe("run_1");
 
-    // User B is forbidden from reading OR mutating User A's thread in every possible way
-    expect(() => thread.getSnapshot("user_b")).toThrow(AuthorizationError);
-    expect(() =>
-      thread.submitMessage({ actorUserId: "user_b", commandId: "evil_1", text: "hijack" }),
-    ).toThrow(AuthorizationError);
-    expect(() => thread.interruptActiveRun("user_b")).toThrow(AuthorizationError);
-    expect(() => thread.dequeueNextCommand("user_b")).toThrow(AuthorizationError);
-    expect(() =>
-      thread.resolveApproval({ actorUserId: "user_b", approvalId: "apr_1", decision: "approved" }),
-    ).toThrow(AuthorizationError);
-    expect(() =>
-      thread.snooze("user_b", {
-        kind: "until_time",
-        wakeAtMs: clock.now() + 60_000,
-        createdAtMs: clock.now(),
-      }),
-    ).toThrow(AuthorizationError);
-    expect(() => thread.unsnooze("user_b")).toThrow(AuthorizationError);
-    expect(() =>
-      thread.settleManually({ actorUserId: "user_b", acknowledgedObligations: [] }),
-    ).toThrow(AuthorizationError);
-    expect(() => thread.reactivate("user_b")).toThrow(AuthorizationError);
-    expect(() => thread.upsertResource("user_b", pr)).toThrow(AuthorizationError);
-    expect(() => thread.setResourceRole("user_b", pr.id, "informational")).toThrow(AuthorizationError);
-    expect(() => thread.applyWebhookEffect("user_b", webhookEffect)).toThrow(AuthorizationError);
-    expect(() =>
-      thread.completeRun({ actorUserId: "user_b", runId: runRes.runId!, status: "completed" }),
-    ).toThrow(AuthorizationError);
-    expect(() => thread.onAlarm("user_b")).toThrow(AuthorizationError);
+    let snap = store.getThread("thr_idem")!;
+    expect(snap.title).toBe("Add unit tests for checkout flow");
+    expect(snap.messages).toHaveLength(1);
+    expect(snap.runs).toHaveLength(1);
+    expect(snap.lifecycle.section).toBe("working");
+
+    // Duplicate retry with identical mutationId MUST deduplicate and not add a second message/run
+    const retry = store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_msg_1",
+      name: "sendMessage",
+      input: {
+        threadId: "thr_idem",
+        messageId: "msg_1",
+        runId: "run_1",
+        text: "Add unit tests for checkout flow",
+      },
+    });
+    expect(retry.deduplicated).toBe(true);
+    expect(retry.result).toEqual(first.result);
+    expect(store.getThread("thr_idem")!.messages).toHaveLength(1);
+    expect(store.getThread("thr_idem")!.runs).toHaveLength(1);
+
+    // Second message while run is active gets queued (and its retry deduplicates)
+    const queued = store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_queue_1",
+      name: "sendMessage",
+      input: {
+        threadId: "thr_idem",
+        messageId: "msg_2",
+        queuedId: "qcmd_1",
+        text: "Also add negative-price validation",
+      },
+    });
+    expect(queued.result.action).toBe("queued");
+    expect(store.getThread("thr_idem")!.queuedCommands).toHaveLength(1);
+
+    const queuedRetry = store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_queue_1",
+      name: "sendMessage",
+      input: {
+        threadId: "thr_idem",
+        messageId: "msg_2",
+        queuedId: "qcmd_1",
+        text: "Also add negative-price validation",
+      },
+    });
+    expect(queuedRetry.deduplicated).toBe(true);
+    expect(store.getThread("thr_idem")!.queuedCommands).toHaveLength(1);
+
+    // Steering attaches to active run and records a timeline event
+    const steered = store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_steer_1",
+      name: "sendMessage",
+      input: {
+        threadId: "thr_idem",
+        messageId: "msg_3",
+        text: "Make sure to use vitest",
+        mode: "steer",
+      },
+    });
+    expect(steered.result.action).toBe("steered");
+    expect(
+      store.getThread("thr_idem")!.timeline.some((t) => t.title === "Steered active turn"),
+    ).toBe(true);
+
+    // Approval requested moves run to waiting_approval & section to attention
+    store.requestApproval("thr_idem", {
+      id: "apr_1",
+      runId: "run_1",
+      kind: "command_execution",
+      title: "Run database migration",
+      description: "Execute pnpm migrate",
+      command: "pnpm migrate",
+    });
+    snap = store.getThread("thr_idem")!;
+    expect(snap.lifecycle.section).toBe("attention");
+    expect(snap.lifecycle.reasonCode).toBe("approval_pending");
+    expect(snap.approvals[0]?.status).toBe("pending");
+
+    // Resolving approval -> approved resumes active run in working
+    store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_approve_1",
+      name: "resolveApproval",
+      input: { threadId: "thr_idem", approvalId: "apr_1", decision: "approved" },
+    });
+    snap = store.getThread("thr_idem")!;
+    expect(snap.approvals[0]?.status).toBe("approved");
+    expect(snap.lifecycle.section).toBe("working");
+
+    // Complete first run -> dequeue queued command -> starts run #2
+    store.completeRun({ threadId: "thr_idem", runId: "run_1", status: "completed" });
+    const next = store.dequeueNextCommand("thr_idem");
+    expect(next).not.toBeNull();
+    expect(next?.commandId).toBe("mut_queue_1");
+    expect(store.getThread("thr_idem")!.queuedCommands).toHaveLength(0);
+    expect(store.getThread("thr_idem")!.runs).toHaveLength(2);
+
+    // Interrupt active run cancels it and moves thread to attention (awaiting user feedback)
+    store.executeClientMutation({
+      actorUserId: "user_1",
+      mutationId: "mut_interrupt",
+      name: "interruptRun",
+      input: { threadId: "thr_idem" },
+    });
+    snap = store.getThread("thr_idem")!;
+    expect(snap.runs.at(-1)?.status).toBe("cancelled");
+    expect(snap.lifecycle.section).toBe("attention");
+    expect(patches.length).toBeGreaterThan(5);
   });
 
-  it("performs webhook replay protection and reverse-index multi-thread fan-out accurately", () => {
+  it("enforces tenant isolation on UserStore mutations", () => {
+    const store = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
+      clock: new FakeClock(),
+      ids: createDeterministicIdGenerator(1),
+    });
+    store.ensureProfile({ userId: "user_a", login: "alice" });
+    store.executeClientMutation({
+      actorUserId: "user_a",
+      mutationId: "mut_1",
+      name: "createThread",
+      input: { threadId: "thr_private", title: "Secret work" },
+    });
+
+    expect(() =>
+      store.executeClientMutation({
+        actorUserId: "user_b",
+        mutationId: "mut_evil_1",
+        name: "sendMessage",
+        input: { threadId: "thr_private", messageId: "m_evil", text: "hijack" },
+      }),
+    ).toThrow(/forbidden/i);
+
+    expect(() =>
+      store.executeClientMutation({
+        actorUserId: "user_b",
+        mutationId: "mut_evil_2",
+        name: "interruptRun",
+        input: { threadId: "thr_private" },
+      }),
+    ).toThrow(/forbidden/i);
+
+    expect(() =>
+      store.executeClientMutation({
+        actorUserId: "user_b",
+        mutationId: "mut_evil_3",
+        name: "updatePreferences",
+        input: { theme: "dark" },
+      }),
+    ).toThrow(/forbidden/i);
+  });
+
+  it("performs webhook replay protection, reverse-index multi-thread fan-out, and monotonic version guarding", () => {
     const clock = new FakeClock();
-    const userCore = new UserCore(wrapNodeSqlite(new DatabaseSync(":memory:")), clock);
-    userCore.ensureProfile({ userId: "gh:100", login: "octocat" });
+    const store = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
+      clock,
+      ids: createDeterministicIdGenerator(1),
+    });
+    store.ensureProfile({ userId: "gh:100", login: "octocat" });
 
     const sharedPr = makeOpenPrResource({
       owner: "acme",
@@ -376,41 +601,24 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
       nowMs: clock.now(),
     });
 
-    const makeThread = (id: string, resources: ResourceAssociation[]) => {
-      const tc = new ThreadCore(wrapNodeSqlite(new DatabaseSync(":memory:")), {
-        clock,
-        ids: createDeterministicIdGenerator(1),
-        hooks: {
-          onSummaryChanged: (summary, resourceIds) => {
-            userCore.upsertThreadSummary(summary, resourceIds);
-          },
-        },
+    for (const [id, res] of [
+      ["thr_a", sharedPr],
+      ["thr_b", sharedPr],
+      ["thr_c", unrelatedPr],
+    ] as const) {
+      store.executeClientMutation({
+        actorUserId: "gh:100",
+        mutationId: `mut_${id}`,
+        name: "createThread",
+        input: { threadId: id, title: `Thread ${id}` },
       });
-      tc.create({
-        threadId: id,
-        userId: "gh:100",
-        title: `Thread ${id}`,
-        model: "gpt-5.3-codex",
-        effort: "medium",
-        initialResources: resources,
-      });
-      return tc;
-    };
+      store.upsertResource(id, res);
+    }
 
-    const threadA = makeThread("thr_a", [sharedPr]);
-    const threadB = makeThread("thr_b", [sharedPr]);
-    const threadC = makeThread("thr_c", [unrelatedPr]);
-    const threadsById = new Map<string, ThreadCore>([
-      ["thr_a", threadA],
-      ["thr_b", threadB],
-      ["thr_c", threadC],
-    ]);
+    expect(store.getThread("thr_a")!.lifecycle.section).toBe("attention");
+    expect(store.getThread("thr_b")!.lifecycle.section).toBe("attention");
+    expect(store.getThread("thr_c")!.lifecycle.section).toBe("attention");
 
-    expect(threadA.getSnapshot("gh:100").lifecycle.section).toBe("attention");
-    expect(threadB.getSnapshot("gh:100").lifecycle.section).toBe("attention");
-    expect(threadC.getSnapshot("gh:100").lifecycle.section).toBe("attention");
-
-    // Incoming PR merged webhook for acme/core#42
     clock.advance(10_000);
     const mergedEffect = parseGitHubWebhookEvent({
       eventName: "pull_request",
@@ -433,29 +641,28 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
     })!;
 
     // 1. Replay check passes on first delivery
-    expect(userCore.recordWebhookDeliveryIfNew(mergedEffect.deliveryId)).toBe(true);
+    expect(store.recordWebhookDeliveryIfNew(mergedEffect.deliveryId)).toBe(true);
 
-    // 2. Reverse index finds BOTH threadA & threadB, and excludes threadC
-    const targets = userCore.findThreadsByResourceIds(mergedEffect.lookupResourceIds);
+    // 2. Reverse lookup finds BOTH thr_a & thr_b, excluding thr_c
+    const targets = store.findThreadsByResourceIds(mergedEffect.lookupResourceIds);
     expect(new Set(targets)).toEqual(new Set(["thr_a", "thr_b"]));
 
-    // 3. Fan out to impacted threads -> both transition to settled!
+    // 3. Fan out -> both thr_a and thr_b auto-settle!
     for (const tid of targets) {
-      const res = threadsById.get(tid)!.applyWebhookEffect("gh:100", mergedEffect);
+      const res = store.applyWebhookEffect(tid, mergedEffect);
       expect(res.changed).toBe(true);
-      expect(res.snapshot.lifecycle.section).toBe("settled");
-      expect(res.snapshot.lifecycle.reasonCode).toBe("auto_settled");
+      const snap = store.getThread(tid)!;
+      expect(snap.lifecycle.section).toBe("settled");
+      expect(snap.lifecycle.reasonCode).toBe("auto_settled");
     }
-    // Unrelated thread C untouched
-    expect(threadC.getSnapshot("gh:100").lifecycle.section).toBe("attention");
-    expect(userCore.listThreads().settled.map((t) => t.id).sort()).toEqual(["thr_a", "thr_b"]);
+    expect(store.getThread("thr_c")!.lifecycle.section).toBe("attention");
+    expect(store.listThreads().settled.map((t) => t.id).sort()).toEqual(["thr_a", "thr_b"]);
 
-    // 4. Exact replay of deliveryId is blocked by UserCore AND ThreadCore
-    expect(userCore.recordWebhookDeliveryIfNew(mergedEffect.deliveryId)).toBe(false);
-    const directReplay = threadA.applyWebhookEffect("gh:100", mergedEffect);
-    expect(directReplay.changed).toBe(false);
+    // 4. Exact replay blocked by both delivery table and resource merge
+    expect(store.recordWebhookDeliveryIfNew(mergedEffect.deliveryId)).toBe(false);
+    expect(store.applyWebhookEffect("thr_a", mergedEffect).changed).toBe(false);
 
-    // 5. Out-of-order older webhook event cannot regress merged PR back to open!
+    // 5. Out-of-order older webhook cannot regress merged PR back to open
     const staleOpenEffect = parseGitHubWebhookEvent({
       eventName: "pull_request",
       deliveryId: "del_old_open",
@@ -468,200 +675,31 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
           title: "PR #42",
           state: "open",
           merged: false,
-          updated_at: new Date(clock.now() - 5_000).toISOString(), // Older than merged version!
+          updated_at: new Date(clock.now() - 5_000).toISOString(),
           head: { ref: "feat/42", sha: "sha42" },
           base: { ref: "main" },
           html_url: "https://github.com/acme/core/pull/42",
         },
       },
     })!;
-    const outOfOrder = threadA.applyWebhookEffect("gh:100", staleOpenEffect);
-    expect(outOfOrder.changed).toBe(false);
-    expect(outOfOrder.snapshot.lifecycle.section).toBe("settled");
+    expect(store.applyWebhookEffect("thr_a", staleOpenEffect).changed).toBe(false);
+    expect(store.getThread("thr_a")!.lifecycle.section).toBe("settled");
   });
 
-  it("persists full UserCore and ThreadCore state cleanly across Durable Object eviction & reinstantiation", () => {
-    const dir = mkdtempSync(join(tmpdir(), "starling-do-test-"));
-    tempDirs.push(dir);
-    const userDbPath = join(dir, "user.sqlite");
-    const threadDbPath = join(dir, "thread.sqlite");
+  it("handles snooze alarm wakeup (until_time), stale resource reconciliation, and until_event webhook wake", () => {
     const clock = new FakeClock(1_700_000_000_000);
-
-    let snapshotBeforeEviction;
-    let firstMsgId: string;
-    let firstRunId: string;
-
-    // --- Phase 1: Initial DO instantiation ---
-    {
-      const userDb = new DatabaseSync(userDbPath);
-      const threadDb = new DatabaseSync(threadDbPath);
-      const userCore = new UserCore(wrapNodeSqlite(userDb), clock);
-      userCore.ensureProfile({ userId: "user_persist", login: "chris", name: "Chris" });
-      userCore.updatePreferences({
-        theme: "dark",
-        defaultModel: "gpt-5.3-codex",
-        monthlyBudgetUsd: 50,
-      });
-      userCore.updateCredentials({
-        githubToken: "ghp_mock_token_12345678901234567890",
-        githubLogin: "chris",
-        openaiApiKey: "sk-proj-mockkey12345678901234567890",
-      });
-      userCore.saveOAuthTransaction(
-        "oauth_state_1",
-        "openai_siwc",
-        { codeVerifier: "ver_123" },
-        clock.now() + 600_000,
-      );
-      expect(userCore.recordWebhookDeliveryIfNew("del_persisted_1")).toBe(true);
-      userCore.recordUsage({ workerRequests: 42, agentInputTokens: 1500, agentOutputTokens: 700 });
-
-      const threadCore = new ThreadCore(wrapNodeSqlite(threadDb), {
-        clock,
-        ids: createDeterministicIdGenerator(10),
-        hooks: {
-          onSummaryChanged: (summary, resourceIds) => {
-            userCore.upsertThreadSummary(summary, resourceIds);
-          },
-        },
-      });
-      const pr = makeOpenPrResource({ owner: "acme", repo: "starling", number: 7, nowMs: clock.now() });
-      threadCore.create({
-        threadId: "thr_persist",
-        userId: "user_persist",
-        title: "Persist across DO eviction",
-        model: "gpt-5.3-codex",
-        effort: "high",
-        initialResources: [pr],
-      });
-      const submitRes = threadCore.submitMessage({
-        actorUserId: "user_persist",
-        commandId: "cmd_persist_1",
-        text: "Build durable storage",
-      });
-      firstMsgId = submitRes.messageId;
-      firstRunId = submitRes.runId!;
-
-      threadCore.applyAgentEvent("user_persist", firstRunId, {
-        type: "message_delta",
-        threadId: "codex_t1",
-        turnId: "turn_1",
-        itemId: "item_1",
-        delta: "Working on durable SQLite schema...",
-      });
-      threadCore.applyAgentEvent("user_persist", firstRunId, {
-        type: "token_usage_updated",
-        threadId: "codex_t1",
-        inputTokens: 1200,
-        outputTokens: 350,
-      });
-      threadCore.applyAgentEvent("user_persist", firstRunId, {
-        type: "rate_limits_updated",
-        primaryUsedPercent: 35,
-        resetAtMs: clock.now() + 3_600_000,
-        planType: "plus",
-      });
-      threadCore.upsertDeliverable("user_persist", {
-        id: "deliv_1",
-        title: "Migration SQL",
-        status: "in_progress",
-      });
-
-      snapshotBeforeEviction = threadCore.getSnapshot("user_persist");
-
-      // Simulate DO eviction by closing both SQLite handles completely
-      userDb.close();
-      threadDb.close();
-    }
-
-    // --- Phase 2: Re-instantiate fresh UserCore & ThreadCore on reopened SQLite files ---
-    {
-      const userDb2 = new DatabaseSync(userDbPath);
-      const threadDb2 = new DatabaseSync(threadDbPath);
-      const userCore2 = new UserCore(wrapNodeSqlite(userDb2), clock);
-      const threadCore2 = new ThreadCore(wrapNodeSqlite(threadDb2), {
-        clock,
-        ids: createDeterministicIdGenerator(100),
-      });
-
-      const profile = userCore2.getProfile("user_persist");
-      expect(profile.login).toBe("chris");
-      expect(profile.preferences.theme).toBe("dark");
-      expect(profile.preferences.monthlyBudgetUsd).toBe(50);
-      expect(profile.githubConnected).toBe(true);
-      expect(profile.aiProviderMode).toBe("openai_api_key");
-
-      // Replay protection survives eviction
-      expect(userCore2.recordWebhookDeliveryIfNew("del_persisted_1")).toBe(false);
-
-      // OAuth transaction survives eviction and is single-use
-      expect(userCore2.consumeOAuthTransaction("oauth_state_1", "openai_siwc")).toEqual({
-        codeVerifier: "ver_123",
-      });
-      expect(userCore2.consumeOAuthTransaction("oauth_state_1", "openai_siwc")).toBeNull();
-
-      // Thread index & reverse index survive eviction
-      const listed = userCore2.listThreads();
-      expect(listed.total).toBe(1);
-      expect(listed.working[0]?.id).toBe("thr_persist");
-      expect(
-        userCore2.findThreadsByResourceIds([
-          canonicalResourceId({ type: "github_pr", owner: "acme", repo: "starling", number: 7 }),
-        ]),
-      ).toEqual(["thr_persist"]);
-
-      // Usage counters survive eviction
-      const usage = userCore2.getUsageReport();
-      expect(usage.counters.workerRequests).toBe(42);
-      expect(usage.counters.agentInputTokens).toBe(1500);
-
-      // Full ThreadSnapshot matches identically after eviction!
-      const snapshotAfterEviction = threadCore2.getSnapshot("user_persist");
-      expect(snapshotAfterEviction).toEqual(snapshotBeforeEviction);
-
-      // Command deduplication survives eviction!
-      const dupAfterEviction = threadCore2.submitMessage({
-        actorUserId: "user_persist",
-        commandId: "cmd_persist_1",
-        text: "Build durable storage",
-      });
-      expect(dupAfterEviction.action).toBe("deduplicated");
-      expect(dupAfterEviction.messageId).toBe(firstMsgId);
-      expect(dupAfterEviction.runId).toBe(firstRunId);
-      expect(dupAfterEviction.snapshot.messages).toHaveLength(
-        snapshotBeforeEviction.messages.length,
-      );
-
-      userDb2.close();
-      threadDb2.close();
-    }
-  });
-
-  it("handles snooze alarm wakeup and stale resource alarm reconciliation durably", () => {
-    const clock = new FakeClock(1_700_000_000_000);
-    const userDb = new DatabaseSync(":memory:");
-    const threadDb = new DatabaseSync(":memory:");
-    const userCore = new UserCore(wrapNodeSqlite(userDb), clock);
-    userCore.ensureProfile({ userId: "user_alarm", login: "alarm_tester" });
-
     const scheduledAlarms: number[] = [];
-    const broadcasts: ThreadBroadcastEvent[] = [];
-
-    const thread = new ThreadCore(wrapNodeSqlite(threadDb), {
+    const db = new DatabaseSync(":memory:");
+    const store = new UserStore(wrapNodeSqlite(db), {
       clock,
       ids: createDeterministicIdGenerator(1),
       hooks: {
-        onSummaryChanged: (summary, resourceIds) => {
-          userCore.upsertThreadSummary(summary, resourceIds);
-        },
         onScheduleAlarm: (atMs) => {
           scheduledAlarms.push(atMs);
         },
-        onBroadcast: (ev) => {
-          broadcasts.push(ev);
-        },
       },
     });
+    store.ensureProfile({ userId: "user_alarm", login: "alarm_tester" });
 
     const pr = makeOpenPrResource({
       owner: "acme",
@@ -670,60 +708,54 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
       nowMs: clock.now(),
       state: "checks_pending",
       resolution: "in_progress",
-      staleAfterMs: 300_000, // 5 minutes
+      staleAfterMs: 300_000,
     });
-
-    thread.create({
-      threadId: "thr_alarm",
-      userId: "user_alarm",
-      title: "Monitor CI check",
-      model: "gpt-5.3-codex",
-      effort: "medium",
-      initialResources: [pr],
+    store.executeClientMutation({
+      actorUserId: "user_alarm",
+      mutationId: "mut_alarm_create",
+      name: "createThread",
+      input: { threadId: "thr_alarm", title: "Monitor CI check" },
     });
-    expect(thread.getSnapshot("user_alarm").lifecycle.section).toBe("working");
+    store.upsertResource("thr_alarm", pr);
+    expect(store.getThread("thr_alarm")!.lifecycle.section).toBe("working");
     expect(scheduledAlarms.at(-1)).toBe(clock.now() + 300_000);
 
-    // 1. Snooze until T0 + 60s -> schedules earlier alarm at T0 + 60s
+    // 1. Snooze until T0 + 60s -> schedules earlier alarm
     const wakeAtMs = clock.now() + 60_000;
-    const snoozed = thread.snooze("user_alarm", {
-      kind: "until_time",
-      wakeAtMs,
-      createdAtMs: clock.now(),
-      reason: "Wait 1 minute",
+    store.executeClientMutation({
+      actorUserId: "user_alarm",
+      mutationId: "mut_alarm_snooze",
+      name: "snoozeThread",
+      input: {
+        threadId: "thr_alarm",
+        rule: { kind: "until_time", wakeAtMs, reason: "Wait 1 minute" },
+      },
     });
-    expect(snoozed.lifecycle.section).toBe("snoozed");
+    expect(store.getThread("thr_alarm")!.lifecycle.section).toBe("snoozed");
     expect(scheduledAlarms.at(-1)).toBe(wakeAtMs);
-    expect(userCore.listThreads().snoozed.map((t) => t.id)).toEqual(["thr_alarm"]);
+    expect(store.listThreads().snoozed.map((t) => t.id)).toEqual(["thr_alarm"]);
 
-    // 2. Advance clock to wakeAtMs and fire DO alarm -> wakes into Working & clears snooze durably
+    // 2. Advance clock to wakeAtMs and fire onAlarm -> wakes into working & clears snooze durably
     clock.advance(60_000);
-    const woke = thread.onAlarm("user_alarm");
-    expect(woke.lifecycle.section).toBe("working");
-    expect(woke.lifecycle.snoozeExpired).toBe(true);
-    expect(userCore.listThreads().working.map((t) => t.id)).toEqual(["thr_alarm"]);
+    const wakePatch = store.onAlarm();
+    expect(wakePatch).not.toBeNull();
+    expect(store.getThread("thr_alarm")!.lifecycle.section).toBe("working");
+    expect(store.getThread("thr_alarm")!.snooze).toBeNull();
+    expect(store.listThreads().working.map((t) => t.id)).toEqual(["thr_alarm"]);
 
-    // Verify snooze_json was cleared durably in SQLite (re-read has snooze === null)
-    const afterWakeReload = new ThreadCore(wrapNodeSqlite(threadDb), { clock });
-    expect(afterWakeReload.getSnapshot("user_alarm").snooze).toBeNull();
+    // Verify cleared durably across fresh UserStore instance on same SQLite handle
+    const reloaded = new UserStore(wrapNodeSqlite(db), { clock });
+    expect(reloaded.getThread("thr_alarm")!.snooze).toBeNull();
 
-    // 3. Advance clock past staleAfterMs (T0 + 300s + 1ms) and fire DO alarm -> reconciles to Ready (stale)!
+    // 3. Advance clock past staleAfterMs -> onAlarm reconciles to attention (stale)!
     clock.advance(240_001);
-    const staleReconciled = thread.onAlarm("user_alarm");
-    expect(staleReconciled.lifecycle.section).toBe("attention");
-    expect(staleReconciled.lifecycle.reasonCode).toBe("resource_unknown_or_stale");
-    expect(userCore.listThreads().attention.map((t) => t.id)).toEqual(["thr_alarm"]);
-    expect(broadcasts.some((b) => b.type === "lifecycle_changed")).toBe(true);
-  });
+    store.onAlarm();
+    const staleSnap = store.getThread("thr_alarm")!;
+    expect(staleSnap.lifecycle.section).toBe("attention");
+    expect(staleSnap.lifecycle.reasonCode).toBe("resource_unknown_or_stale");
+    expect(store.listThreads().attention.map((t) => t.id)).toEqual(["thr_alarm"]);
 
-  it("wakes until_event snooze on matching webhook and auto-settles if resolved while snoozed", () => {
-    const clock = new FakeClock(1_700_000_000_000);
-    const threadDb = new DatabaseSync(":memory:");
-    const thread = new ThreadCore(wrapNodeSqlite(threadDb), {
-      clock,
-      ids: createDeterministicIdGenerator(1),
-    });
-
+    // 4. Event-based snooze wakes immediately on matching failing check webhook
     const check: ResourceAssociation = {
       id: canonicalResourceId({
         type: "github_check",
@@ -740,30 +772,29 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
       role: "blocking",
       source: "webhook",
       availableActions: [],
-      inspection: defaultInspectionForType("github_check"),
       metadata: { owner: "acme", repo: "app", sha: "deadbeef", checkName: "e2e" },
       lastSyncedAtMs: clock.now(),
       staleAfterMs: 900_000,
       version: clock.now(),
     };
-
-    thread.create({
-      threadId: "thr_ev_snooze",
-      userId: "user_1",
-      title: "Wait for E2E",
-      model: "gpt-5.3-codex",
-      effort: "medium",
-      initialResources: [check],
+    store.executeClientMutation({
+      actorUserId: "user_alarm",
+      mutationId: "mut_ev_thr",
+      name: "createThread",
+      input: { threadId: "thr_ev_snooze", title: "Wait for E2E" },
     });
-    thread.snooze("user_1", {
-      kind: "until_event",
-      eventTypes: ["ci_failed"],
-      resourceId: check.id,
-      createdAtMs: clock.now(),
+    store.upsertResource("thr_ev_snooze", check);
+    store.executeClientMutation({
+      actorUserId: "user_alarm",
+      mutationId: "mut_ev_snz",
+      name: "snoozeThread",
+      input: {
+        threadId: "thr_ev_snooze",
+        rule: { kind: "until_event", eventTypes: ["ci_failed"], resourceId: check.id },
+      },
     });
-    expect(thread.getSnapshot("user_1").lifecycle.section).toBe("snoozed");
+    expect(store.getThread("thr_ev_snooze")!.lifecycle.section).toBe("snoozed");
 
-    // Check fails -> wakes snooze immediately and moves to Ready (ci_failed)
     clock.advance(5_000);
     const failEffect = parseGitHubWebhookEvent({
       eventName: "check_run",
@@ -781,11 +812,371 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
         },
       },
     })!;
-
-    const afterFail = thread.applyWebhookEffect("user_1", failEffect);
+    const afterFail = store.applyWebhookEffect("thr_ev_snooze", failEffect);
     expect(afterFail.changed).toBe(true);
-    expect(afterFail.snapshot.snooze).toBeNull();
-    expect(afterFail.snapshot.lifecycle.section).toBe("attention");
-    expect(afterFail.snapshot.lifecycle.reasonCode).toBe("ci_failed");
+    const evSnap = store.getThread("thr_ev_snooze")!;
+    expect(evSnap.snooze).toBeNull();
+    expect(evSnap.lifecycle.section).toBe("attention");
+    expect(evSnap.lifecycle.reasonCode).toBe("ci_failed");
+  });
+
+  it("persists full UserStore state cleanly across Durable Object eviction & reinstantiation on file-backed SQLite", () => {
+    const dir = mkdtempSync(join(tmpdir(), "starling-userstore-do-"));
+    tempDirs.push(dir);
+    const userDbPath = join(dir, "user.sqlite");
+    const clock = new FakeClock(1_700_000_000_000);
+
+    let snapshotBeforeEviction;
+    let revBeforeEviction = 0;
+
+    // --- Phase 1: Initial DO instantiation ---
+    {
+      const db = new DatabaseSync(userDbPath);
+      const store = new UserStore(wrapNodeSqlite(db), {
+        clock,
+        ids: createDeterministicIdGenerator(10),
+      });
+      store.ensureProfile({
+        userId: "user_persist",
+        login: "chris",
+        name: "Chris",
+        githubConnected: true,
+        githubLogin: "chris",
+      });
+      store.updatePreferences({
+        theme: "dark",
+        defaultEffort: "high",
+        monthlyBudgetUsd: 50,
+      });
+      expect(store.recordWebhookDeliveryIfNew("del_persisted_1")).toBe(true);
+      expect(store.checkAndRegisterSandboxStart("sbx_persist_1", "thr_persist").allowed).toBe(true);
+      store.recordUsage({ workerRequests: 42, agentInputTokens: 1500, agentOutputTokens: 700 });
+
+      const pr = makeOpenPrResource({ owner: "acme", repo: "starling", number: 7, nowMs: clock.now() });
+      store.executeClientMutation({
+        actorUserId: "user_persist",
+        mutationId: "mut_create_persist",
+        name: "createThread",
+        input: {
+          threadId: "thr_persist",
+          title: "Persist across DO eviction",
+          initialMessage: "Build durable storage",
+          messageId: "msg_persist_1",
+          runId: "run_persist_1",
+          effort: "high",
+        },
+      });
+      store.upsertResource("thr_persist", pr);
+      store.recordAssistantMessage({
+        threadId: "thr_persist",
+        runId: "run_persist_1",
+        messageId: "msg_asst_1",
+        text: "Working on durable SQLite schema...",
+        streaming: false,
+      });
+      store.applyAgentEvent("thr_persist", "run_persist_1", {
+        type: "token_usage_updated",
+        inputTokens: 1200,
+        cachedInputTokens: 600,
+        outputTokens: 350,
+      });
+      store.upsertTimelineItem("thr_persist", {
+        id: "tl_persist_1",
+        runId: "run_persist_1",
+        kind: "tool_call",
+        title: "fs_read package.json",
+        status: "completed",
+        summary: "Read package.json",
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      });
+
+      snapshotBeforeEviction = store.getThread("thr_persist");
+      revBeforeEviction = store.getCurrentRev();
+      db.close();
+    }
+
+    // --- Phase 2: Re-instantiate fresh UserStore on reopened SQLite file ---
+    {
+      const db2 = new DatabaseSync(userDbPath);
+      const store2 = new UserStore(wrapNodeSqlite(db2), {
+        clock,
+        ids: createDeterministicIdGenerator(100),
+      });
+
+      const profile = store2.getProfile("user_persist");
+      expect(profile.login).toBe("chris");
+      expect(profile.preferences.theme).toBe("dark");
+      expect(profile.preferences.defaultEffort).toBe("high");
+      expect(profile.preferences.monthlyBudgetUsd).toBe(50);
+      expect(profile.githubConnected).toBe(true);
+      expect(profile.githubLogin).toBe("chris");
+      expect(store2.getCurrentRev()).toBe(revBeforeEviction);
+
+      // Replay protection survives eviction
+      expect(store2.recordWebhookDeliveryIfNew("del_persisted_1")).toBe(false);
+
+      // Thread listing & reverse resource lookup survive eviction
+      const listed = store2.listThreads();
+      expect(listed.total).toBe(1);
+      expect(listed.working[0]?.id).toBe("thr_persist");
+      expect(
+        store2.findThreadsByResourceIds([
+          canonicalResourceId({ type: "github_pr", owner: "acme", repo: "starling", number: 7 }),
+        ]),
+      ).toEqual(["thr_persist"]);
+
+      // Usage counters & active sandbox registry survive eviction
+      const usage = store2.getUsageReport();
+      expect(usage.counters.workerRequests).toBe(42);
+      expect(usage.counters.agentInputTokens).toBe(2700);
+      expect(usage.counters.agentCachedInputTokens).toBe(600);
+      expect(usage.activeSandboxes).toEqual(["sbx_persist_1"]);
+
+      // Full ThreadSnapshot matches identically after eviction!
+      const snapshotAfterEviction = store2.getThread("thr_persist");
+      expect(snapshotAfterEviction).toEqual(snapshotBeforeEviction);
+      expect(snapshotAfterEviction?.model).toBe(DEFAULT_WORKERS_AI_MODEL);
+
+      // Mutation deduplication survives eviction!
+      const dupAfterEviction = store2.executeClientMutation({
+        actorUserId: "user_persist",
+        mutationId: "mut_create_persist",
+        name: "createThread",
+        input: {
+          threadId: "thr_persist",
+          title: "Persist across DO eviction",
+          initialMessage: "Build durable storage",
+          messageId: "msg_persist_1",
+          runId: "run_persist_1",
+        },
+      });
+      expect(dupAfterEviction.deduplicated).toBe(true);
+      expect(store2.getThread("thr_persist")!.messages).toHaveLength(
+        snapshotBeforeEviction!.messages.length,
+      );
+
+      db2.close();
+    }
+  });
+});
+
+describe("SandboxCore Durable Object (8-step R2 checkpoint, sleep, restore, crash recovery & inactivity alarm)", () => {
+  it("executes strict 8-step checkpoint-before-sleep into R2, verifies all objects before destroying compute, and restores when platform snapshot expires", async () => {
+    const clock = new FakeClock(1_700_000_000_000);
+    const trace: string[] = [];
+    const innerR2 = new InMemoryObjectStore();
+    const r2 = traceObjectStore(innerR2, trace);
+    const runtime = new FakeSandboxRuntime({
+      clock,
+      platformSnapshotTtlMs: 60_000, // expires in 1 minute
+      trace,
+    });
+    const alarms: number[] = [];
+
+    const core = new SandboxCore({
+      sql: wrapNodeSqlite(new DatabaseSync(":memory:")),
+      r2,
+      runtime,
+      clock,
+      ids: createDeterministicIdGenerator(1),
+      onScheduleAlarm: (atMs) => {
+        alarms.push(atMs);
+      },
+    });
+
+    core.initialize({
+      sandboxId: "sbx_do_1",
+      ownerUserId: "user_1",
+      inactivityTimeoutMs: 600_000,
+    });
+    await core.ensureReady("user_1");
+    expect(core.getSnapshot("user_1").state).toBe("ready");
+    expect(alarms.at(-1)).toBe(clock.now() + 600_000);
+
+    trace.length = 0;
+    const { snapshot, manifest } = await core.checkpointAndSleep("user_1");
+    expect(snapshot.state).toBe("sleeping");
+    expect(runtime.isRunning()).toBe(false);
+    expect(runtime.destroyCount).toBe(1);
+    expect(manifest.verifiedAtMs).toBe(manifest.createdAtMs);
+    expect(manifest.gitBundleKey).toContain("tenants/user_1/checkpoints/sbx_do_1/");
+    expect(manifest.mockingbirdArchiveKey).toContain("mockingbird.json");
+    expect(manifest.platformSnapshotId).not.toBeNull();
+
+    // Verify strict ordering: quiesce -> git -> session -> mockingbird -> startup -> R2 head verify -> manifest -> destroy!
+    const quiesceIdx = trace.indexOf("runtime.quiesceMockingbird");
+    const gitIdx = trace.indexOf("runtime.readGitBundleAndPatch");
+    const sessionIdx = trace.indexOf("runtime.readAgentSessionState");
+    const mbIdx = trace.indexOf("runtime.exportMockingbirdArchive");
+    const startupIdx = trace.indexOf("runtime.readStartupConfig");
+    const headIdx = trace.findIndex((t) => t.startsWith("r2.head:"));
+    const manifestPutIdx = trace.indexOf("r2.put:manifest.json");
+    const destroyIdx = trace.indexOf("runtime.destroy");
+
+    expect(quiesceIdx).toBeGreaterThanOrEqual(0);
+    expect(quiesceIdx).toBeLessThan(gitIdx);
+    expect(gitIdx).toBeLessThan(sessionIdx);
+    expect(sessionIdx).toBeLessThan(mbIdx);
+    expect(mbIdx).toBeLessThan(startupIdx);
+    expect(startupIdx).toBeLessThan(headIdx);
+    expect(headIdx).toBeLessThan(manifestPutIdx);
+    expect(manifestPutIdx).toBeLessThan(destroyIdx);
+
+    // Advance past platform snapshot TTL (60s) -> wake MUST restore every durable R2 artifact + surface recoveryReport!
+    clock.advance(120_000);
+    const restoredSnap = await core.ensureReady("user_1");
+    expect(restoredSnap.state).toBe("ready");
+    expect(restoredSnap.recovery?.reason).toBe("platform_snapshot_expired");
+    expect(runtime.startCalls.at(-1)?.platformSnapshotId).toBeNull();
+    expect(runtime.restored.gitBundle).toBe(runtime.gitBundlePayload);
+    expect(runtime.restored.patch).toBe(runtime.patchPayload);
+    expect(runtime.restored.agentSessionState).toBe(runtime.agentSessionPayload);
+    expect(runtime.restored.mockingbirdArchive).toBe(runtime.mockingbirdPayload);
+    expect(runtime.restored.startupConfig).toBe(runtime.startupConfigPayload);
+    expect(runtime.restored.directoryBackupId).toBe(manifest.directoryBackupId);
+  });
+
+  it("never destroys compute if R2 checkpoint upload fails, and recovers cleanly from unexpected container crash", async () => {
+    const clock = new FakeClock(1_700_000_000_000);
+    const r2 = new InMemoryObjectStore();
+    const runtime = new FakeSandboxRuntime({ clock });
+    const core = new SandboxCore({
+      sql: wrapNodeSqlite(new DatabaseSync(":memory:")),
+      r2,
+      runtime,
+      clock,
+      ids: createDeterministicIdGenerator(1),
+    });
+
+    core.initialize({ sandboxId: "sbx_crash", ownerUserId: "user_1" });
+    await core.ensureReady("user_1");
+
+    // 1. First take a clean verified checkpoint, then wake back up
+    await core.checkpointAndSleep("user_1");
+    await core.ensureReady("user_1");
+    expect(runtime.destroyCount).toBe(1);
+
+    // 2. Simulate R2 failure during checkpoint -> compute MUST NOT be destroyed!
+    r2.failNextPut("Simulated R2 write failure");
+    await expect(core.checkpointAndSleep("user_1")).rejects.toThrow("Simulated R2 write failure");
+    expect(runtime.destroyCount).toBe(1);
+    expect(runtime.isRunning()).toBe(true);
+
+    // 3. Recover from unexpected container crash using the last verified R2 checkpoint
+    const crashedDir = mkdtempSync(join(tmpdir(), "starling-sbx-do-"));
+    tempDirs.push(crashedDir);
+    const sbxDbPath = join(crashedDir, "sandbox.sqlite");
+    const fileDb = new DatabaseSync(sbxDbPath);
+    const fileR2 = new InMemoryObjectStore();
+    const fileRuntime = new FakeSandboxRuntime({ clock });
+
+    const sbx1 = new SandboxCore({
+      sql: wrapNodeSqlite(fileDb),
+      r2: fileR2,
+      runtime: fileRuntime,
+      clock,
+      ids: createDeterministicIdGenerator(1),
+    });
+    sbx1.initialize({ sandboxId: "sbx_file", ownerUserId: "user_1" });
+    await sbx1.ensureReady("user_1");
+    await sbx1.checkpointAndSleep("user_1");
+    await sbx1.ensureReady("user_1");
+
+    // Simulate container crash + DO eviction simultaneously!
+    fileRuntime.crashUnexpectedly();
+    fileDb.close();
+
+    const fileDb2 = new DatabaseSync(sbxDbPath);
+    const sbx2 = new SandboxCore({
+      sql: wrapNodeSqlite(fileDb2),
+      r2: fileR2,
+      runtime: fileRuntime,
+      clock,
+      ids: createDeterministicIdGenerator(50),
+    });
+
+    const detected = sbx2.getSnapshot("user_1");
+    expect(detected.state).toBe("failed");
+
+    const recovered = await sbx2.ensureReady("user_1");
+    expect(recovered.state).toBe("ready");
+    expect(recovered.recovery?.reason).toBe("unexpected_termination");
+    expect(fileRuntime.restored.gitBundle).toBe(fileRuntime.gitBundlePayload);
+    expect(fileRuntime.restored.mockingbirdArchive).toBe(fileRuntime.mockingbirdPayload);
+
+    fileDb2.close();
+  });
+
+  it("enforces inactivity alarm (never sleeps during active run), garbage-collects expired checkpoints, enforces leases & tenant isolation", async () => {
+    const clock = new FakeClock(1_700_000_000_000);
+    const r2 = new InMemoryObjectStore();
+    const runtime = new FakeSandboxRuntime({ clock });
+    const core = new SandboxCore({
+      sql: wrapNodeSqlite(new DatabaseSync(":memory:")),
+      r2,
+      runtime,
+      clock,
+      ids: createDeterministicIdGenerator(1),
+    });
+
+    core.initialize({
+      sandboxId: "sbx_alarm",
+      ownerUserId: "user_owner",
+      inactivityTimeoutMs: 600_000,
+    });
+    await core.ensureReady("user_owner");
+
+    // Tenant isolation on every SandboxCore call
+    expect(() => core.getSnapshot("user_other")).toThrow(AuthorizationError);
+    await expect(core.ensureReady("user_other")).rejects.toThrow(AuthorizationError);
+    await expect(core.checkpointAndSleep("user_other")).rejects.toThrow(AuthorizationError);
+    await expect(core.onAlarm("user_other")).rejects.toThrow(AuthorizationError);
+    expect(() =>
+      core.acquireMutationLease({ actorUserId: "user_other", sessionId: "sess_evil" }),
+    ).toThrow(AuthorizationError);
+
+    // Mutation lease coordination across sessions
+    const leaseA = core.acquireMutationLease({
+      actorUserId: "user_owner",
+      sessionId: "sess_a",
+      ttlMs: 30_000,
+    });
+    expect(leaseA.acquired).toBe(true);
+    const leaseBBlocked = core.acquireMutationLease({
+      actorUserId: "user_owner",
+      sessionId: "sess_b",
+      ttlMs: 30_000,
+    });
+    expect(leaseBBlocked).toEqual({ acquired: false, heldBy: "sess_a" });
+    core.releaseMutationLease("user_owner", "sess_a");
+    expect(
+      core.acquireMutationLease({ actorUserId: "user_owner", sessionId: "sess_b" }).acquired,
+    ).toBe(true);
+
+    // Active agent run MUST NEVER be interrupted by inactivity alarm
+    core.beginAgentRun("user_owner");
+    clock.advance(3_600_000);
+    const duringRun = await core.onAlarm("user_owner");
+    expect(duringRun.slept).toBe(false);
+    expect(core.getSnapshot("user_owner").state).toBe("running");
+
+    // End run -> advance past inactivity timeout -> alarm sleeps cleanly!
+    core.endAgentRun("user_owner");
+    clock.advance(600_001);
+    const idleAlarm = await core.onAlarm("user_owner");
+    expect(idleAlarm.slept).toBe(true);
+    expect(core.getSnapshot("user_owner").state).toBe("sleeping");
+
+    // Take a second checkpoint with short retention, advance past retention, verify GC keeps latest
+    await core.ensureReady("user_owner");
+    await core.checkpointAndSleep("user_owner", { retentionMs: 1_000 });
+    expect(core.listCheckpoints("user_owner")).toHaveLength(2);
+
+    // Advance 15 days -> first checkpoint expires and is GC'd, latest checkpoint is always preserved!
+    clock.advance(15 * 24 * 60 * 60 * 1_000);
+    const gcRes = await core.onAlarm("user_owner");
+    expect(gcRes.gcCount).toBe(1);
+    expect(core.listCheckpoints("user_owner")).toHaveLength(1);
   });
 });

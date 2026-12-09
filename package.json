@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Cloud-native, thread-first, agent-first IDE built on Cloudflare Workers, Durable Objects, Sandboxes, R2, Mockingbird, and Codex app-server.",
+  "description": "Cloud-native, thread-first, agent-native IDE built on Cloudflare Workers, Workers AI, SQLite Durable Objects, Sandboxes, R2, Mockingbird, and GitHub.",
   "engines": {
     "node": ">=22.12"
   },
@@ -24,13 +24,14 @@
     "demo:test": "vitest run tests/commerce-demo.test.ts"
   },
   "dependencies": {
+    "@clerk/backend": "^3.37.0",
+    "@clerk/react": "^6.20.1",
     "@cloudflare/sandbox": "1.0.3",
     "@heroui/react": "3.2.9",
     "@heroui/styles": "3.2.9",
-    "@octokit/auth-app": "8.3.1",
-    "@octokit/oauth-methods": "6.0.5",
     "@octokit/rest": "22.0.1",
     "@octokit/webhooks-methods": "6.0.0",
+    "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
     "hono": "4.13.22",
     "lucide-react": "1.81.0",
     "react": "19.3.1",
@@ -42,7 +43,6 @@
     "@crvouga/mockingbird-fleet": "0.20.2",
     "@crvouga/mockingbird-service-aws": "0.21.1",
     "@crvouga/mockingbird-service-github": "1.22.1",
-    "@crvouga/mockingbird-service-openai": "1.22.1",
     "@crvouga/mockingbird-service-postgres": "3.27.1",
     "@crvouga/mockingbird-service-redis": "2.23.1",
     "@crvouga/mockingbird-service-resend": "3.21.1",

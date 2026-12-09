@@ -1,26 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, Card, Drawer, Spinner, Tooltip } from "@heroui/react";
-import {
-  GitBranch,
-  Moon,
-  Search,
-  Settings,
-  Sparkles,
-  Sun,
-} from "lucide-react";
+import { ClerkProvider, Show, SignIn, UserButton, useAuth, useClerk } from "@clerk/react";
+import { Button, Drawer, Modal, Spinner, Tooltip } from "@heroui/react";
+import { Bird, GitBranch, Lock, Moon, Search, Settings, ShieldAlert, Sun } from "lucide-react";
 import type { SnoozeRuleInput } from "../domain/lifecycle.ts";
 import type { ResourceRole } from "../domain/resources.ts";
-import type { ThreadSnapshot } from "../domain/thread.ts";
-import type { ThemeMode } from "../domain/types.ts";
+import type { ThemeMode, UserPreferences } from "../domain/types.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
-import { api, type MeResponse, type ThreadListResponse } from "./api.ts";
+import {
+  createThreadMutation,
+  interruptRunMutation,
+  reactivateThreadMutation,
+  removeResourceMutation,
+  resolveApprovalMutation,
+  sendMessageMutation,
+  setResourceRoleMutation,
+  settleThreadMutation,
+  snoozeThreadMutation,
+  unsnoozeThreadMutation,
+  updatePreferencesMutation,
+} from "../sync/mutations.ts";
+import {
+  getProfile,
+  getThreadSnapshot,
+  getThreads,
+  type ThreadsBySectionResult,
+} from "../sync/queries.ts";
+import { SyncProvider, useMutation, useQuery, useSyncClient } from "../sync/react.tsx";
+import type { UserProfile } from "../worker/user-store.ts";
+import { api, setAuthTokenProvider, type MeResponse } from "./api.ts";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { ResourcesPane } from "./components/ResourcesPane.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
 import { ThreadPane } from "./components/ThreadPane.tsx";
 import { ThreadsPane } from "./components/ThreadsPane.tsx";
 
-const EMPTY_THREADS: ThreadListResponse = {
+const ENV_CLERK_PUBLISHABLE_KEY =
+  (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined)?.trim() || null;
+
+const EMPTY_THREADS: ThreadsBySectionResult = {
   attention: [],
   working: [],
   snoozed: [],
@@ -28,24 +45,23 @@ const EMPTY_THREADS: ThreadListResponse = {
   total: 0,
 };
 
+const EMPTY_PROFILE_PARAMS = {} as Record<string, never>;
+const EMPTY_THREADS_PARAMS = {};
+
 const LEFT_DEFAULT_WIDTH = 268;
 const LEFT_MIN_WIDTH = 200;
 const LEFT_MAX_WIDTH = 440;
 const LEFT_STORAGE_KEY = "starling:left-sidebar-width";
 const LEFT_OPEN_STORAGE_KEY = "starling:left-sidebar-open";
 
-const RIGHT_DEFAULT_WIDTH = 480;
-const RIGHT_MIN_WIDTH = 320;
+const RIGHT_DEFAULT_WIDTH = 268;
+const RIGHT_MIN_WIDTH = 200;
+const RIGHT_MAX_WIDTH = 440;
 const RIGHT_STORAGE_KEY = "starling:right-sidebar-width";
 const RIGHT_OPEN_STORAGE_KEY = "starling:right-sidebar-open";
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
-}
-
-function getRightMaxWidth(): number {
-  if (typeof window === "undefined") return 960;
-  return Math.max(RIGHT_MIN_WIDTH, Math.floor(window.innerWidth * 0.72));
 }
 
 function readStoredWidth(key: string, fallback: number, min: number, max: number): number {
@@ -103,6 +119,10 @@ function useMediaQuery(query: string): boolean {
     return () => mq.removeEventListener("change", handler);
   }, [query]);
   return matches;
+}
+
+function newClientId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
 }
 
 interface ResizeHandleProps {
@@ -166,62 +186,398 @@ function ResizeHandle(props: ResizeHandleProps) {
   );
 }
 
-export function App() {
-  const isDesktopThreads = useMediaQuery("(min-width: 768px)");
-  const isDesktopResources = useMediaQuery("(min-width: 1024px)");
+/**
+ * Mandatory blocking sign-in modal rendered over the gated Starling shell whenever
+ * a user is not signed in. Users must log in with GitHub (or Localhost Dev Mode
+ * when explicitly enabled on localhost without Clerk keys) to use the app.
+ */
+function LoginRequiredModal(props: {
+  readonly mode: "clerk" | "local_dev" | "unconfigured";
+  readonly allowLocalDevLogin: boolean;
+  readonly onLocalLogin?: () => void;
+  readonly signingIn?: boolean;
+}) {
+  return (
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
+      {/* Muted non-interactive IDE shell behind the mandatory login modal */}
+      <header
+        aria-hidden="true"
+        className="flex h-11 shrink-0 items-center justify-between border-b border-border bg-surface px-3 opacity-45 select-none pointer-events-none"
+      >
+        <div className="flex items-center gap-1.5">
+          <Bird className="size-4 text-accent" />
+          <span className="text-[13px] font-semibold tracking-tight text-foreground">Starling</span>
+        </div>
+        <span className="inline-flex items-center gap-1 text-xs text-muted">
+          <Lock className="size-3" />
+          <span>Sign in required</span>
+        </span>
+      </header>
+      <div
+        aria-hidden="true"
+        className="flex min-h-0 flex-1 opacity-35 blur-[2px] pointer-events-none select-none"
+      >
+        <div className="hidden w-64 border-r border-border bg-surface md:block" />
+        <div className="flex-1 bg-background" />
+        <div className="hidden w-80 border-l border-border bg-surface lg:block" />
+      </div>
 
-  const [me, setMe] = useState<MeResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [threads, setThreads] = useState<ThreadListResponse>(EMPTY_THREADS);
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
-  const [threadCache, setThreadCache] = useState<Record<string, ThreadSnapshot>>({});
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [sending, setSending] = useState(false);
-
-  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
-    typeof document !== "undefined" && document.documentElement.classList.contains("dark")
-      ? "dark"
-      : "light",
+      <Modal isOpen>
+        <Modal.Backdrop variant="blur" isDismissable={false} isKeyboardDismissDisabled>
+          <Modal.Container placement="center">
+            <Modal.Dialog
+              aria-label="Sign in required"
+              className="w-full max-w-md border border-border bg-surface shadow-xl"
+            >
+              <Modal.Header className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <Bird className="size-5 text-accent" />
+                  <Modal.Heading className="text-base font-semibold">
+                    Sign in to continue
+                  </Modal.Heading>
+                </div>
+                <p className="text-xs leading-relaxed text-muted">
+                  You must log in with GitHub to use Starling. Signing in authorizes your GitHub
+                  repositories and unlocks built-in Cloudflare Workers AI and cloud sandboxes.
+                </p>
+              </Modal.Header>
+              <Modal.Body className="flex flex-col items-center gap-3 pb-5">
+                {props.mode === "clerk" ? (
+                  <div className="flex w-full justify-center">
+                    <SignIn
+                      routing="hash"
+                      appearance={{
+                        elements: {
+                          rootBox: "w-full",
+                          cardBox: "w-full shadow-none border-0",
+                          card: "w-full shadow-none bg-transparent p-0",
+                          header: "hidden",
+                          footer: "hidden",
+                        },
+                      }}
+                    />
+                  </div>
+                ) : props.allowLocalDevLogin && props.onLocalLogin ? (
+                  <Button
+                    variant="primary"
+                    fullWidth
+                    isDisabled={props.signingIn}
+                    onPress={props.onLocalLogin}
+                    className="inline-flex items-center justify-center gap-2"
+                  >
+                    <GitBranch className="size-4 shrink-0" />
+                    <span>
+                      {props.signingIn ? "Signing in…" : "Continue in Localhost Dev Mode"}
+                    </span>
+                  </Button>
+                ) : (
+                  <div className="w-full rounded-lg border border-border bg-surface-secondary p-3 text-xs text-muted">
+                    Configure <code>CLERK_PUBLISHABLE_KEY</code> and{" "}
+                    <code>CLERK_SECRET_KEY</code> (with GitHub OAuth enabled in Clerk) to sign in.
+                  </div>
+                )}
+              </Modal.Body>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
+      </Modal>
+    </div>
   );
+}
 
-  // Command palette state
+export function App() {
+  const [bootstrap, setBootstrap] = useState<MeResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getMe()
+      .then((res) => {
+        if (!active) return;
+        setBootstrap(res);
+        if (res.authenticated && res.profile) {
+          applyTheme(res.profile.preferences.theme);
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const clerkPublishableKey = ENV_CLERK_PUBLISHABLE_KEY ?? bootstrap?.clerkPublishableKey ?? null;
+
+  if (loading && !clerkPublishableKey) {
+    return (
+      <div className="flex h-full items-center justify-center bg-background">
+        <Spinner />
+      </div>
+    );
+  }
+
+  // Primary production path: Clerk + GitHub OAuth
+  if (clerkPublishableKey) {
+    return (
+      <ClerkProvider publishableKey={clerkPublishableKey} afterSignOutUrl="/">
+        <ClerkAuthenticatedShell
+          workersAiModel={bootstrap?.workersAiModel}
+          emulatorMode={Boolean(bootstrap?.emulatorMode)}
+        />
+      </ClerkProvider>
+    );
+  }
+
+  // Localhost Dev/Emulator fallback (only when ALLOW_LOCAL_DEV_LOGIN=true and Clerk keys are unset)
+  return (
+    <LocalDevAuthShell
+      initialMe={bootstrap}
+      onMeChange={setBootstrap}
+    />
+  );
+}
+
+function ClerkAuthenticatedShell(props: {
+  readonly workersAiModel?: string;
+  readonly emulatorMode: boolean;
+}) {
+  const { isLoaded, isSignedIn, userId, getToken } = useAuth();
+  const clerk = useClerk();
+  const [me, setMe] = useState<MeResponse | null>(null);
+  const [loadingProfile, setLoadingProfile] = useState(false);
+
+  const getTokenStable = useCallback(() => getToken(), [getToken]);
+
+  useEffect(() => {
+    if (!isLoaded) return;
+    if (!isSignedIn || !userId) {
+      setAuthTokenProvider(null);
+      setMe(null);
+      return;
+    }
+    setAuthTokenProvider(getTokenStable);
+    let active = true;
+    setLoadingProfile(true);
+    api
+      .getMe()
+      .then((res) => {
+        if (!active) return;
+        setMe(res);
+        if (res.profile) {
+          applyTheme(res.profile.preferences.theme);
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingProfile(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isLoaded, isSignedIn, userId, getTokenStable]);
+
+  if (!isLoaded) {
+    return (
+      <div className="flex h-full items-center justify-center bg-background">
+        <Spinner />
+      </div>
+    );
+  }
+
+  return (
+    <>
+      <Show when="signed-out">
+        <LoginRequiredModal mode="clerk" allowLocalDevLogin={false} />
+      </Show>
+      <Show when="signed-in">
+        {loadingProfile || !me?.authenticated || !me.profile || !userId ? (
+          <div className="flex h-full items-center justify-center bg-background">
+            <Spinner />
+          </div>
+        ) : (
+          <SyncProvider
+            userId={userId}
+            workersAiModel={me.workersAiModel ?? props.workersAiModel}
+            getAuthToken={getTokenStable}
+          >
+            <StarlingWorkspace
+              initialProfile={me.profile}
+              authMode="clerk"
+              workersAiModel={me.workersAiModel ?? props.workersAiModel}
+              missingGitHubScopes={me.missingGitHubScopes}
+              githubAuthError={me.githubAuthError}
+              emulatorMode={props.emulatorMode}
+              renderAccountControl={() => <UserButton />}
+              onSignOut={async () => {
+                setAuthTokenProvider(null);
+                await clerk.signOut();
+              }}
+            />
+          </SyncProvider>
+        )}
+      </Show>
+    </>
+  );
+}
+
+function LocalDevAuthShell(props: {
+  readonly initialMe: MeResponse | null;
+  readonly onMeChange: (next: MeResponse | null) => void;
+}) {
+  const [signingIn, setSigningIn] = useState(false);
+
+  const handleLocalLogin = async () => {
+    setSigningIn(true);
+    try {
+      await api.loginLocal("developer", "Local Developer");
+      const res = await api.getMe();
+      props.onMeChange(res);
+      if (res.profile) {
+        applyTheme(res.profile.preferences.theme);
+      }
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  if (!props.initialMe?.authenticated || !props.initialMe.profile) {
+    return (
+      <LoginRequiredModal
+        mode={props.initialMe?.allowLocalDevLogin ? "local_dev" : "unconfigured"}
+        allowLocalDevLogin={Boolean(props.initialMe?.allowLocalDevLogin)}
+        onLocalLogin={() => void handleLocalLogin()}
+        signingIn={signingIn}
+      />
+    );
+  }
+
+  return (
+    <SyncProvider
+      userId={props.initialMe.profile.userId}
+      workersAiModel={props.initialMe.workersAiModel}
+    >
+      <StarlingWorkspace
+        initialProfile={props.initialMe.profile}
+        authMode="local_dev"
+        workersAiModel={props.initialMe.workersAiModel}
+        missingGitHubScopes={props.initialMe.missingGitHubScopes}
+        githubAuthError={props.initialMe.githubAuthError}
+        emulatorMode={Boolean(props.initialMe.emulatorMode ?? props.initialMe.allowLocalDevLogin)}
+        onSignOut={async () => {
+          await api.logout();
+          props.onMeChange(
+            props.initialMe
+              ? { ...props.initialMe, authenticated: false, profile: undefined }
+              : null,
+          );
+        }}
+      />
+    </SyncProvider>
+  );
+}
+
+function StarlingWorkspace(props: {
+  readonly initialProfile: UserProfile;
+  readonly authMode: "clerk" | "local_dev" | "unconfigured";
+  readonly workersAiModel?: string;
+  readonly missingGitHubScopes?: readonly string[];
+  readonly githubAuthError?: string | null;
+  readonly emulatorMode: boolean;
+  readonly renderAccountControl?: () => React.ReactNode;
+  readonly onSignOut: () => Promise<void>;
+}) {
+  const syncClient = useSyncClient();
+  const isDesktopSidebars = useMediaQuery("(min-width: 768px)");
+
+  // ---- Pure Local-First Reactive SQLite Queries (Zero REST Domain Fetching!) ----
+  const profile =
+    useQuery(getProfile, EMPTY_PROFILE_PARAMS, props.initialProfile) ?? props.initialProfile;
+  const threads = useQuery(getThreads, EMPTY_THREADS_PARAMS, EMPTY_THREADS);
+
+  // ---- Pure Presentation UI State ----
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const userClearedSelectionRef = useRef(false);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
+    resolveThemeMode(props.initialProfile.preferences.theme),
+  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [settleRequestSeq, setSettleRequestSeq] = useState(0);
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
+  const [repoAuthError, setRepoAuthError] = useState<string | null>(props.githubAuthError ?? null);
 
-  // Resizable sidebars state
+  // Symmetric resizable left (Threads) & right (Resources) sidebars — both open by default on desktop, closed by default on mobile
   const [leftSidebarOpen, setLeftSidebarOpen] = useState<boolean>(() =>
     readStoredBool(LEFT_OPEN_STORAGE_KEY, true),
   );
   const [leftWidth, setLeftWidth] = useState<number>(() =>
     readStoredWidth(LEFT_STORAGE_KEY, LEFT_DEFAULT_WIDTH, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH),
   );
-  const [rightMaxWidth, setRightMaxWidth] = useState<number>(() => getRightMaxWidth());
-  const [rightWidth, setRightWidth] = useState<number>(() =>
-    readStoredWidth(RIGHT_STORAGE_KEY, RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, getRightMaxWidth()),
+  const [rightSidebarOpen, setRightSidebarOpen] = useState<boolean>(() =>
+    readStoredBool(RIGHT_OPEN_STORAGE_KEY, true),
   );
+  const [rightWidth, setRightWidth] = useState<number>(() =>
+    readStoredWidth(RIGHT_STORAGE_KEY, RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH),
+  );
+  const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
+  const [mobileResourcesOpen, setMobileResourcesOpen] = useState(false);
   const [activeDrag, setActiveDrag] = useState<"left" | "right" | null>(null);
   const dragOriginRef = useRef<{ side: "left" | "right"; startX: number; startWidth: number } | null>(
     null,
   );
 
-  const [resourcesOpen, setResourcesOpen] = useState<boolean>(() => {
-    const desktop =
-      typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : true;
-    return desktop ? readStoredBool(RIGHT_OPEN_STORAGE_KEY, true) : false;
-  });
-  const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
-  const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
-  const wsRef = useRef<WebSocket | null>(null);
+  // Active thread read straight from local SQLite WASM (<1ms, zero network request!)
+  const activeThread = useQuery(getThreadSnapshot, { threadId: selectedThreadId }, null);
 
-  const activeThread = selectedThreadId ? (threadCache[selectedThreadId] ?? null) : null;
+  // ---- Optimistic Local-First SQLite Mutations ----
+  const createThreadMut = useMutation(createThreadMutation);
+  const sendMessageMut = useMutation(sendMessageMutation);
+  const interruptMut = useMutation(interruptRunMutation);
+  const resolveApprovalMut = useMutation(resolveApprovalMutation);
+  const snoozeMut = useMutation(snoozeThreadMutation);
+  const unsnoozeMut = useMutation(unsnoozeThreadMutation);
+  const settleMut = useMutation(settleThreadMutation);
+  const reactivateMut = useMutation(reactivateThreadMutation);
+  const setRoleMut = useMutation(setResourceRoleMutation);
+  const removeResourceMut = useMutation(removeResourceMutation);
+  const updatePrefsMut = useMutation(updatePreferencesMutation);
+
+  const sending = createThreadMut.pending || sendMessageMut.pending || resolveApprovalMut.pending;
   const activeDraftKey = selectedThreadId ?? "__new__";
   const draft = drafts[activeDraftKey] ?? "";
 
-  // Persist sidebar widths & open state
+  // Auto-select first replicated thread on initial load unless user explicitly clicked New Thread
+  useEffect(() => {
+    if (selectedThreadId || userClearedSelectionRef.current) return;
+    const first =
+      threads.attention[0] ?? threads.working[0] ?? threads.snoozed[0] ?? threads.settled[0] ?? null;
+    if (first) setSelectedThreadId(first.id);
+  }, [selectedThreadId, threads]);
+
+  // Apply replicated theme preference automatically across tabs/devices
+  useEffect(() => {
+    setResolvedTheme(applyTheme(profile.preferences.theme));
+  }, [profile.preferences.theme]);
+
+  const refreshRepos = useCallback(async () => {
+    try {
+      const r = await api.listGitHubRepos();
+      setRepos(r.repos);
+      if (r.authError !== undefined) {
+        setRepoAuthError(r.authError);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    void refreshRepos();
+  }, [refreshRepos, profile.githubConnected]);
+
+  // Persist sidebar preferences
   useEffect(() => {
     try {
       localStorage.setItem(LEFT_STORAGE_KEY, String(leftWidth));
@@ -241,24 +597,11 @@ export function App() {
   }, [rightWidth]);
 
   useEffect(() => {
-    if (!isDesktopResources) return;
     try {
-      localStorage.setItem(RIGHT_OPEN_STORAGE_KEY, String(resourcesOpen));
+      localStorage.setItem(RIGHT_OPEN_STORAGE_KEY, String(rightSidebarOpen));
     } catch {}
-  }, [resourcesOpen, isDesktopResources]);
+  }, [rightSidebarOpen]);
 
-  // Smoothly clamp right sidebar max width on window resize
-  useEffect(() => {
-    const handleResize = () => {
-      const nextMax = getRightMaxWidth();
-      setRightMaxWidth(nextMax);
-      setRightWidth((prev) => clamp(prev, RIGHT_MIN_WIDTH, nextMax));
-    };
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
-  }, []);
-
-  // Pointer drag lifecycle for both split handles
   useEffect(() => {
     if (!activeDrag) return;
     const prevUserSelect = document.body.style.userSelect;
@@ -273,7 +616,7 @@ export function App() {
       if (origin.side === "left") {
         setLeftWidth(clamp(origin.startWidth + deltaX, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH));
       } else {
-        setRightWidth(clamp(origin.startWidth - deltaX, RIGHT_MIN_WIDTH, getRightMaxWidth()));
+        setRightWidth(clamp(origin.startWidth - deltaX, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH));
       }
     };
 
@@ -303,112 +646,42 @@ export function App() {
     setActiveDrag(side);
   };
 
-  const refreshThreads = useCallback(async () => {
-    const list = await api.listThreads();
-    setThreads(list);
-    return list;
-  }, []);
-
-  const refreshRepos = useCallback(async () => {
-    try {
-      const r = await api.listGitHubRepos();
-      setRepos(r.repos);
-    } catch {}
-  }, []);
-
-  const loadThread = useCallback(async (threadId: string) => {
-    const { thread } = await api.getThread(threadId);
-    setThreadCache((prev) => ({ ...prev, [thread.id]: thread }));
-    return thread;
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const res = await api.getMe();
-        if (!active) return;
-        setMe(res);
-        if (res.authenticated && res.profile) {
-          setResolvedTheme(applyTheme(res.profile.preferences.theme));
-          const list = await api.listThreads();
-          if (!active) return;
-          setThreads(list);
-          const first =
-            list.attention[0] ?? list.working[0] ?? list.snoozed[0] ?? list.settled[0] ?? null;
-          if (first) {
-            setSelectedThreadId(first.id);
-            const { thread } = await api.getThread(first.id);
-            if (active) setThreadCache((prev) => ({ ...prev, [thread.id]: thread }));
-          }
-          void api
-            .listGitHubRepos()
-            .then((r) => active && setRepos(r.repos))
-            .catch(() => {});
-        }
-      } finally {
-        if (active) setLoading(false);
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  // Live WebSocket subscription for the selected thread.
-  useEffect(() => {
-    if (!me?.authenticated || !selectedThreadId) return;
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(
-      `${proto}//${window.location.host}/api/threads/${encodeURIComponent(selectedThreadId)}/ws`,
-    );
-    wsRef.current = ws;
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(String(event.data)) as {
-          type: string;
-          payload?: ThreadSnapshot;
-        };
-        if (msg.type === "snapshot_updated" && msg.payload) {
-          const snap = msg.payload;
-          setThreadCache((prev) => ({ ...prev, [snap.id]: snap }));
-          void refreshThreads();
-        }
-      } catch {}
-    };
-    return () => {
-      ws.close();
-      if (wsRef.current === ws) wsRef.current = null;
-    };
-  }, [me?.authenticated, selectedThreadId, refreshThreads]);
-
-  const handleThemeChange = useCallback((theme: ThemeMode) => {
-    setResolvedTheme(applyTheme(theme));
-    void api
-      .updateSettings({ theme })
-      .then((r) => setMe((prev) => (prev ? { ...prev, profile: r.profile } : prev)))
-      .catch(() => {});
-  }, []);
+  const handleThemeChange = useCallback(
+    (theme: ThemeMode) => {
+      setResolvedTheme(applyTheme(theme));
+      void updatePrefsMut.mutate({ theme }).catch(() => {});
+    },
+    [updatePrefsMut],
+  );
 
   const handleToggleTheme = useCallback(() => {
-    const next: ThemeMode = resolvedTheme === "dark" ? "light" : "dark";
-    handleThemeChange(next);
+    handleThemeChange(resolvedTheme === "dark" ? "light" : "dark");
   }, [resolvedTheme, handleThemeChange]);
 
   const handleNewThread = useCallback(() => {
+    userClearedSelectionRef.current = true;
     setSelectedThreadId(null);
-    setSelectedResourceId(null);
-    if (!isDesktopResources) setResourcesOpen(false);
+    setMobileResourcesOpen(false);
     setMobileThreadsOpen(false);
-  }, [isDesktopResources]);
+  }, []);
 
   const handleToggleThreadsSidebar = useCallback(() => {
-    if (isDesktopThreads) {
+    if (isDesktopSidebars) {
       setLeftSidebarOpen((prev) => !prev);
     } else {
+      setMobileResourcesOpen(false);
       setMobileThreadsOpen((prev) => !prev);
     }
-  }, [isDesktopThreads]);
+  }, [isDesktopSidebars]);
+
+  const handleToggleResourcesSidebar = useCallback(() => {
+    if (isDesktopSidebars) {
+      setRightSidebarOpen((prev) => !prev);
+    } else {
+      setMobileThreadsOpen(false);
+      setMobileResourcesOpen((prev) => !prev);
+    }
+  }, [isDesktopSidebars]);
 
   const openCommandPalette = useCallback((initialQuery = "") => {
     setPaletteQuery(initialQuery);
@@ -417,7 +690,6 @@ export function App() {
 
   // Global keyboard-shortcut-first workspace bindings
   useEffect(() => {
-    if (!me?.authenticated) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod || e.altKey) return;
@@ -438,7 +710,7 @@ export function App() {
         handleToggleThreadsSidebar();
       } else if (e.key === "." && !e.shiftKey) {
         e.preventDefault();
-        setResourcesOpen((prev) => !prev);
+        handleToggleResourcesSidebar();
       } else if (key === "n" && e.shiftKey) {
         e.preventDefault();
         handleNewThread();
@@ -450,7 +722,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [me?.authenticated, selectedThreadId, handleToggleThreadsSidebar, handleNewThread]);
+  }, [handleToggleThreadsSidebar, handleToggleResourcesSidebar, handleNewThread]);
 
   const handleAddMentionPrefix = useCallback(
     (prefix: string) => {
@@ -459,17 +731,16 @@ export function App() {
         const spacer = current.length > 0 && !/\s$/.test(current) ? " " : "";
         return { ...prev, [activeDraftKey]: `${current}${spacer}${prefix}` };
       });
-      if (!isDesktopResources) setResourcesOpen(false);
+      setMobileResourcesOpen(false);
       setComposerFocusSeq((n) => n + 1);
     },
-    [activeDraftKey, isDesktopResources],
+    [activeDraftKey],
   );
 
   const handleSelectThread = (threadId: string) => {
+    userClearedSelectionRef.current = false;
     setSelectedThreadId(threadId);
-    setSelectedResourceId(null);
     setMobileThreadsOpen(false);
-    void loadThread(threadId);
   };
 
   const handleSendMessage = async (
@@ -478,130 +749,62 @@ export function App() {
   ) => {
     const text = (overrideText ?? draft).trim();
     if (!text) return;
-    setSending(true);
-    try {
-      const commandId = `cmd_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
-      if (!selectedThreadId) {
-        const { thread } = await api.createThread({
-          initialMessage: text,
-          commandId,
-        });
-        setThreadCache((prev) => ({ ...prev, [thread.id]: thread }));
-        setSelectedThreadId(thread.id);
-        if (!overrideText) setDrafts((prev) => ({ ...prev, __new__: "" }));
-        await refreshThreads();
-      } else {
-        const res = await api.sendMessage(selectedThreadId, {
-          commandId,
-          text,
-          mode,
-        });
-        setThreadCache((prev) => ({ ...prev, [res.snapshot.id]: res.snapshot }));
-        if (!overrideText) setDrafts((prev) => ({ ...prev, [selectedThreadId]: "" }));
-        await refreshThreads();
-      }
-    } finally {
-      setSending(false);
+
+    if (!selectedThreadId) {
+      const threadId = newClientId("thr");
+      const messageId = newClientId("msg");
+      const runId = newClientId("run");
+      userClearedSelectionRef.current = false;
+      setSelectedThreadId(threadId);
+      if (!overrideText) setDrafts((prev) => ({ ...prev, __new__: "" }));
+      await createThreadMut.mutate({
+        threadId,
+        initialMessage: text,
+        messageId,
+        runId,
+        effort: profile.preferences.defaultEffort,
+      });
+    } else {
+      const messageId = newClientId("msg");
+      const runId = newClientId("run");
+      const queuedId = newClientId("qcmd");
+      if (!overrideText) setDrafts((prev) => ({ ...prev, [selectedThreadId]: "" }));
+      await sendMessageMut.mutate({
+        threadId: selectedThreadId,
+        messageId,
+        runId,
+        queuedId,
+        text,
+        mode,
+      });
     }
   };
 
-  const handleThreadUpdate = (snapshot: ThreadSnapshot) => {
-    setThreadCache((prev) => ({ ...prev, [snapshot.id]: snapshot }));
-    void refreshThreads();
-  };
+  const handleFullSignOut = useCallback(() => {
+    void syncClient
+      .wipeAndDisconnect(true)
+      .then(() => props.onSignOut())
+      .then(() => {
+        setSettingsOpen(false);
+      });
+  }, [syncClient, props]);
 
-  const handleLocalLogin = async () => {
-    setLoading(true);
-    try {
-      await api.loginLocal("developer", "Local Developer");
-      const res = await api.getMe();
-      setMe(res);
-      if (res.profile) {
-        setResolvedTheme(applyTheme(res.profile.preferences.theme));
-      }
-      const list = await api.listThreads();
-      setThreads(list);
-      const first =
-        list.attention[0] ?? list.working[0] ?? list.snoozed[0] ?? list.settled[0] ?? null;
-      if (first) {
-        setSelectedThreadId(first.id);
-        const { thread } = await api.getThread(first.id);
-        setThreadCache((prev) => ({ ...prev, [thread.id]: thread }));
-      }
-      void refreshRepos();
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  if (loading) {
-    return (
-      <div className="flex h-full items-center justify-center bg-background">
-        <Spinner />
-      </div>
-    );
-  }
-
-  if (!me?.authenticated || !me.profile) {
-    return (
-      <div className="flex h-full items-center justify-center bg-background p-4">
-        <Card className="w-full max-w-sm border border-border">
-          <Card.Header className="space-y-1">
-            <div className="flex items-center gap-2">
-              <Sparkles className="size-5 text-accent" />
-              <Card.Title className="text-lg">Starling</Card.Title>
-            </div>
-            <Card.Description className="text-xs leading-relaxed">
-              Cloud-native, thread-first agent IDE. Threads are where work happens. Resources are
-              what work involves.
-            </Card.Description>
-          </Card.Header>
-          <Card.Content className="space-y-2.5">
-            {me?.githubOAuthConfigured && (
-              <a
-                href="/auth/github/start"
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-foreground px-4 py-2 text-sm font-medium text-background transition-opacity hover:opacity-90"
-              >
-                <GitBranch className="size-4" />
-                Continue with GitHub
-              </a>
-            )}
-            {me?.allowLocalDevLogin && (
-              <Button variant="primary" fullWidth onPress={() => void handleLocalLogin()}>
-                Continue in Localhost Dev Mode
-              </Button>
-            )}
-            {!me?.githubOAuthConfigured && !me?.allowLocalDevLogin && (
-              <p className="text-xs text-muted">
-                Configure <code>GITHUB_CLIENT_ID</code> and <code>GITHUB_CLIENT_SECRET</code> to
-                sign in.
-              </p>
-            )}
-          </Card.Content>
-        </Card>
-      </div>
-    );
-  }
-
-  const profile = me.profile;
-  const emulatorMode = Boolean(me.emulatorMode ?? me.allowLocalDevLogin);
+  const effectiveGitHubError = repoAuthError ?? props.githubAuthError ?? null;
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Minimal Global Top Bar (h-11) */}
+      {/* Minimal Global Top Bar (h-11): Bird logo left; Command Palette + Theme + Settings + UserButton right */}
       <header
         aria-label="Workspace"
         className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3 select-none"
       >
-        {/* Left: Starling brand mark (sidebar toggles live inside the center Thread header) */}
         <div className="flex min-w-0 items-center gap-1.5">
-          <Sparkles className="size-4 shrink-0 text-foreground" />
+          <Bird className="size-4 shrink-0 text-accent" />
           <span className="truncate text-[13px] font-semibold tracking-tight text-foreground">
             Starling
           </span>
         </div>
 
-        {/* Center/Right: Command Palette trigger pill + Theme toggle + Settings */}
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
@@ -651,12 +854,31 @@ export function App() {
             </Button>
             <Tooltip.Content>Settings (⌘,)</Tooltip.Content>
           </Tooltip>
+
+          {props.renderAccountControl && (
+            <div className="ml-0.5 flex items-center">{props.renderAccountControl()}</div>
+          )}
         </div>
       </header>
 
-      {/* Main 3-Pane IDE Surface */}
+      {/* Graceful notice if GitHub OAuth authorization was revoked, expired, or missing scopes */}
+      {(effectiveGitHubError || (props.missingGitHubScopes?.length ?? 0) > 0) && (
+        <div className="flex items-center justify-between gap-2 border-b border-warning/30 bg-warning-soft/30 px-3 py-1.5 text-xs text-foreground">
+          <div className="flex min-w-0 items-center gap-2">
+            <ShieldAlert className="size-3.5 shrink-0 text-warning" />
+            <span className="truncate">
+              {effectiveGitHubError ??
+                `GitHub authorization missing scope(s): ${props.missingGitHubScopes?.join(", ")}.`}
+            </span>
+          </div>
+          <Button size="sm" variant="secondary" onPress={handleFullSignOut} className="h-6 px-2 text-[11px]">
+            Re-authorize
+          </Button>
+        </div>
+      )}
+
+      {/* Main 3-Pane IDE Surface: Threads | Thread | Resources */}
       <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
-        {/* Transparent drag overlay prevents Preview iframe from swallowing pointer events while resizing */}
         {activeDrag !== null && (
           <div
             aria-hidden="true"
@@ -664,8 +886,8 @@ export function App() {
           />
         )}
 
-        {/* Pane 1: Threads (Desktop resizable column — mounted ONLY on >=768px) */}
-        {isDesktopThreads && leftSidebarOpen && (
+        {/* Pane 1: Threads (Desktop resizable column) */}
+        {isDesktopSidebars && leftSidebarOpen && (
           <>
             <div
               style={{ width: `${leftWidth}px` }}
@@ -695,12 +917,12 @@ export function App() {
           </>
         )}
 
-        {/* Mobile Threads Drawer — mounted ONLY on <768px */}
-        {!isDesktopThreads && (
+        {/* Mobile Threads Drawer */}
+        {!isDesktopSidebars && (
           <Drawer isOpen={mobileThreadsOpen} onOpenChange={setMobileThreadsOpen}>
             <Drawer.Backdrop>
-              <Drawer.Content placement="left" className="w-[85vw] max-w-80 p-0">
-                <Drawer.Dialog className="h-full p-0">
+              <Drawer.Content placement="left">
+                <Drawer.Dialog className="h-full w-[85vw] max-w-80 rounded-none p-0">
                   <ThreadsPane
                     threads={threads}
                     selectedThreadId={selectedThreadId}
@@ -714,7 +936,7 @@ export function App() {
           </Drawer>
         )}
 
-        {/* Pane 2: Selected Thread (Primary Conversation Surface) */}
+        {/* Pane 2: Selected Thread */}
         <ThreadPane
           thread={activeThread}
           draft={draft}
@@ -724,122 +946,114 @@ export function App() {
           onSendMessage={(mode) => void handleSendMessage(mode)}
           onInterrupt={() => {
             if (!selectedThreadId) return;
-            void api.interruptThread(selectedThreadId).then((r) => handleThreadUpdate(r.thread));
+            void interruptMut.mutate({ threadId: selectedThreadId });
           }}
           onResolveApproval={(approvalId, decision) => {
             if (!selectedThreadId) return;
-            void api
-              .resolveApproval(selectedThreadId, approvalId, decision)
-              .then((r) => handleThreadUpdate(r.thread));
+            void resolveApprovalMut.mutate({ threadId: selectedThreadId, approvalId, decision });
           }}
           onSnooze={(rule: SnoozeRuleInput) => {
             if (!selectedThreadId) return;
-            void api.snoozeThread(selectedThreadId, rule).then((r) => handleThreadUpdate(r.thread));
+            void snoozeMut.mutate({
+              threadId: selectedThreadId,
+              rule:
+                rule.kind === "until_time"
+                  ? { kind: "until_time", wakeAtMs: rule.wakeAtMs, reason: rule.reason }
+                  : {
+                      kind: "until_event",
+                      eventTypes: [...rule.eventTypes],
+                      resourceId: rule.resourceId,
+                      reason: rule.reason,
+                    },
+            });
           }}
           onUnsnooze={() => {
             if (!selectedThreadId) return;
-            void api.unsnoozeThread(selectedThreadId).then((r) => handleThreadUpdate(r.thread));
+            void unsnoozeMut.mutate({ threadId: selectedThreadId });
           }}
-          onSettle={(acked) => {
+          onSettle={(acknowledgedObligations) => {
             if (!selectedThreadId) return;
-            void api.settleThread(selectedThreadId, acked).then((r) => handleThreadUpdate(r.thread));
+            void settleMut.mutate({
+              threadId: selectedThreadId,
+              acknowledgedObligations: [...acknowledgedObligations],
+            });
           }}
           onReactivate={() => {
             if (!selectedThreadId) return;
-            void api.reactivateThread(selectedThreadId).then((r) => handleThreadUpdate(r.thread));
+            void reactivateMut.mutate({ threadId: selectedThreadId });
           }}
-          onOpenResource={(resourceId) => {
-            if (resourceId) {
-              setSelectedResourceId(resourceId);
-              setResourcesOpen(true);
-            } else {
-              setResourcesOpen((prev) => !prev);
-            }
-          }}
-          threadsPaneOpen={isDesktopThreads ? leftSidebarOpen : mobileThreadsOpen}
+          threadsPaneOpen={isDesktopSidebars ? leftSidebarOpen : mobileThreadsOpen}
           onToggleThreadsPane={handleToggleThreadsSidebar}
-          resourcesPaneOpen={resourcesOpen}
+          resourcesPaneOpen={isDesktopSidebars ? rightSidebarOpen : mobileResourcesOpen}
+          onToggleResourcesPane={handleToggleResourcesSidebar}
           settleRequestSeq={settleRequestSeq}
           composerFocusSeq={composerFocusSeq}
         />
 
-        {/* Pane 3: Resources & Viewer (Open by default on >=1024px, Drawer on <1024px) */}
-        {resourcesOpen && isDesktopResources && (
+        {/* Pane 3: Resources (Desktop resizable column — exact right-hand mirror of Threads sidebar) */}
+        {isDesktopSidebars && rightSidebarOpen && (
           <>
             <ResizeHandle
               label="Resize resources sidebar"
               side="right"
               value={rightWidth}
               min={RIGHT_MIN_WIDTH}
-              max={rightMaxWidth}
+              max={RIGHT_MAX_WIDTH}
               dragging={activeDrag === "right"}
               onPointerStart={(clientX) => startResize("right", clientX)}
               onAdjust={(delta) =>
-                setRightWidth((prev) => clamp(prev + delta, RIGHT_MIN_WIDTH, rightMaxWidth))
+                setRightWidth((prev) => clamp(prev + delta, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH))
               }
-              onReset={() =>
-                setRightWidth(clamp(RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, rightMaxWidth))
-              }
+              onReset={() => setRightWidth(RIGHT_DEFAULT_WIDTH)}
             />
             <div
-              style={{ width: `${clamp(rightWidth, RIGHT_MIN_WIDTH, rightMaxWidth)}px` }}
+              style={{ width: `${rightWidth}px` }}
               className="flex h-full shrink-0 overflow-hidden"
             >
               <ResourcesPane
                 thread={activeThread}
-                selectedResourceId={selectedResourceId}
-                onSelectResource={setSelectedResourceId}
-                onClose={() => setResourcesOpen(false)}
+                onClose={() => setRightSidebarOpen(false)}
                 onToggleRole={(resourceId: string, role: ResourceRole) => {
                   if (!activeThread) return;
-                  void api
-                    .setResourceRole(activeThread.id, resourceId, role)
-                    .then((r) => handleThreadUpdate(r.thread));
+                  void setRoleMut.mutate({ threadId: activeThread.id, resourceId, role });
+                }}
+                onRemoveResource={(resourceId: string) => {
+                  if (!activeThread) return;
+                  void removeResourceMut.mutate({ threadId: activeThread.id, resourceId });
                 }}
                 onSendIntent={(text) => {
                   void handleSendMessage("send", text);
                 }}
                 onAddMentionPrefix={handleAddMentionPrefix}
-                onRefreshThread={() => {
-                  if (!activeThread) return;
-                  void loadThread(activeThread.id);
-                  void refreshThreads();
-                }}
-                emulatorMode={emulatorMode}
-                isResizing={activeDrag !== null}
+                emulatorMode={props.emulatorMode}
               />
             </div>
           </>
         )}
 
-        {!isDesktopResources && (
-          <Drawer isOpen={resourcesOpen} onOpenChange={setResourcesOpen}>
+        {/* Mobile Resources Drawer (exact right-hand mirror of Mobile Threads Drawer) */}
+        {!isDesktopSidebars && (
+          <Drawer isOpen={mobileResourcesOpen} onOpenChange={setMobileResourcesOpen}>
             <Drawer.Backdrop>
-              <Drawer.Content placement="right" className="w-[95vw] max-w-lg p-0">
-                <Drawer.Dialog className="h-full p-0">
+              <Drawer.Content placement="right">
+                <Drawer.Dialog className="h-full w-[85vw] max-w-80 rounded-none p-0">
                   <ResourcesPane
                     thread={activeThread}
-                    selectedResourceId={selectedResourceId}
-                    onSelectResource={setSelectedResourceId}
-                    onClose={() => setResourcesOpen(false)}
+                    onClose={() => setMobileResourcesOpen(false)}
                     onToggleRole={(resourceId: string, role: ResourceRole) => {
                       if (!activeThread) return;
-                      void api
-                        .setResourceRole(activeThread.id, resourceId, role)
-                        .then((r) => handleThreadUpdate(r.thread));
+                      void setRoleMut.mutate({ threadId: activeThread.id, resourceId, role });
+                    }}
+                    onRemoveResource={(resourceId: string) => {
+                      if (!activeThread) return;
+                      void removeResourceMut.mutate({ threadId: activeThread.id, resourceId });
                     }}
                     onSendIntent={(text) => {
-                      setResourcesOpen(false);
+                      setMobileResourcesOpen(false);
                       void handleSendMessage("send", text);
                     }}
                     onAddMentionPrefix={handleAddMentionPrefix}
-                    onRefreshThread={() => {
-                      if (!activeThread) return;
-                      void loadThread(activeThread.id);
-                      void refreshThreads();
-                    }}
-                    emulatorMode={emulatorMode}
-                    isResizing={false}
+                    emulatorMode={props.emulatorMode}
                   />
                 </Drawer.Dialog>
               </Drawer.Content>
@@ -859,23 +1073,28 @@ export function App() {
         resolvedTheme={resolvedTheme}
         onSelectThread={handleSelectThread}
         onCreateThread={handleNewThread}
-        onOpenResource={(resourceId) => {
-          setSelectedResourceId(resourceId);
-          setResourcesOpen(true);
-        }}
         onToggleThreadsSidebar={handleToggleThreadsSidebar}
-        onToggleResourcesPane={() => {
-          setResourcesOpen((prev) => !prev);
-        }}
+        onToggleResourcesPane={handleToggleResourcesSidebar}
         onToggleTheme={handleToggleTheme}
         onOpenSettings={() => setSettingsOpen(true)}
         onSnooze={(rule) => {
           if (!selectedThreadId) return;
-          void api.snoozeThread(selectedThreadId, rule).then((r) => handleThreadUpdate(r.thread));
+          void snoozeMut.mutate({
+            threadId: selectedThreadId,
+            rule:
+              rule.kind === "until_time"
+                ? { kind: "until_time", wakeAtMs: rule.wakeAtMs, reason: rule.reason }
+                : {
+                    kind: "until_event",
+                    eventTypes: [...rule.eventTypes],
+                    resourceId: rule.resourceId,
+                    reason: rule.reason,
+                  },
+          });
         }}
         onUnsnooze={() => {
           if (!selectedThreadId) return;
-          void api.unsnoozeThread(selectedThreadId).then((r) => handleThreadUpdate(r.thread));
+          void unsnoozeMut.mutate({ threadId: selectedThreadId });
         }}
         onSettle={() => {
           if (!selectedThreadId) return;
@@ -883,7 +1102,7 @@ export function App() {
         }}
         onReactivate={() => {
           if (!selectedThreadId) return;
-          void api.reactivateThread(selectedThreadId).then((r) => handleThreadUpdate(r.thread));
+          void reactivateMut.mutate({ threadId: selectedThreadId });
         }}
         onSendIntent={(text) => {
           void handleSendMessage("send", text);
@@ -895,20 +1114,23 @@ export function App() {
         isOpen={settingsOpen}
         onOpenChange={setSettingsOpen}
         profile={profile}
-        openaiSiwc={me.openaiSiwc}
-        githubOAuthConfigured={me.githubOAuthConfigured}
-        emulatorMode={emulatorMode}
-        onProfileUpdated={(updated) =>
-          setMe((prev) => (prev ? { ...prev, profile: updated } : prev))
-        }
-        onGitHubConnected={() => void refreshRepos()}
-        onThemeChange={handleThemeChange}
-        onLogout={() => {
-          void api.logout().then(() => {
-            setSettingsOpen(false);
-            setMe((prev) => (prev ? { ...prev, authenticated: false, profile: undefined } : prev));
+        authMode={props.authMode}
+        workersAiModel={props.workersAiModel}
+        missingGitHubScopes={props.missingGitHubScopes}
+        githubAuthError={effectiveGitHubError}
+        onUpdatePreferences={async (patch: Partial<UserPreferences>) => {
+          await updatePrefsMut.mutate({
+            ...patch,
+            issueAutomationRepos: patch.issueAutomationRepos
+              ? [...patch.issueAutomationRepos]
+              : undefined,
+            issueAutomationTrustedActors: patch.issueAutomationTrustedActors
+              ? [...patch.issueAutomationTrustedActors]
+              : undefined,
           });
         }}
+        onThemeChange={handleThemeChange}
+        onLogout={handleFullSignOut}
       />
     </div>
   );

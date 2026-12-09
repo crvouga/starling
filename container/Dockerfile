@@ -1,12 +1,13 @@
 # syntax=docker/dockerfile:1.7
 # Starling Sandbox 1.0 — Single versioned Cloudflare Containers image.
 # Built by Wrangler (`wrangler.jsonc`) with build_context "." and dockerfile "./container/Dockerfile".
+# Privileged AI orchestration runs in Cloudflare Workers AI outside this untrusted sandbox.
 
 FROM node:24-trixie-slim
 
 LABEL org.opencontainers.image.title="starling-sandbox" \
       org.opencontainers.image.version="1.0.3" \
-      org.opencontainers.image.description="Starling cloud IDE disposable sandbox with Cloudflare Sandbox shim, Codex app-server, and Mockingbird fleet emulators"
+      org.opencontainers.image.description="Starling cloud IDE disposable sandbox with Cloudflare Sandbox shim and Mockingbird fleet emulators"
 
 # Cloudflare Sandbox 1.0 runtime shim
 COPY --from=docker.io/cloudflare/sandbox:1.0.3 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
@@ -22,10 +23,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
   && rm -rf /var/lib/apt/lists/*
 
-# Global CLI tooling: pnpm + OpenAI Codex CLI (app-server)
-RUN npm install -g --no-audit --no-fund \
-    pnpm \
-    @openai/codex
+# Package manager tooling
+RUN npm install -g --no-audit --no-fund pnpm
 
 # Pre-installed Mockingbird fleet + verified service emulators in a dedicated root
 # so `mockingbird-fleet serve --project-root /opt/starling/mockingbird` can resolve
@@ -51,7 +50,6 @@ RUN chmod 0755 /usr/local/bin/sandbox-supervisor.mjs && \
 ENV STARLING_SANDBOX_IMAGE_VERSION="1.0.3" \
     STARLING_MOCKINGBIRD_ROOT="/opt/starling/mockingbird" \
     STARLING_STATE_DIR="/var/run/starling" \
-    CODEX_HOME="/var/run/starling/codex" \
     NO_UPDATE_NOTIFIER="1" \
     npm_config_update_notifier="false"
 

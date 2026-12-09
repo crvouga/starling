@@ -1,11 +1,23 @@
-import {
-  canonicalResourceId,
-  defaultInspectionForType,
-  type ResourceAssociation,
-} from "./resources.ts";
+import { DEFAULT_WORKERS_AI_MODEL } from "./ai-config.ts";
+import { canonicalResourceId, type ResourceAssociation } from "./resources.ts";
 import type { ReasoningEffort } from "./types.ts";
 
-export type MentionKind = "agent" | "effort" | "repo" | "pr" | "issue" | "file" | "service";
+/**
+ * Typed `@` chat directives:
+ * - Execution parameters (NOT stateful resources): `@model:`, `@effort:`
+ * - Stateful resources (associated in the `resources` table & Resources pane):
+ *   `@repo:`, `@pr:`, `@issue:`, `@file:`, `@emulator:`, `@service:`, `@url:`
+ */
+export type MentionKind =
+  | "model"
+  | "effort"
+  | "repo"
+  | "pr"
+  | "issue"
+  | "file"
+  | "emulator"
+  | "service"
+  | "url";
 
 export interface ParsedMention {
   readonly raw: string;
@@ -15,7 +27,6 @@ export interface ParsedMention {
 
 export interface ParsedMessageDirectives {
   readonly mentions: readonly ParsedMention[];
-  readonly agentId?: string;
   readonly model?: string;
   readonly effort?: ReasoningEffort;
   readonly repos: readonly { readonly owner: string; readonly repo: string }[];
@@ -30,21 +41,23 @@ export interface ParsedMessageDirectives {
     readonly number: number;
   }[];
   readonly files: readonly string[];
-  readonly services: readonly string[];
+  readonly emulators: readonly string[];
+  readonly urls: readonly string[];
 }
 
 const VALID_EFFORTS = new Set<ReasoningEffort>(["low", "medium", "high", "xhigh"]);
 
-const AGENT_MODEL_ALIASES: Record<string, string> = {
-  codex: "gpt-5.3-codex",
-  "codex-spark": "gpt-5.3-codex-spark",
-  "gpt-5.3-codex": "gpt-5.3-codex",
-  "gpt-5.3-codex-spark": "gpt-5.3-codex-spark",
-  "gpt-5.2-codex": "gpt-5.2-codex",
+const WORKERS_AI_MODEL_ALIASES: Record<string, string> = {
+  default: DEFAULT_WORKERS_AI_MODEL,
+  "deepseek-v4-flash": "@cf/deepseek-ai/deepseek-v4-flash-0731",
+  "glm-5.3-flash": "@cf/zai-org/glm-5.3-flash",
+  "kimi-k2.7-code": "@cf/moonshotai/kimi-k2.7-code",
+  "gpt-oss-120b": "@cf/openai/gpt-oss-120b",
+  "qwen3-30b": "@cf/qwen/qwen3-30b-a3b-fp8",
 };
 
 const MENTION_REGEX =
-  /(?:^|[\s(])@(agent|effort|repo|pr|issue|file|service):([A-Za-z0-9._/#-]+)/g;
+  /(?:^|[\s(])@(model|effort|repo|pr|issue|file|emulator|service|url):([^\s)]+)/g;
 
 /**
  * Strips typed `@kind:value` directives to derive clean, readable titles from messages
@@ -52,20 +65,24 @@ const MENTION_REGEX =
  */
 export function stripMessageMentions(text: string): string {
   return text
-    .replace(/(?:^|[\s(])@(?:agent|effort|repo|pr|issue|file|service):[A-Za-z0-9._/#-]+/g, " ")
+    .replace(
+      /(?:^|[\s(])@(?:model|effort|repo|pr|issue|file|emulator|service|url):[^\s)]+/g,
+      " ",
+    )
     .replace(/\s+/g, " ")
     .trim();
 }
 
 /**
- * Pure deterministic parser for typed `@` resource references in chat messages:
- * - `@agent:codex`, `@agent:gpt-5.3-codex-spark`
- * - `@effort:low|medium|high|xhigh`
- * - `@repo:owner/name`
- * - `@pr:owner/name#12`
- * - `@issue:owner/name#7`
- * - `@file:path/to/file.ts`
- * - `@service:postgres|stripe|aws|resend|redis`
+ * Pure deterministic parser for typed `@` directives in chat messages:
+ * - `@model:deepseek-v4-flash` (execution parameter — like `@effort`, not a stateful resource)
+ * - `@effort:low|medium|high|xhigh` (execution parameter)
+ * - `@repo:owner/name` (stateful repository resource)
+ * - `@pr:owner/name#12` (stateful PR resource)
+ * - `@issue:owner/name#7` (stateful issue resource)
+ * - `@file:path/to/file.ts` (stateful file resource)
+ * - `@emulator:postgres` / `@service:postgres` (emulated service reference)
+ * - `@url:https://...` (external URL resource)
  */
 export function parseMessageMentions(text: string): ParsedMessageDirectives {
   const mentions: ParsedMention[] = [];
@@ -73,9 +90,9 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
   const pullRequests: { owner: string; repo: string; number: number }[] = [];
   const issues: { owner: string; repo: string; number: number }[] = [];
   const files: string[] = [];
-  const services: string[] = [];
+  const emulators: string[] = [];
+  const urls: string[] = [];
 
-  let agentId: string | undefined;
   let model: string | undefined;
   let effort: ReasoningEffort | undefined;
 
@@ -89,10 +106,9 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
     mentions.push({ raw, kind, value: rawValue });
 
     switch (kind) {
-      case "agent": {
+      case "model": {
         const lower = rawValue.toLowerCase();
-        agentId = lower;
-        model = AGENT_MODEL_ALIASES[lower] ?? rawValue;
+        model = WORKERS_AI_MODEL_ALIASES[lower] ?? rawValue;
         break;
       }
       case "effort": {
@@ -135,9 +151,16 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
         if (!files.includes(rawValue)) files.push(rawValue);
         break;
       }
+      case "emulator":
       case "service": {
         const lower = rawValue.toLowerCase();
-        if (!services.includes(lower)) services.push(lower);
+        if (!emulators.includes(lower)) emulators.push(lower);
+        break;
+      }
+      case "url": {
+        if (/^https?:\/\//i.test(rawValue) && !urls.includes(rawValue)) {
+          urls.push(rawValue);
+        }
         break;
       }
     }
@@ -145,69 +168,40 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
 
   return {
     mentions,
-    agentId,
     model,
     effort,
     repos,
     pullRequests,
     issues,
     files,
-    services,
+    emulators,
+    urls,
   };
 }
 
 /**
- * Turns parsed `@agent:`, `@effort:`, `@repo:`, `@file:` directives into typed
- * ResourceAssociation entries so agents and files live uniformly alongside all
- * other thread resources.
+ * Turns ONLY stateful `@` references (`@repo:`, `@file:`, `@url:`) into ResourceAssociations.
+ * `@model:` and `@effort:` are execution parameters and NEVER create stateful resources.
  */
 export function buildResourcesFromMentions(params: {
   parsed: ParsedMessageDirectives;
-  activeModel: string;
-  activeEffort: ReasoningEffort;
   nowMs: number;
 }): ResourceAssociation[] {
   const resources: ResourceAssociation[] = [];
   const { parsed, nowMs } = params;
-
-  if (parsed.agentId || parsed.effort) {
-    const model = parsed.model ?? params.activeModel;
-    const effort = parsed.effort ?? params.activeEffort;
-    resources.push({
-      id: canonicalResourceId({
-        type: "agent_session",
-        provider: "codex",
-        sessionId: model,
-      }),
-      type: "agent_session",
-      displayName: `Codex (${model})`,
-      subtitle: `Agent · effort: ${effort}`,
-      state: `effort:${effort}`,
-      resolution: "resolved",
-      role: "informational",
-      source: "user",
-      availableActions: [{ kind: "inspect", label: "Open Agent logs" }],
-      inspection: defaultInspectionForType("agent_session"),
-      metadata: {},
-      lastSyncedAtMs: nowMs,
-      staleAfterMs: null,
-      version: nowMs,
-    });
-  }
 
   for (const repo of parsed.repos) {
     resources.push({
       id: canonicalResourceId({ type: "github_repo", owner: repo.owner, repo: repo.repo }),
       type: "github_repo",
       displayName: `${repo.owner}/${repo.repo}`,
-      subtitle: "Repository",
+      subtitle: "GitHub Repository",
       state: "linked",
       resolution: "resolved",
       role: "informational",
       source: "user",
       url: `https://github.com/${repo.owner}/${repo.repo}`,
-      availableActions: [{ kind: "inspect", label: "Inspect changes" }],
-      inspection: defaultInspectionForType("github_repo"),
+      availableActions: [{ kind: "open_external", label: "Open on GitHub" }],
       metadata: { owner: repo.owner, repo: repo.repo },
       lastSyncedAtMs: nowMs,
       staleAfterMs: null,
@@ -226,9 +220,31 @@ export function buildResourcesFromMentions(params: {
       resolution: "resolved",
       role: "informational",
       source: "user",
-      availableActions: [{ kind: "inspect", label: "Inspect file" }],
-      inspection: defaultInspectionForType("artifact"),
+      availableActions: [{ kind: "open_external", label: "Open file in new tab" }],
       metadata: { artifactKey: normalized },
+      lastSyncedAtMs: nowMs,
+      staleAfterMs: null,
+      version: nowMs,
+    });
+  }
+
+  for (const url of parsed.urls) {
+    let host = url;
+    try {
+      host = new URL(url).host;
+    } catch {}
+    resources.push({
+      id: canonicalResourceId({ type: "url", url }),
+      type: "url",
+      displayName: host,
+      subtitle: url,
+      state: "linked",
+      resolution: "resolved",
+      role: "informational",
+      source: "user",
+      url,
+      availableActions: [{ kind: "open_external", label: "Open URL" }],
+      metadata: {},
       lastSyncedAtMs: nowMs,
       staleAfterMs: null,
       version: nowMs,

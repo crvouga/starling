@@ -18,7 +18,6 @@ import {
 } from "../src/domain/lifecycle.ts";
 import {
   canonicalResourceId,
-  defaultInspectionForType,
   deriveCheckResolution,
   deriveIssueResolution,
   derivePullRequestResolution,
@@ -44,7 +43,6 @@ function makeResource(overrides: Partial<ResourceAssociation> & { id: string }):
     role: overrides.role ?? "blocking",
     source: overrides.source ?? "webhook",
     availableActions: overrides.availableActions ?? [],
-    inspection: overrides.inspection ?? defaultInspectionForType(type),
     metadata: overrides.metadata ?? {},
     lastSyncedAtMs: overrides.lastSyncedAtMs ?? BASE_TIME,
     staleAfterMs: overrides.staleAfterMs !== undefined ? overrides.staleAfterMs : 30 * 60 * 1_000,
