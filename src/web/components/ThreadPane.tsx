@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
-  Avatar,
   Button,
   Card,
   Checkbox,
@@ -18,13 +17,11 @@ import {
 import {
   AlertTriangle,
   ArrowUp,
-  Bird,
   CheckCheck,
   CircleDot,
   Clock,
   Cpu,
   ExternalLink,
-  FileCode2,
   FileText,
   FolderGit2,
   GitPullRequest,
@@ -36,7 +33,6 @@ import {
   RotateCcw,
   Send,
   Server,
-  Sparkles,
   Square,
   Terminal,
   Zap,
@@ -82,65 +78,6 @@ interface MentionSuggestion {
   readonly label: string;
   readonly detail: string;
 }
-
-interface StarterCardSpec {
-  readonly id: string;
-  readonly title: string;
-  readonly description: string;
-  readonly tag: string;
-  readonly tagTone: "accent" | "default" | "success";
-  readonly prompt: string;
-  readonly icon: "checkout" | "pr" | "file" | "emulator";
-}
-
-const STARTER_CARDS: readonly StarterCardSpec[] = [
-  {
-    id: "verify-checkout",
-    title: "Verify checkout end-to-end",
-    description: "Run the Lark Goods demo against Postgres, S3, Stripe, and email emulator.",
-    tag: "@effort:high",
-    tagTone: "accent",
-    prompt:
-      "@model:deepseek-v4-flash @effort:high Run the Lark Goods demo and verify checkout against the Postgres, S3, Stripe, and email emulator",
-    icon: "checkout",
-  },
-  {
-    id: "review-prs",
-    title: "Review open pull requests",
-    description: "Inspect open PRs across connected repos and diagnose any failing CI checks.",
-    tag: "@repo:",
-    tagTone: "default",
-    prompt: "Review open PRs and check CI failures across my repositories",
-    icon: "pr",
-  },
-  {
-    id: "fix-tax",
-    title: "Fix checkout tax rounding",
-    description: "Patch multi-item rounding logic in commerce-demo and open a verified PR.",
-    tag: "@file:",
-    tagTone: "default",
-    prompt: "@file:examples/commerce-demo/src/app.ts Fix checkout tax calculation and open a PR",
-    icon: "file",
-  },
-  {
-    id: "add-emulator",
-    title: "Add an emulated service",
-    description: "Configure a new local/cloud emulator exposing a stable URL for app code.",
-    tag: "@emulator:",
-    tagTone: "success",
-    prompt:
-      "@emulator:redis Add a Redis cache emulator with a stable URL, integrate it into the app, and verify with tests",
-    icon: "emulator",
-  },
-];
-
-const QUICK_MENTION_HINTS: readonly { readonly token: string; readonly kind: MentionKind }[] = [
-  { token: "@model:deepseek-v4-flash", kind: "model" },
-  { token: "@effort:high", kind: "effort" },
-  { token: "@repo:", kind: "repo" },
-  { token: "@file:", kind: "file" },
-  { token: "@emulator:", kind: "emulator" },
-];
 
 const STATIC_FILE_SUGGESTIONS: readonly string[] = [
   "examples/commerce-demo/src/app.ts",
@@ -283,16 +220,6 @@ export function ThreadPane(props: ThreadPaneProps) {
         ta.setSelectionRange(nextPos, nextPos);
       }
     });
-  };
-
-  const insertQuickMention = (token: string) => {
-    const current = props.draft;
-    const spacer = current.length > 0 && !/\s$/.test(current) ? " " : "";
-    const trailing = token.endsWith(":") ? "" : " ";
-    const next = `${current}${spacer}${token}${trailing}`;
-    props.onDraftChange(next);
-    setMentionDismissed(false);
-    focusComposerAtEnd(next);
   };
 
   const handleOpenSettle = () => {
@@ -446,82 +373,10 @@ export function ThreadPane(props: ThreadPaneProps) {
         <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
-              <EmptyState className="w-full max-w-2xl items-center text-center">
-                <Avatar size="lg" color="accent" variant="soft" className="mb-3 size-11">
-                  <Avatar.Fallback>
-                    <Bird className="size-5 text-accent" />
-                  </Avatar.Fallback>
-                </Avatar>
-
-                <h2 className="text-lg font-semibold tracking-tight text-foreground">
-                  What are we building?
+              <EmptyState className="items-center text-center">
+                <h2 className="text-xl font-medium tracking-tight text-foreground">
+                  What are we working on?
                 </h2>
-                <p className="mt-1 max-w-md text-xs leading-relaxed text-muted">
-                  Describe a task and Starling will discover repositories, start emulators, verify
-                  changes, and open pull requests.
-                </p>
-
-                {/* Hyper-polished 2x2 HeroUI Card starter grid */}
-                <div className="mt-6 grid w-full grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
-                  {STARTER_CARDS.map((starter) => (
-                    <Card
-                      key={starter.id}
-                      variant="secondary"
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => {
-                        props.onDraftChange(starter.prompt);
-                        focusComposerAtEnd(starter.prompt);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          props.onDraftChange(starter.prompt);
-                          focusComposerAtEnd(starter.prompt);
-                        }
-                      }}
-                      className="group cursor-pointer border border-border/70 transition-all hover:border-accent/50 hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-                    >
-                      <Card.Header className="flex flex-row items-center justify-between gap-2 pb-1">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <StarterCardIcon icon={starter.icon} />
-                          <Card.Title className="truncate text-xs font-semibold text-foreground">
-                            {starter.title}
-                          </Card.Title>
-                        </div>
-                        <Chip
-                          size="sm"
-                          variant="soft"
-                          color={starter.tagTone}
-                          className="h-5 shrink-0 px-1.5 font-mono text-[10px]"
-                        >
-                          {starter.tag}
-                        </Chip>
-                      </Card.Header>
-                      <Card.Content className="pt-0">
-                        <Card.Description className="line-clamp-2 text-[11px] leading-relaxed text-muted">
-                          {starter.description}
-                        </Card.Description>
-                      </Card.Content>
-                    </Card>
-                  ))}
-                </div>
-
-                {/* Quick-insert HeroUI Chip mention directives */}
-                <div className="mt-5 flex flex-wrap items-center justify-center gap-1.5">
-                  {QUICK_MENTION_HINTS.map((hint) => (
-                    <Button
-                      key={hint.token}
-                      size="sm"
-                      variant="ghost"
-                      onPress={() => insertQuickMention(hint.token)}
-                      className="h-6 rounded-full border border-border/60 px-2 font-mono text-[11px] font-normal text-muted hover:border-border hover:text-foreground inline-flex items-center gap-1"
-                    >
-                      <MentionKindIcon kind={hint.kind} />
-                      <span>{hint.token}</span>
-                    </Button>
-                  ))}
-                </div>
               </EmptyState>
             </div>
           ) : (
@@ -904,19 +759,6 @@ export function ThreadPane(props: ThreadPaneProps) {
       </Modal>
     </main>
   );
-}
-
-function StarterCardIcon({ icon }: { icon: StarterCardSpec["icon"] }) {
-  switch (icon) {
-    case "checkout":
-      return <Sparkles className="size-3.5 shrink-0 text-accent" />;
-    case "pr":
-      return <GitPullRequest className="size-3.5 shrink-0 text-accent" />;
-    case "file":
-      return <FileCode2 className="size-3.5 shrink-0 text-muted" />;
-    case "emulator":
-      return <Server className="size-3.5 shrink-0 text-success" />;
-  }
 }
 
 function MentionKindIcon({ kind }: { kind: MentionKind }) {

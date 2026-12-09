@@ -318,6 +318,8 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     }
     await threadsAside.getByRole("button", { name: "New thread" }).click();
     await expect(mainPane.locator("h1")).toHaveText("New thread");
+    await expect(mainPane.getByRole("heading", { name: "What are we working on?" })).toBeVisible();
+    await expect(mainPane).not.toContainText(/What are we building|Starling will discover/i);
 
     const promptText = "@model:deepseek-v4-flash @effort:high Check checkout";
     await composer.fill(promptText);
