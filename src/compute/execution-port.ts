@@ -356,6 +356,7 @@ export function createExecutionPort(raw: RawExecutionPort, opts: ExecutionPortOp
     if (!manifestKey.startsWith(tenantPrefix)) {
       throw new CheckpointFormatError("Checkpoint manifest key is outside the caller's tenant");
     }
+    let r2Reads = 1;
     const object = await ctx.store.get(manifestKey);
     if (!object) throw new CheckpointFormatError("Checkpoint manifest not found");
     const manifest = validateManifest(await object.text());
@@ -365,6 +366,7 @@ export function createExecutionPort(raw: RawExecutionPort, opts: ExecutionPortOp
     for (const layer of manifest.layers) {
       const paths = manifest.files.filter((f) => f.layer === layer.sha256).map((f) => f.path);
       if (paths.length === 0) continue;
+      r2Reads += 1;
       const bytes = await fetchBlob(ctx.store, ctx.userId, layer);
       const listPath = `${transferDir}/extract.list`;
       const layerPath = `${transferDir}/extract.tgz`;
@@ -385,9 +387,11 @@ export function createExecutionPort(raw: RawExecutionPort, opts: ExecutionPortOp
     }
     await clean(`${stateDir}/index-cache.json`);
 
-    const mockingbirdRestored = manifest.mockingbird
-      ? await restoreMockingbird(await fetchBlob(ctx.store, ctx.userId, manifest.mockingbird))
-      : false;
+    let mockingbirdRestored = false;
+    if (manifest.mockingbird) {
+      r2Reads += 1;
+      mockingbirdRestored = await restoreMockingbird(await fetchBlob(ctx.store, ctx.userId, manifest.mockingbird));
+    }
 
     let processesRestarted = 0;
     for (const spec of manifest.processes) {
@@ -407,6 +411,7 @@ export function createExecutionPort(raw: RawExecutionPort, opts: ExecutionPortOp
       processesRestarted,
       mockingbirdRestored,
       needsDependencyInstall: await needsDependencyInstall(manifest),
+      r2Reads,
     };
   }
 

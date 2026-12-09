@@ -36,6 +36,7 @@ export interface StarlingWorkerEnv {
   DEFAULT_INACTIVITY_TIMEOUT_MS?: string;
   DEFAULT_MAX_CONCURRENT_SANDBOXES?: string;
   DEFAULT_MONTHLY_BUDGET_USD?: string;
+  MAX_MONTHLY_BUDGET_USD?: string;
   MAX_AGENT_STEPS?: string;
   MAX_RUN_TOKENS?: string;
 

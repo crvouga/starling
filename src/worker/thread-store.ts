@@ -422,6 +422,9 @@ export class ThreadStore {
       } else {
         const runId = params.runId ?? `run_${params.mutationId}`;
         plan = { action: "started_run", runId, effort: parsed.effort, model: parsed.model };
+        if (parsed.model !== meta.model) {
+          this.#sql.exec("UPDATE thread_meta SET model = ? WHERE id = 1", parsed.model);
+        }
         this.#startRunRow(runId, meta.threadId, nowMs);
       }
     });

@@ -79,6 +79,22 @@ export interface QueuedCommand {
   readonly createdAtMs: number;
 }
 
+export interface ThreadUsageMetrics {
+  readonly agentRuns: number;
+  readonly agentSteps: number;
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly sandboxActiveSeconds: number;
+  readonly ownMachineSandboxSeconds: number;
+  readonly r2StorageBytes: number;
+  readonly r2Ops: number;
+  readonly aiUsd: number;
+  readonly sandboxUsd: number;
+  readonly r2Usd: number;
+  readonly totalUsd: number;
+}
+
 export interface ThreadSummary {
   readonly id: string;
   readonly parentThreadId?: string | null;
@@ -93,6 +109,9 @@ export interface ThreadSummary {
   readonly hasPendingApproval: boolean;
   readonly hasActiveAgent: boolean;
   readonly snoozedUntilMs?: number | null;
+  readonly model?: string;
+  readonly sandboxId?: string | null;
+  readonly usage: ThreadUsageMetrics;
 }
 
 export interface ThreadSnapshot {
@@ -121,4 +140,5 @@ export interface ThreadSnapshot {
     readonly cachedInputTokens: number;
     readonly outputTokens: number;
   };
+  readonly usage: ThreadUsageMetrics;
 }

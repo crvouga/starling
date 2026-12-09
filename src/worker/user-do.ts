@@ -23,6 +23,8 @@ export class UserDO extends DurableObject<StarlingWorkerEnv> {
     super(ctx, env);
     const store = new UserStore(wrapCloudflareSql(ctx.storage.sql), {
       defaultModel: env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL,
+      defaultMonthlyBudgetUsd: parseBudgetEnv(env.DEFAULT_MONTHLY_BUDGET_USD),
+      maxMonthlyBudgetUsd: parseBudgetEnv(env.MAX_MONTHLY_BUDGET_USD),
       hooks: { onPatch: (patch) => this.#broadcast({ type: "patch", patch }) },
     });
     this.#rt = new UserRuntime({
@@ -119,4 +121,10 @@ export class UserDO extends DurableObject<StarlingWorkerEnv> {
       } catch {}
     }
   }
+}
+
+function parseBudgetEnv(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }

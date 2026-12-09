@@ -7,6 +7,7 @@ import {
   ChevronDown,
   CircleCheck,
   Eye,
+  Gauge,
   Keyboard,
   Layers,
   Maximize2,
@@ -145,6 +146,7 @@ const ACTION_ICONS: Readonly<Record<string, ReactNode>> = {
   "view.toggleResources": <Layers className={ICON} />,
   "view.zen": <Maximize2 className={ICON} />,
   "view.hints": <Pin className={ICON} />,
+  "app.usage": <Gauge className={ICON} />,
   "app.settings": <Settings className={ICON} />,
   "app.shortcuts": <Keyboard className={ICON} />,
 };
@@ -158,6 +160,7 @@ const ACTION_KEYWORDS: Readonly<Record<string, string>> = {
   "view.toggleThreads": "toggle sidebar threads left panel collapse expand",
   "view.toggleResources": "toggle resources right pane panel",
   "view.theme": "theme light dark appearance mode color",
+  "app.usage": "usage cost spend budget limit billing cloudflare workers ai sandbox tokens models r2",
   "app.settings": "settings preferences usage limits workers ai github",
   "app.shortcuts": "keyboard shortcuts keys help cheat sheet hotkeys",
   "view.hints": "hints keys overlay reveal pin",

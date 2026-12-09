@@ -1,13 +1,24 @@
 import { WORKERS_AI_RUN_LIMITS, DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import {
+  addModelUsage,
   addSandboxUsage,
   checkComputeQuota,
+  clampMonthlyBudgetUsd,
   CONTAINER_PROFILES,
   createEmptyUsageCounters,
+  DEFAULT_MONTHLY_BUDGET_USD,
+  deriveBudgetStatus,
   estimateMonthlyCost,
+  estimateR2UsageUsd,
   estimateRunReservationUsd,
   estimateSandboxSecondsUsd,
+  estimateThreadCostBreakdown,
+  estimateWorkersAiInferenceUsd,
+  MAX_MONTHLY_BUDGET_USD,
+  roundUsd,
+  type BudgetStatus,
   type CostBreakdown,
+  type ModelUsageCounters,
   type UsageCounters,
 } from "../domain/cost.ts";
 import {
@@ -39,6 +50,7 @@ import {
 import { repoFromResourceId } from "../domain/github-egress.ts";
 import { upsertResourceAssociation, type ResourceAssociation } from "../domain/resources.ts";
 import { redactSecrets } from "../domain/security.ts";
+import type { ThreadUsageMetrics } from "../domain/thread.ts";
 import {
   createRandomIdGenerator,
   DEFAULT_USER_PREFERENCES,
@@ -71,13 +83,52 @@ import type { SqlStoragePort } from "./storage.ts";
 
 export type { UserProfile };
 
+export interface ThreadUsageBreakdown {
+  readonly threadId: string;
+  readonly title: string;
+  readonly model: string;
+  readonly section: string;
+  readonly sandboxId: string | null;
+  readonly usage: ThreadUsageMetrics;
+}
+
+export interface SandboxUsageBreakdown {
+  readonly sandboxId: string;
+  readonly threadId: string;
+  readonly threadTitle: string;
+  readonly status: string;
+  readonly computeKind: "cloud" | "own_machine";
+  readonly cloudActiveSeconds: number;
+  readonly liveCloudSeconds: number;
+  readonly machineActiveSeconds: number;
+  readonly checkpointBytes: number;
+  readonly r2Ops: number;
+  readonly estimatedUsd: number;
+  readonly lastCheckpointAtMs: number | null;
+}
+
 export interface UserUsageReport {
   readonly counters: UsageCounters;
   readonly cost: CostBreakdown;
+  readonly models: readonly ModelUsageCounters[];
   readonly reservedUsd: number;
+  readonly committedUsd: number;
+  readonly remainingBudgetUsd: number;
+  readonly budgetUtilizationPct: number;
+  readonly budgetStatus: BudgetStatus;
   readonly activeCloudSandboxes: number;
+  readonly activeOwnMachineSandboxes: number;
   readonly maxConcurrentSandboxes: number;
   readonly monthlyBudgetUsd: number;
+  readonly maxMonthlyBudgetUsd: number;
+  readonly limits: {
+    readonly maxStepsPerRun: number;
+    readonly maxTotalTokensPerRun: number;
+    readonly maxOutputTokensPerStep: number;
+    readonly inactivityTimeoutMs: number;
+  };
+  readonly threads: readonly ThreadUsageBreakdown[];
+  readonly sandboxes: readonly SandboxUsageBreakdown[];
 }
 
 export interface UserStoreHooks {
@@ -217,6 +268,9 @@ export class UserStore {
   readonly #ids: IdGenerator;
   readonly #hooks: UserStoreHooks;
   readonly #defaultModel: string;
+  readonly #defaultMonthlyBudgetUsd: number;
+  readonly #maxMonthlyBudgetUsd: number;
+  #commitDepth = 0;
 
   constructor(
     sql: SqlStoragePort,
@@ -225,6 +279,8 @@ export class UserStore {
       ids?: IdGenerator;
       hooks?: UserStoreHooks;
       defaultModel?: string;
+      defaultMonthlyBudgetUsd?: number;
+      maxMonthlyBudgetUsd?: number;
     },
   ) {
     this.#sql = sql;
@@ -232,6 +288,16 @@ export class UserStore {
     this.#ids = options?.ids ?? createRandomIdGenerator();
     this.#hooks = options?.hooks ?? {};
     this.#defaultModel = options?.defaultModel ?? DEFAULT_WORKERS_AI_MODEL;
+    this.#maxMonthlyBudgetUsd =
+      options?.maxMonthlyBudgetUsd !== undefined &&
+      Number.isFinite(options.maxMonthlyBudgetUsd) &&
+      options.maxMonthlyBudgetUsd >= 1
+        ? options.maxMonthlyBudgetUsd
+        : MAX_MONTHLY_BUDGET_USD;
+    this.#defaultMonthlyBudgetUsd = clampMonthlyBudgetUsd(
+      options?.defaultMonthlyBudgetUsd ?? DEFAULT_MONTHLY_BUDGET_USD,
+      this.#maxMonthlyBudgetUsd,
+    );
     this.#sql.exec(USER_SOURCE_DDL);
     this.#sql.exec(SERVER_PRIVATE_DDL);
     this.#migrateLegacyLayout();
@@ -267,7 +333,30 @@ export class UserStore {
       queued_count: "INTEGER NOT NULL DEFAULT 0",
       pending_approvals: "INTEGER NOT NULL DEFAULT 0",
       sandbox_id: "TEXT",
+      agent_runs: "INTEGER NOT NULL DEFAULT 0",
+      agent_steps: "INTEGER NOT NULL DEFAULT 0",
+      sandbox_active_seconds: "REAL NOT NULL DEFAULT 0",
+      own_machine_sandbox_seconds: "REAL NOT NULL DEFAULT 0",
+      r2_storage_bytes: "INTEGER NOT NULL DEFAULT 0",
+      r2_ops: "INTEGER NOT NULL DEFAULT 0",
+      estimated_ai_usd: "REAL NOT NULL DEFAULT 0",
     });
+    addColumns("sandboxes", {
+      compute_kind: "TEXT NOT NULL DEFAULT 'cloud'",
+      cloud_active_seconds: "REAL NOT NULL DEFAULT 0",
+      machine_active_seconds: "REAL NOT NULL DEFAULT 0",
+      checkpoint_bytes: "INTEGER NOT NULL DEFAULT 0",
+      r2_ops: "INTEGER NOT NULL DEFAULT 0",
+      active_since_ms: "INTEGER",
+    });
+    this.#sql.exec(
+      "UPDATE user_profile SET monthly_budget_usd = ? WHERE monthly_budget_usd > ?",
+      this.#maxMonthlyBudgetUsd,
+      this.#maxMonthlyBudgetUsd,
+    );
+    if (getProfile.run(this.#sql, {})) {
+      this.#syncUsageSummaryRow(this.#clock.now());
+    }
     this.#sql.exec("DROP TABLE IF EXISTS private_active_sandboxes");
 
     const existing = new Set(
@@ -386,8 +475,17 @@ export class UserStore {
     options: { ackedMutationId?: string; emitEmptyForAck?: boolean },
     fn: () => T,
   ): { value: T; patch: SyncPatch | null } {
+    if (this.#commitDepth > 0) {
+      return { value: fn(), patch: null };
+    }
     const before = this.#snapshotState();
-    const value = fn();
+    this.#commitDepth++;
+    let value: T;
+    try {
+      value = fn();
+    } finally {
+      this.#commitDepth--;
+    }
     const ops = this.#diff(before, this.#snapshotState());
     if (ops.length === 0 && !(options.ackedMutationId && options.emitEmptyForAck)) {
       return { value, patch: null };
@@ -512,6 +610,13 @@ export class UserStore {
       throw new Error(`Mutation '${params.name}' is owned by a Thread Durable Object`);
     }
     const parsedInput = def.inputSchema.parse(params.input);
+    if (
+      params.name === "updatePreferences" &&
+      (parsedInput as { monthlyBudgetUsd?: number }).monthlyBudgetUsd !== undefined &&
+      (parsedInput as { monthlyBudgetUsd: number }).monthlyBudgetUsd > this.#maxMonthlyBudgetUsd
+    ) {
+      throw new Error(`Monthly budget cap cannot exceed $${this.#maxMonthlyBudgetUsd.toFixed(2)}.`);
+    }
     const nowMs = this.#clock.now();
 
     const { patch } = this.#commit({ ackedMutationId: params.mutationId, emitEmptyForAck: true }, () => {
@@ -530,6 +635,7 @@ export class UserStore {
           profile.userId,
         );
       }
+      this.recordUsage({ workerRequests: 1, doRequests: 1, doSqliteRowsWritten: 2, doSqliteRowsRead: 4 });
     });
     const result = { ok: true };
     this.#sql.exec(
@@ -574,12 +680,13 @@ export class UserStore {
           DEFAULT_USER_PREFERENCES.defaultEffort,
           DEFAULT_USER_PREFERENCES.inactivityTimeoutMs,
           DEFAULT_USER_PREFERENCES.maxConcurrentSandboxes,
-          DEFAULT_USER_PREFERENCES.monthlyBudgetUsd,
+          this.#defaultMonthlyBudgetUsd,
           JSON.stringify(DEFAULT_USER_PREFERENCES.issueAutomationRepos),
           JSON.stringify(DEFAULT_USER_PREFERENCES.issueAutomationTrustedActors),
           DEFAULT_USER_PREFERENCES.computePreference,
           nowMs,
         );
+        this.#syncUsageSummaryRow(nowMs);
       });
     } else if (
       (params.login && existing.login !== params.login) ||
@@ -607,7 +714,15 @@ export class UserStore {
 
   getProfile(fallbackUserId = "anonymous"): UserProfile {
     const row = getProfile.run(this.#sql, {});
-    if (row) return row;
+    if (row) {
+      return {
+        ...row,
+        preferences: {
+          ...row.preferences,
+          monthlyBudgetUsd: this.#effectiveMonthlyBudgetUsd(row),
+        },
+      };
+    }
     return {
       userId: fallbackUserId,
       login: fallbackUserId,
@@ -615,8 +730,18 @@ export class UserStore {
       avatarUrl: null,
       githubConnected: false,
       githubLogin: null,
-      preferences: DEFAULT_USER_PREFERENCES,
+      preferences: {
+        ...DEFAULT_USER_PREFERENCES,
+        monthlyBudgetUsd: this.#defaultMonthlyBudgetUsd,
+      },
     };
+  }
+
+  #effectiveMonthlyBudgetUsd(profile?: UserProfile): number {
+    const requested = profile
+      ? profile.preferences.monthlyBudgetUsd
+      : (getProfile.run(this.#sql, {})?.preferences.monthlyBudgetUsd ?? this.#defaultMonthlyBudgetUsd);
+    return clampMonthlyBudgetUsd(requested, this.#maxMonthlyBudgetUsd);
   }
 
   updatePreferences(patch: Partial<UserPreferences>): UserProfile {
@@ -648,51 +773,303 @@ export class UserStore {
     return true;
   }
 
-  recordUsage(delta: {
-    doRequests?: number;
-    sandboxActiveSeconds?: number;
-    r2StorageBytesDelta?: number;
-    r2ClassAOps?: number;
-    r2ClassBOps?: number;
-    agentInputTokens?: number;
-    agentCachedInputTokens?: number;
-    agentOutputTokens?: number;
-  }): UsageCounters {
-    const periodKey = this.#currentPeriodKey();
-    let counters = this.#loadUsage(periodKey);
-    if (delta.sandboxActiveSeconds) {
-      counters = addSandboxUsage(counters, delta.sandboxActiveSeconds, CONTAINER_PROFILES.basic);
-    }
-    counters = {
-      ...counters,
-      doRequests: counters.doRequests + (delta.doRequests ?? 0),
-      r2StorageBytes: Math.max(0, counters.r2StorageBytes + (delta.r2StorageBytesDelta ?? 0)),
-      r2ClassAOps: counters.r2ClassAOps + (delta.r2ClassAOps ?? 0),
-      r2ClassBOps: counters.r2ClassBOps + (delta.r2ClassBOps ?? 0),
-      agentInputTokens: counters.agentInputTokens + (delta.agentInputTokens ?? 0),
-      agentCachedInputTokens: counters.agentCachedInputTokens + (delta.agentCachedInputTokens ?? 0),
-      agentOutputTokens: counters.agentOutputTokens + (delta.agentOutputTokens ?? 0),
+  recordUsage(
+    delta: {
+      workerRequests?: number;
+      doRequests?: number;
+      doDurationGbSec?: number;
+      doSqliteRowsWritten?: number;
+      doSqliteRowsRead?: number;
+      sandboxActiveSeconds?: number;
+      ownMachineSandboxSeconds?: number;
+      r2StorageBytesDelta?: number;
+      r2ClassAOps?: number;
+      r2ClassBOps?: number;
+      agentRuns?: number;
+      agentSteps?: number;
+      agentInputTokens?: number;
+      agentCachedInputTokens?: number;
+      agentOutputTokens?: number;
+      model?: string;
+    },
+    options?: { emitSync?: boolean },
+  ): UsageCounters {
+    const apply = (): UsageCounters => {
+      const nowMs = this.#clock.now();
+      const periodKey = this.#currentPeriodKey();
+      let counters = this.#loadUsage(periodKey);
+      if (delta.sandboxActiveSeconds) {
+        counters = addSandboxUsage(counters, delta.sandboxActiveSeconds, CONTAINER_PROFILES.basic);
+      }
+      if (delta.model) {
+        counters = addModelUsage(counters, {
+          model: delta.model,
+          runs: delta.agentRuns,
+          steps: delta.agentSteps,
+          inputTokens: delta.agentInputTokens,
+          cachedInputTokens: delta.agentCachedInputTokens,
+          outputTokens: delta.agentOutputTokens,
+        });
+      } else {
+        counters = {
+          ...counters,
+          agentRuns: counters.agentRuns + (delta.agentRuns ?? 0),
+          agentSteps: counters.agentSteps + (delta.agentSteps ?? 0),
+          agentInputTokens: counters.agentInputTokens + (delta.agentInputTokens ?? 0),
+          agentCachedInputTokens: counters.agentCachedInputTokens + (delta.agentCachedInputTokens ?? 0),
+          agentOutputTokens: counters.agentOutputTokens + (delta.agentOutputTokens ?? 0),
+        };
+      }
+      counters = {
+        ...counters,
+        workerRequests: counters.workerRequests + (delta.workerRequests ?? 0),
+        doRequests: counters.doRequests + (delta.doRequests ?? 0),
+        doDurationGbSec: counters.doDurationGbSec + (delta.doDurationGbSec ?? 0),
+        doSqliteRowsWritten: counters.doSqliteRowsWritten + (delta.doSqliteRowsWritten ?? 0),
+        doSqliteRowsRead: counters.doSqliteRowsRead + (delta.doSqliteRowsRead ?? 0),
+        ownMachineSandboxSeconds:
+          counters.ownMachineSandboxSeconds + Math.max(0, delta.ownMachineSandboxSeconds ?? 0),
+        r2StorageBytes: Math.max(0, counters.r2StorageBytes + (delta.r2StorageBytesDelta ?? 0)),
+        r2ClassAOps: counters.r2ClassAOps + (delta.r2ClassAOps ?? 0),
+        r2ClassBOps: counters.r2ClassBOps + (delta.r2ClassBOps ?? 0),
+      };
+      this.#sql.exec(
+        `INSERT INTO private_usage_monthly (period_key, counters_json, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(period_key) DO UPDATE SET counters_json = excluded.counters_json, updated_at_ms = excluded.updated_at_ms`,
+        periodKey,
+        JSON.stringify(counters),
+        nowMs,
+      );
+      if (options?.emitSync !== false) {
+        this.#syncUsageSummaryRow(nowMs, counters);
+      }
+      return counters;
     };
+
+    if (options?.emitSync !== false && this.#commitDepth === 0) {
+      return this.#commit({}, apply).value;
+    }
+    return apply();
+  }
+
+  #syncUsageSummaryRow(nowMs: number, loadedCounters?: UsageCounters): void {
+    const periodKey = this.#currentPeriodKey();
+    const counters = loadedCounters ?? this.#loadUsage(periodKey);
+    const reservedUsd = roundUsd(this.#reservedUsd());
+    const activeCloudSandboxes = this.#activeCloudLeaseCount();
+    const activeOwnMachineSandboxes = this.#activeOwnMachineLeaseCount();
     this.#sql.exec(
-      `INSERT INTO private_usage_monthly (period_key, counters_json, updated_at_ms) VALUES (?, ?, ?)
-       ON CONFLICT(period_key) DO UPDATE SET counters_json = excluded.counters_json, updated_at_ms = excluded.updated_at_ms`,
+      `INSERT INTO usage_summary (
+         period_key, worker_requests, do_requests, do_duration_gb_sec,
+         do_sqlite_rows_written, do_sqlite_rows_read,
+         sandbox_active_seconds, sandbox_active_vcpu_seconds, sandbox_memory_gib_seconds, sandbox_disk_gb_seconds,
+         own_machine_sandbox_seconds, r2_storage_bytes, r2_class_a_ops, r2_class_b_ops,
+         agent_runs, agent_steps, agent_input_tokens, agent_cached_input_tokens, agent_output_tokens,
+         by_model_json, reserved_usd, active_cloud_sandboxes, active_own_machine_sandboxes,
+         max_monthly_budget_usd, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(period_key) DO UPDATE SET
+         worker_requests = excluded.worker_requests,
+         do_requests = excluded.do_requests,
+         do_duration_gb_sec = excluded.do_duration_gb_sec,
+         do_sqlite_rows_written = excluded.do_sqlite_rows_written,
+         do_sqlite_rows_read = excluded.do_sqlite_rows_read,
+         sandbox_active_seconds = excluded.sandbox_active_seconds,
+         sandbox_active_vcpu_seconds = excluded.sandbox_active_vcpu_seconds,
+         sandbox_memory_gib_seconds = excluded.sandbox_memory_gib_seconds,
+         sandbox_disk_gb_seconds = excluded.sandbox_disk_gb_seconds,
+         own_machine_sandbox_seconds = excluded.own_machine_sandbox_seconds,
+         r2_storage_bytes = excluded.r2_storage_bytes,
+         r2_class_a_ops = excluded.r2_class_a_ops,
+         r2_class_b_ops = excluded.r2_class_b_ops,
+         agent_runs = excluded.agent_runs,
+         agent_steps = excluded.agent_steps,
+         agent_input_tokens = excluded.agent_input_tokens,
+         agent_cached_input_tokens = excluded.agent_cached_input_tokens,
+         agent_output_tokens = excluded.agent_output_tokens,
+         by_model_json = excluded.by_model_json,
+         reserved_usd = excluded.reserved_usd,
+         active_cloud_sandboxes = excluded.active_cloud_sandboxes,
+         active_own_machine_sandboxes = excluded.active_own_machine_sandboxes,
+         max_monthly_budget_usd = excluded.max_monthly_budget_usd,
+         updated_at_ms = excluded.updated_at_ms`,
       periodKey,
-      JSON.stringify(counters),
-      this.#clock.now(),
+      counters.workerRequests,
+      counters.doRequests,
+      counters.doDurationGbSec,
+      counters.doSqliteRowsWritten,
+      counters.doSqliteRowsRead,
+      counters.sandboxActiveSeconds,
+      counters.sandboxActiveVCpuSeconds,
+      counters.sandboxMemoryGiBSeconds,
+      counters.sandboxDiskGbSeconds,
+      counters.ownMachineSandboxSeconds,
+      counters.r2StorageBytes,
+      counters.r2ClassAOps,
+      counters.r2ClassBOps,
+      counters.agentRuns,
+      counters.agentSteps,
+      counters.agentInputTokens,
+      counters.agentCachedInputTokens,
+      counters.agentOutputTokens,
+      JSON.stringify(counters.byModel),
+      reservedUsd,
+      activeCloudSandboxes,
+      activeOwnMachineSandboxes,
+      this.#maxMonthlyBudgetUsd,
+      nowMs,
     );
-    return counters;
   }
 
   getUsageReport(): UserUsageReport {
     const counters = this.#loadUsage(this.#currentPeriodKey());
     const profile = this.getProfile();
+    const cost = estimateMonthlyCost(counters, CONTAINER_PROFILES.basic, false);
+    const reservedUsd = roundUsd(this.#reservedUsd());
+    const committedUsd = roundUsd(cost.totalVariableUsd + reservedUsd);
+    const monthlyBudgetUsd = this.#effectiveMonthlyBudgetUsd(profile);
+    const budget = deriveBudgetStatus(committedUsd, monthlyBudgetUsd);
+    const models = Object.values(counters.byModel).sort((a, b) => b.estimatedUsd - a.estimatedUsd);
+    const now = this.#clock.now();
+
+    const threads: ThreadUsageBreakdown[] = this.#sql
+      .exec<{
+        id: string;
+        title: string;
+        model: string;
+        section: string;
+        sandbox_id: string | null;
+        agent_runs: number;
+        agent_steps: number;
+        input_tokens: number;
+        cached_input_tokens: number;
+        output_tokens: number;
+        sandbox_active_seconds: number;
+        own_machine_sandbox_seconds: number;
+        r2_storage_bytes: number;
+        r2_ops: number;
+        estimated_ai_usd: number;
+      }>(
+        `SELECT id, title, model, section, sandbox_id, agent_runs, agent_steps,
+                input_tokens, cached_input_tokens, output_tokens,
+                sandbox_active_seconds, own_machine_sandbox_seconds, r2_storage_bytes, r2_ops, estimated_ai_usd
+         FROM threads ORDER BY updated_at_ms DESC`,
+      )
+      .toArray()
+      .map((t) => {
+        const breakdown = estimateThreadCostBreakdown({
+          inputTokens: t.input_tokens ?? 0,
+          cachedInputTokens: t.cached_input_tokens ?? 0,
+          outputTokens: t.output_tokens ?? 0,
+          model: t.model,
+          estimatedAiUsd: t.estimated_ai_usd ?? 0,
+          sandboxActiveSeconds: t.sandbox_active_seconds ?? 0,
+          r2StorageBytes: t.r2_storage_bytes ?? 0,
+          r2Ops: t.r2_ops ?? 0,
+        });
+        return {
+          threadId: t.id,
+          title: t.title,
+          model: t.model,
+          section: t.section,
+          sandboxId: t.sandbox_id,
+          usage: {
+            agentRuns: t.agent_runs ?? 0,
+            agentSteps: t.agent_steps ?? 0,
+            inputTokens: t.input_tokens ?? 0,
+            cachedInputTokens: t.cached_input_tokens ?? 0,
+            outputTokens: t.output_tokens ?? 0,
+            sandboxActiveSeconds: t.sandbox_active_seconds ?? 0,
+            ownMachineSandboxSeconds: t.own_machine_sandbox_seconds ?? 0,
+            r2StorageBytes: t.r2_storage_bytes ?? 0,
+            r2Ops: t.r2_ops ?? 0,
+            ...breakdown,
+          },
+        };
+      })
+      .sort((a, b) => b.usage.totalUsd - a.usage.totalUsd);
+
+    const sandboxes: SandboxUsageBreakdown[] = this.#sql
+      .exec<{
+        id: string;
+        thread_id: string;
+        thread_title: string | null;
+        status: string;
+        compute_kind: string;
+        cloud_active_seconds: number;
+        machine_active_seconds: number;
+        checkpoint_bytes: number;
+        r2_ops: number;
+        last_checkpoint_at_ms: number | null;
+        lease_backend: string | null;
+        lease_status: string | null;
+        accounted_until_ms: number | null;
+        expires_at_ms: number | null;
+      }>(
+        `SELECT s.id, s.thread_id, t.title AS thread_title, s.status, s.compute_kind,
+                s.cloud_active_seconds, s.machine_active_seconds, s.checkpoint_bytes, s.r2_ops,
+                s.last_checkpoint_at_ms,
+                l.backend AS lease_backend, l.status AS lease_status,
+                l.accounted_until_ms, l.expires_at_ms
+         FROM sandboxes s
+         LEFT JOIN threads t ON t.id = s.thread_id
+         LEFT JOIN private_leases l ON l.sandbox_id = s.id
+         ORDER BY s.updated_at_ms DESC`,
+      )
+      .toArray()
+      .map((s) => {
+        const liveCloudSeconds =
+          s.lease_status === "active" &&
+          s.lease_backend === "cloudflare" &&
+          s.accounted_until_ms !== null &&
+          s.expires_at_ms !== null &&
+          s.expires_at_ms > now
+            ? Math.max(0, (Math.min(now, s.expires_at_ms) - s.accounted_until_ms) / 1000)
+            : 0;
+        const cloudActiveSeconds = s.cloud_active_seconds ?? 0;
+        const checkpointBytes = s.checkpoint_bytes ?? 0;
+        const r2Ops = s.r2_ops ?? 0;
+        return {
+          sandboxId: s.id,
+          threadId: s.thread_id,
+          threadTitle: s.thread_title ?? "Thread",
+          status: s.status,
+          computeKind: s.compute_kind === "own_machine" ? "own_machine" : "cloud",
+          cloudActiveSeconds,
+          liveCloudSeconds,
+          machineActiveSeconds: s.machine_active_seconds ?? 0,
+          checkpointBytes,
+          r2Ops,
+          estimatedUsd: roundUsd(
+            estimateSandboxSecondsUsd(cloudActiveSeconds + liveCloudSeconds) +
+              estimateR2UsageUsd(checkpointBytes, r2Ops, 0),
+          ),
+          lastCheckpointAtMs: s.last_checkpoint_at_ms,
+        };
+      });
+
     return {
       counters,
-      cost: estimateMonthlyCost(counters, CONTAINER_PROFILES.basic, false),
-      reservedUsd: this.#reservedUsd(),
+      cost,
+      models,
+      reservedUsd,
+      committedUsd,
+      remainingBudgetUsd: budget.remainingUsd,
+      budgetUtilizationPct: budget.utilizationPct,
+      budgetStatus: budget.status,
       activeCloudSandboxes: this.#activeCloudLeaseCount(),
+      activeOwnMachineSandboxes: this.#activeOwnMachineLeaseCount(),
       maxConcurrentSandboxes: profile.preferences.maxConcurrentSandboxes,
-      monthlyBudgetUsd: profile.preferences.monthlyBudgetUsd,
+      monthlyBudgetUsd,
+      maxMonthlyBudgetUsd: this.#maxMonthlyBudgetUsd,
+      limits: {
+        maxStepsPerRun: WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
+        maxTotalTokensPerRun: WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
+        maxOutputTokensPerStep: WORKERS_AI_RUN_LIMITS.maxOutputTokensPerStep,
+        inactivityTimeoutMs: profile.preferences.inactivityTimeoutMs,
+      },
+      threads,
+      sandboxes,
     };
   }
 
@@ -732,6 +1109,17 @@ export class UserStore {
     );
   }
 
+  #activeOwnMachineLeaseCount(): number {
+    return (
+      this.#sql
+        .exec<{ c: number }>(
+          "SELECT COUNT(*) AS c FROM private_leases WHERE status = 'active' AND backend = 'opensandbox' AND expires_at_ms > ?",
+          this.#clock.now(),
+        )
+        .toArray()[0]?.c ?? 0
+    );
+  }
+
   #currentPeriodKey(): string {
     return new Date(this.#clock.now()).toISOString().slice(0, 7);
   }
@@ -744,7 +1132,12 @@ export class UserStore {
       )
       .toArray()[0];
     if (!row) return createEmptyUsageCounters(periodKey);
-    return { ...createEmptyUsageCounters(periodKey), ...(JSON.parse(row.counters_json) as Partial<UsageCounters>) };
+    const parsed = JSON.parse(row.counters_json) as Partial<UsageCounters>;
+    return {
+      ...createEmptyUsageCounters(periodKey),
+      ...parsed,
+      byModel: parsed.byModel ?? {},
+    };
   }
 
   // ===========================================================================
@@ -852,6 +1245,7 @@ export class UserStore {
         text: params.prompt,
         origin: params.origin,
       });
+      this.recordUsage({ workerRequests: 1, doRequests: 1, doSqliteRowsWritten: 2, doSqliteRowsRead: 4 });
     });
     return { threadId: params.threadId, patch };
   }
@@ -881,6 +1275,7 @@ export class UserStore {
           threadId,
         );
         recomputeThreadLifecycleInSql(this.#sql, threadId, nowMs);
+        this.recordUsage({ workerRequests: 1, doRequests: 1, doSqliteRowsWritten: 2, doSqliteRowsRead: 4 });
       }
     });
     return { changed, patch };
@@ -924,9 +1319,51 @@ export class UserStore {
         return this.#settleRun(op, nowMs);
       case "report_state":
         return this.#reportState(op, nowMs);
+      case "report_infra_usage": {
+        this.recordUsage({
+          workerRequests: op.workerRequests,
+          doRequests: op.doRequests ?? 1,
+          doDurationGbSec: op.doDurationGbSec,
+          doSqliteRowsWritten: op.doSqliteRowsWritten ?? 1,
+          doSqliteRowsRead: op.doSqliteRowsRead ?? 2,
+          r2ClassAOps: op.r2ClassAOps,
+          r2ClassBOps: op.r2ClassBOps,
+          r2StorageBytesDelta: op.r2StorageBytesDelta,
+        });
+        const r2OpsDelta = (op.r2ClassAOps ?? 0) + (op.r2ClassBOps ?? 0);
+        const r2BytesDelta = op.r2StorageBytesDelta ?? 0;
+        if (op.sandboxId && (r2OpsDelta > 0 || r2BytesDelta !== 0)) {
+          this.#sql.exec(
+            `UPDATE sandboxes
+                SET r2_ops = r2_ops + ?,
+                    checkpoint_bytes = MAX(0, checkpoint_bytes + ?),
+                    updated_at_ms = ?
+              WHERE id = ?`,
+            r2OpsDelta,
+            r2BytesDelta,
+            nowMs,
+            op.sandboxId,
+          );
+        }
+        if (this.#threadExists(op.threadId) && (r2OpsDelta > 0 || r2BytesDelta !== 0)) {
+          this.#sql.exec(
+            `UPDATE threads
+                SET r2_ops = r2_ops + ?,
+                    r2_storage_bytes = MAX(0, r2_storage_bytes + ?),
+                    updated_at_ms = ?
+              WHERE id = ?`,
+            r2OpsDelta,
+            r2BytesDelta,
+            nowMs,
+            op.threadId,
+          );
+        }
+        return { status: "ok" };
+      }
       case "set_title": {
         if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
         this.#sql.exec("UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?", op.title, nowMs, op.threadId);
+        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
       case "associate_resource": {
@@ -938,11 +1375,13 @@ export class UserStore {
           this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, op.threadId);
           recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
         }
+        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
       case "remove_resource": {
         this.#sql.exec("DELETE FROM resources WHERE id = ? AND thread_id = ?", op.resourceId, op.threadId);
         if (this.#threadExists(op.threadId)) recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
+        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
       case "create_child_thread": {
@@ -962,6 +1401,7 @@ export class UserStore {
           origin: "parent_thread",
           fromThreadId: op.parentThreadId,
         });
+        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok", value: { threadId: op.childThreadId } };
       }
       case "send_to_thread": {
@@ -975,6 +1415,7 @@ export class UserStore {
           origin: "parent_thread",
           fromThreadId: op.fromThreadId,
         });
+        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
       case "acquire_lease":
@@ -991,6 +1432,7 @@ export class UserStore {
           op.sandboxId,
           op.generation,
         );
+        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
     }
   }
@@ -1002,13 +1444,14 @@ export class UserStore {
   #reserveRun(op: Extract<ThreadToUserOp, { kind: "reserve_run" }>, nowMs: number): ThreadToUserResult {
     if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
     const profile = this.getProfile();
+    const budgetCap = this.#effectiveMonthlyBudgetUsd(profile);
     const maxTokens = Math.min(op.maxTokens, WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun * 4);
-    const amount = estimateRunReservationUsd(maxTokens);
+    const amount = estimateRunReservationUsd(maxTokens, op.model);
     const committed = this.#committedUsd();
-    if (committed + amount > profile.preferences.monthlyBudgetUsd) {
+    if (committed + amount > budgetCap) {
       return deny(
         "MONTHLY_BUDGET_EXCEEDED",
-        `Estimated monthly spend ($${committed.toFixed(2)}) plus this run's reservation would exceed your $${profile.preferences.monthlyBudgetUsd.toFixed(2)} budget cap.`,
+        `Estimated monthly spend ($${committed.toFixed(2)}) plus this run's reservation would exceed your $${budgetCap.toFixed(2)} budget cap.`,
       );
     }
     this.#sql.exec(
@@ -1018,26 +1461,58 @@ export class UserStore {
       amount,
       nowMs,
     );
+    this.recordUsage({ workerRequests: 1, doRequests: 2, doSqliteRowsWritten: 2, doSqliteRowsRead: 4 });
     return { status: "ok", value: { reservedUsd: amount } };
   }
 
   #settleRun(op: Extract<ThreadToUserOp, { kind: "settle_run" }>, nowMs: number): ThreadToUserResult {
     this.#sql.exec("DELETE FROM private_reservations WHERE run_id = ?", op.runId);
+    const meta = this.getThreadMeta(op.threadId);
+    const model = op.model ?? meta?.model ?? this.#defaultModel;
+    const totalTokens = op.inputTokens + op.cachedInputTokens + op.outputTokens;
+    const stepsDelta = op.stepsExecuted ?? (totalTokens > 0 ? 1 : 0);
+    const runsDelta = op.stepsExecuted === 0 && totalTokens === 0 ? 0 : 1;
+    const runAiUsd = estimateWorkersAiInferenceUsd({
+      inputTokens: op.inputTokens,
+      cachedInputTokens: op.cachedInputTokens,
+      outputTokens: op.outputTokens,
+      model,
+    });
     this.recordUsage({
+      model,
+      agentRuns: runsDelta,
+      agentSteps: stepsDelta,
       agentInputTokens: op.inputTokens,
       agentCachedInputTokens: op.cachedInputTokens,
       agentOutputTokens: op.outputTokens,
+      doRequests: op.doRequests ?? 1,
+      doDurationGbSec: op.doDurationGbSec ?? 0,
+      doSqliteRowsWritten: op.doSqliteRowsWritten ?? 2,
+      doSqliteRowsRead: op.doSqliteRowsRead ?? 4,
     });
-    if (this.#threadExists(op.threadId)) {
+    if (meta) {
       this.#sql.exec(
-        `UPDATE threads SET input_tokens = input_tokens + ?, cached_input_tokens = cached_input_tokens + ?,
-           output_tokens = output_tokens + ?, updated_at_ms = ? WHERE id = ?`,
+        `UPDATE threads
+            SET model = ?,
+                agent_runs = agent_runs + ?,
+                agent_steps = agent_steps + ?,
+                input_tokens = input_tokens + ?,
+                cached_input_tokens = cached_input_tokens + ?,
+                output_tokens = output_tokens + ?,
+                estimated_ai_usd = estimated_ai_usd + ?,
+                updated_at_ms = ?
+          WHERE id = ?`,
+        model,
+        runsDelta,
+        stepsDelta,
         op.inputTokens,
         op.cachedInputTokens,
         op.outputTokens,
+        runAiUsd,
         nowMs,
         op.threadId,
       );
+      this.#syncUsageSummaryRow(nowMs);
     }
     return { status: "ok" };
   }
@@ -1100,6 +1575,7 @@ export class UserStore {
     if (op.runStatus === "waiting_approval") this.#maybeWakeSnooze(op.threadId, "approval_requested", undefined, nowMs);
     void terminal;
     recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
+    this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
     return { status: "ok" };
   }
 
@@ -1168,18 +1644,51 @@ export class UserStore {
     return sandboxId;
   }
 
-  /** Finalizes metering for the un-accounted window of a lease (cloud only; own machines cost nothing). */
+  /** Finalizes metering for the un-accounted window of a lease (cloud costs USD; own machines tracked at $0). */
   #accountLease(sandboxId: string, untilMs: number): void {
     const l = this.#sql
-      .exec<{ backend: ComputeBackend; accounted_until_ms: number }>(
-        "SELECT backend, accounted_until_ms FROM private_leases WHERE sandbox_id = ?",
+      .exec<{ backend: ComputeBackend; thread_id: string; accounted_until_ms: number }>(
+        "SELECT backend, thread_id, accounted_until_ms FROM private_leases WHERE sandbox_id = ?",
         sandboxId,
       )
       .toArray()[0];
     if (!l) return;
     const until = Math.max(untilMs, l.accounted_until_ms);
-    if (l.backend === "cloudflare") {
-      this.recordUsage({ sandboxActiveSeconds: (until - l.accounted_until_ms) / 1000 });
+    const deltaSeconds = (until - l.accounted_until_ms) / 1000;
+    if (deltaSeconds > 0) {
+      if (l.backend === "cloudflare") {
+        this.recordUsage({ sandboxActiveSeconds: deltaSeconds });
+        this.#sql.exec(
+          "UPDATE sandboxes SET cloud_active_seconds = cloud_active_seconds + ?, updated_at_ms = ? WHERE id = ?",
+          deltaSeconds,
+          until,
+          sandboxId,
+        );
+        if (this.#threadExists(l.thread_id)) {
+          this.#sql.exec(
+            "UPDATE threads SET sandbox_active_seconds = sandbox_active_seconds + ?, updated_at_ms = ? WHERE id = ?",
+            deltaSeconds,
+            until,
+            l.thread_id,
+          );
+        }
+      } else {
+        this.recordUsage({ ownMachineSandboxSeconds: deltaSeconds });
+        this.#sql.exec(
+          "UPDATE sandboxes SET machine_active_seconds = machine_active_seconds + ?, updated_at_ms = ? WHERE id = ?",
+          deltaSeconds,
+          until,
+          sandboxId,
+        );
+        if (this.#threadExists(l.thread_id)) {
+          this.#sql.exec(
+            "UPDATE threads SET own_machine_sandbox_seconds = own_machine_sandbox_seconds + ?, updated_at_ms = ? WHERE id = ?",
+            deltaSeconds,
+            until,
+            l.thread_id,
+          );
+        }
+      }
     }
     this.#sql.exec("UPDATE private_leases SET accounted_until_ms = ? WHERE sandbox_id = ?", until, sandboxId);
   }
@@ -1242,8 +1751,29 @@ export class UserStore {
     // A still-valid lease is only ever reused by its own holder at the same generation.
     if (lease && lease.status === "active" && lease.expires_at_ms > nowMs && this.#backendAllowed(profile, lease.backend)) {
       if (lease.thread_id !== threadId) return deny("LEASE_HELD", "Sandbox is leased by another holder");
+      this.#accountLease(sandboxId, nowMs);
+      const budgetCap = this.#effectiveMonthlyBudgetUsd(profile);
       const expires = nowMs + LEASE_TTL_MS;
+      const extensionSeconds = Math.max(0, (expires - Math.max(lease.expires_at_ms, nowMs)) / 1000);
+      if (
+        lease.backend === "cloudflare" &&
+        this.#committedUsd() + estimateSandboxSecondsUsd(extensionSeconds) > budgetCap
+      ) {
+        this.#fenceLease(sandboxId, nowMs);
+        this.#sql.exec(
+          "UPDATE private_leases SET status = 'released', released_at_ms = ? WHERE sandbox_id = ?",
+          nowMs,
+          sandboxId,
+        );
+        this.#syncSandboxAndMachines(sandboxId, nowMs);
+        return deny(
+          "MONTHLY_BUDGET_EXCEEDED",
+          `Estimated monthly spend would exceed your $${budgetCap.toFixed(2)} budget cap.`,
+        );
+      }
       this.#sql.exec("UPDATE private_leases SET expires_at_ms = ? WHERE sandbox_id = ?", expires, sandboxId);
+      this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 2, doSqliteRowsRead: 4 });
+      this.#syncSandboxAndMachines(sandboxId, nowMs);
       return this.#grant(sandboxId, lease.generation, lease.backend, lease.machine_id, lease.environment_id, expires, profile);
     }
 
@@ -1251,11 +1781,12 @@ export class UserStore {
     if (lease && lease.status !== "released") this.#fenceLease(sandboxId, nowMs);
 
     const prefs = profile.preferences;
+    const budgetCap = this.#effectiveMonthlyBudgetUsd(profile);
     const cloudAuth = checkComputeQuota({
       activeSandboxes: this.#activeCloudLeaseCount(),
       maxConcurrentSandboxes: prefs.maxConcurrentSandboxes,
       estimatedMonthlyUsd: this.#committedUsd() + estimateSandboxSecondsUsd(LEASE_TTL_MS / 1000),
-      monthlyBudgetUsd: prefs.monthlyBudgetUsd,
+      monthlyBudgetUsd: budgetCap,
     });
     const choice = selectCompute({
       preference: prefs.computePreference,
@@ -1290,6 +1821,14 @@ export class UserStore {
       expires,
       nowMs,
     );
+    this.#sql.exec(
+      "UPDATE sandboxes SET compute_kind = ?, active_since_ms = COALESCE(active_since_ms, ?), updated_at_ms = ? WHERE id = ?",
+      backend === "opensandbox" ? "own_machine" : "cloud",
+      nowMs,
+      nowMs,
+      sandboxId,
+    );
+    this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 4, doSqliteRowsRead: 6 });
     this.#syncSandboxAndMachines(sandboxId, nowMs);
     void opId;
     return this.#grant(sandboxId, generation, backend, machineId, environmentId, expires, profile);
@@ -1362,8 +1901,20 @@ export class UserStore {
     const current = this.#sql
       .exec<{ backend: ComputeBackend }>("SELECT backend FROM private_leases WHERE sandbox_id = ?", sandboxId)
       .toArray()[0]!;
-    if (!this.#backendAllowed(this.getProfile(), current.backend)) {
+    const profile = this.getProfile();
+    if (!this.#backendAllowed(profile, current.backend)) {
       return deny("PREFERENCE_CHANGED", "Compute preference no longer allows this backend; checkpoint and move.");
+    }
+    this.#accountLease(sandboxId, nowMs);
+    const budgetCap = this.#effectiveMonthlyBudgetUsd(profile);
+    if (
+      current.backend === "cloudflare" &&
+      this.#committedUsd() + estimateSandboxSecondsUsd(LEASE_TTL_MS / 1000) > budgetCap
+    ) {
+      return deny(
+        "MONTHLY_BUDGET_EXCEEDED",
+        `Estimated monthly spend would exceed your $${budgetCap.toFixed(2)} budget cap.`,
+      );
     }
     // An expired-but-not-superseded lease whose holder is demonstrably alive is simply renewed.
     const expires = nowMs + LEASE_TTL_MS;
@@ -1377,6 +1928,7 @@ export class UserStore {
       sandboxId,
       generation,
     );
+    this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 2, doSqliteRowsRead: 4 });
     this.#syncSandboxAndMachines(sandboxId, nowMs);
     return { status: "ok", value: { expiresAtMs: expires } };
   }
@@ -1418,15 +1970,38 @@ export class UserStore {
       op.arch,
       op.sandboxId,
     );
+    const r2OpsDelta = op.uploadedObjects + 1;
     this.#sql.exec(
-      "UPDATE sandboxes SET last_checkpoint_at_ms = ?, updated_at_ms = ? WHERE id = ?",
+      `UPDATE sandboxes
+          SET last_checkpoint_at_ms = ?,
+              checkpoint_bytes = MAX(0, checkpoint_bytes + ?),
+              r2_ops = r2_ops + ?,
+              updated_at_ms = ?
+        WHERE id = ?`,
       nowMs,
+      op.uploadedBytes,
+      r2OpsDelta,
       nowMs,
       op.sandboxId,
     );
+    const sbxRow = this.#sql
+      .exec<{ thread_id: string }>("SELECT thread_id FROM sandboxes WHERE id = ?", op.sandboxId)
+      .toArray()[0];
+    if (sbxRow && this.#threadExists(sbxRow.thread_id)) {
+      this.#sql.exec(
+        "UPDATE threads SET r2_storage_bytes = MAX(0, r2_storage_bytes + ?), r2_ops = r2_ops + ?, updated_at_ms = ? WHERE id = ?",
+        op.uploadedBytes,
+        r2OpsDelta,
+        nowMs,
+        sbxRow.thread_id,
+      );
+    }
     this.recordUsage({
-      r2ClassAOps: op.uploadedObjects + 1,
+      r2ClassAOps: r2OpsDelta,
       r2StorageBytesDelta: op.uploadedBytes,
+      doRequests: 1,
+      doSqliteRowsWritten: 3,
+      doSqliteRowsRead: 5,
     });
     const stale = this.#sql
       .exec<{ seq: number; manifest_key: string }>(
@@ -1492,8 +2067,14 @@ export class UserStore {
       )
       .toArray()[0]!.c;
     this.#sql.exec(
-      "UPDATE sandboxes SET status = ?, updated_at_ms = ? WHERE id = ?",
+      `UPDATE sandboxes
+          SET status = ?,
+              active_since_ms = CASE WHEN ? > 0 THEN COALESCE(active_since_ms, ?) ELSE NULL END,
+              updated_at_ms = ?
+        WHERE id = ?`,
       active > 0 ? "active" : "idle",
+      active,
+      nowMs,
       nowMs,
       sandboxId,
     );
@@ -1503,6 +2084,7 @@ export class UserStore {
           WHERE l.machine_id = machines.id AND l.status = 'active' AND l.expires_at_ms > ?)`,
       nowMs,
     );
+    this.#syncUsageSummaryRow(nowMs);
   }
 
   // ===========================================================================
@@ -1797,6 +2379,7 @@ export class UserStore {
         }
         recomputeThreadLifecycleInSql(this.#sql, t.id, nowMs);
       }
+      if (expired.length > 0) this.#syncUsageSummaryRow(nowMs);
     });
     return patch;
   }
@@ -1850,6 +2433,7 @@ export class UserStore {
       )
       .toArray()[0];
     if (!l || l.status !== "active" || l.expires_at_ms <= nowMs) return null;
+    this.recordUsage({ workerRequests: 1, doRequests: 1 }, { emitSync: false });
     return {
       generation: l.generation,
       backend: l.backend,
