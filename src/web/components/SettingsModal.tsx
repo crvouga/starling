@@ -1,12 +1,23 @@
 import { useEffect, useState } from "react";
-import { Button, Card, Chip, Input, Modal, Separator, Tabs } from "@heroui/react";
-import { Cpu, Database, GitBranch, LogOut, Monitor, Moon, ShieldAlert, Sun } from "lucide-react";
+import { Button, Drawer, Input, Separator, Tabs } from "@heroui/react";
+import {
+  ChevronRight,
+  Cpu,
+  Database,
+  GitBranch,
+  LogOut,
+  Monitor,
+  Moon,
+  ShieldAlert,
+  Sun,
+} from "lucide-react";
 import { DEFAULT_WORKERS_AI_MODEL } from "../../domain/ai-config.ts";
 import type { ThemeMode, UserPreferences } from "../../domain/types.ts";
 import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../../integrations/clerk/auth.ts";
 import { useSyncStatus } from "../../sync/react.tsx";
 import type { UserProfile, UserUsageReport } from "../../worker/user-store.ts";
 import { api } from "../api.ts";
+import { IconButton } from "../ui/icons.tsx";
 
 interface SettingsModalProps {
   readonly isOpen: boolean;
@@ -58,274 +69,295 @@ export function SettingsModal(props: SettingsModalProps) {
 
   const activeModel = props.workersAiModel || DEFAULT_WORKERS_AI_MODEL;
 
+  const hasGitHubProblem =
+    Boolean(props.githubAuthError) || (props.missingGitHubScopes?.length ?? 0) > 0;
+
   return (
-    <Modal isOpen={props.isOpen} onOpenChange={props.onOpenChange}>
-      <Modal.Backdrop>
-        <Modal.Container>
-          <Modal.Dialog className="max-w-xl">
-            <Modal.Header className="flex items-center justify-between">
-              <Modal.Heading>Settings &amp; Usage</Modal.Heading>
-              <Modal.CloseTrigger />
-            </Modal.Header>
-            <Modal.Body className="space-y-3">
+    <Drawer isOpen={props.isOpen} onOpenChange={props.onOpenChange}>
+      <Drawer.Backdrop>
+        <Drawer.Content placement="right">
+          <Drawer.Dialog
+            aria-label="Settings"
+            className="safe-top flex h-full w-full max-w-md flex-col rounded-none p-0"
+          >
+            <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/60 pr-2 pl-4 md:h-12">
+              <Drawer.Heading className="text-lg font-semibold tracking-tight md:text-[0.9375rem]">
+                Settings
+              </Drawer.Heading>
+              <IconButton
+                label="Close settings"
+                icon={ChevronRight}
+                onPress={() => props.onOpenChange(false)}
+              />
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
               {message && (
-                <div className="rounded-lg border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground">
+                <div
+                  role="status"
+                  className="rounded-xl border border-border bg-surface-secondary px-3 py-2.5 text-sm text-foreground"
+                >
                   {message}
                 </div>
               )}
 
               <Tabs defaultSelectedKey="account">
                 <Tabs.ListContainer>
-                  <Tabs.List aria-label="Settings tabs">
-                    <Tabs.Tab id="account">
+                  <Tabs.List aria-label="Settings tabs" className="w-full">
+                    <Tabs.Tab id="account" className="min-h-11 flex-1 text-base md:min-h-9 md:text-sm">
                       Account
                       <Tabs.Indicator />
                     </Tabs.Tab>
-                    <Tabs.Tab id="preferences">
+                    <Tabs.Tab id="preferences" className="min-h-11 flex-1 text-base md:min-h-9 md:text-sm">
                       Preferences
                       <Tabs.Indicator />
                     </Tabs.Tab>
-                    <Tabs.Tab id="usage">
-                      Usage &amp; Cost
+                    <Tabs.Tab id="usage" className="min-h-11 flex-1 text-base md:min-h-9 md:text-sm">
+                      Usage
                       <Tabs.Indicator />
                     </Tabs.Tab>
                   </Tabs.List>
                 </Tabs.ListContainer>
 
-                <Tabs.Panel id="account" className="pt-3 space-y-3">
-                  {/* Unified Clerk + GitHub OAuth Identity */}
-                  <Card variant="secondary">
-                    <Card.Content className="p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
-                          <GitBranch className="size-3.5 text-accent" />
-                          <span>
-                            {props.authMode === "clerk"
-                              ? "GitHub (via Clerk)"
-                              : "GitHub (Localhost Emulator)"}
-                          </span>
-                        </span>
-                        <Chip
-                          size="sm"
-                          variant="soft"
-                          color={
-                            props.githubAuthError || (props.missingGitHubScopes?.length ?? 0) > 0
-                              ? "warning"
-                              : props.profile.githubConnected
-                                ? "success"
-                                : "default"
-                          }
-                        >
-                          {props.profile.githubConnected
+                <Tabs.Panel id="account" className="space-y-3 pt-4">
+                  <SettingsCard
+                    icon={<GitBranch className="size-5 text-muted" />}
+                    title="GitHub"
+                    trailing={
+                      <span
+                        className={`truncate text-sm md:text-xs ${
+                          hasGitHubProblem ? "font-medium text-warning" : "text-muted"
+                        }`}
+                      >
+                        {hasGitHubProblem
+                          ? "Needs attention"
+                          : props.profile.githubConnected
                             ? `@${props.profile.githubLogin ?? props.profile.login}`
                             : "Not authorized"}
-                        </Chip>
+                      </span>
+                    }
+                  >
+                    <div className="flex flex-wrap gap-1.5">
+                      {REQUIRED_GITHUB_OAUTH_SCOPES.map((scope) => {
+                        const missing = props.missingGitHubScopes?.includes(scope);
+                        return (
+                          <code
+                            key={scope}
+                            className={`rounded-md px-2 py-1 font-mono text-xs ${
+                              missing
+                                ? "bg-warning-soft text-warning-soft-foreground"
+                                : "bg-default text-muted"
+                            }`}
+                          >
+                            {scope}
+                          </code>
+                        );
+                      })}
+                    </div>
+                    {hasGitHubProblem && (
+                      <div className="flex items-start gap-2.5 rounded-xl border border-warning/40 bg-warning-soft/40 p-3 text-sm text-foreground">
+                        <ShieldAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" />
+                        <p>
+                          {props.githubAuthError ??
+                            `Missing scope(s): ${props.missingGitHubScopes?.join(", ")}.`}{" "}
+                          <span className="text-muted">Sign out and back in to re-authorize.</span>
+                        </p>
                       </div>
-                      <p className="text-xs text-muted">
-                        Signing in with GitHub authorizes repository discovery, branches, pull
-                        requests, issues, and GitHub Actions workflows. OAuth tokens remain
-                        server-side in Clerk and are never exposed to the browser or sandboxes.
-                      </p>
-                      <div className="flex flex-wrap gap-1">
-                        {REQUIRED_GITHUB_OAUTH_SCOPES.map((scope) => {
-                          const missing = props.missingGitHubScopes?.includes(scope);
-                          return (
-                            <code
-                              key={scope}
-                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                                missing
-                                  ? "bg-warning-soft text-warning-soft-foreground"
-                                  : "bg-default/70 text-muted"
-                              }`}
-                            >
-                              {scope}
-                            </code>
-                          );
-                        })}
-                      </div>
-                      {(props.githubAuthError || (props.missingGitHubScopes?.length ?? 0) > 0) && (
-                        <div className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/40 p-2 text-[11px] text-foreground">
-                          <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-warning" />
-                          <div className="space-y-1">
-                            <p>
-                              {props.githubAuthError ??
-                                `Missing GitHub scope(s): ${props.missingGitHubScopes?.join(", ")}.`}
-                            </p>
-                            <p className="text-muted">
-                              Sign out and sign in with GitHub again to grant full permissions.
-                            </p>
-                          </div>
-                        </div>
-                      )}
-                    </Card.Content>
-                  </Card>
+                    )}
+                  </SettingsCard>
 
-                  {/* Built-in Cloudflare Workers AI & Local SQLite Replica Status */}
-                  <Card variant="secondary">
-                    <Card.Content className="p-3 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
-                          <Cpu className="size-3.5 text-accent" />
-                          <span>Cloudflare Workers AI</span>
-                        </span>
-                        <Chip size="sm" variant="soft" color="success">
-                          Built-in · Ready
-                        </Chip>
-                      </div>
-                      <p className="text-xs text-muted">
-                        Native inference through Cloudflare Workers AI bindings — no API keys or
-                        external AI subscriptions required.
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted">
-                        <code className="rounded bg-default/70 px-1.5 py-0.5 font-mono text-foreground">
-                          {activeModel}
-                        </code>
-                        <span className="inline-flex items-center gap-1">
-                          <Database className="size-3" />
-                          <span>
-                            Replica: {syncStatus.storageBackend} · rev {syncStatus.lastRev}
-                          </span>
-                        </span>
-                      </div>
-                    </Card.Content>
-                  </Card>
+                  <SettingsCard
+                    icon={<Cpu className="size-5 text-muted" />}
+                    title="Workers AI"
+                    trailing={<span className="text-sm text-muted md:text-xs">Ready</span>}
+                  >
+                    <code className="block truncate rounded-md bg-default px-2 py-1 font-mono text-xs text-foreground">
+                      {activeModel}
+                    </code>
+                    <span className="inline-flex items-center gap-1.5 text-sm text-muted md:text-xs">
+                      <Database aria-hidden="true" className="size-4" />
+                      <span>
+                        {syncStatus.storageBackend} · rev {syncStatus.lastRev}
+                      </span>
+                    </span>
+                  </SettingsCard>
                 </Tabs.Panel>
 
-                <Tabs.Panel id="preferences" className="pt-3 space-y-3">
-                  <div className="space-y-1.5">
-                    <span className="text-xs font-semibold">Appearance</span>
-                    <div className="flex gap-2">
+                <Tabs.Panel id="preferences" className="space-y-4 pt-4">
+                  <div className="space-y-2">
+                    <span className="text-sm font-medium text-muted">Appearance</span>
+                    <div role="group" aria-label="Appearance" className="grid grid-cols-3 gap-2">
                       {(
                         [
                           { id: "system", label: "System", icon: Monitor },
                           { id: "light", label: "Light", icon: Sun },
                           { id: "dark", label: "Dark", icon: Moon },
                         ] as const
-                      ).map(({ id, label, icon: Icon }) => (
-                        <Button
-                          key={id}
-                          size="sm"
-                          variant={props.profile.preferences.theme === id ? "primary" : "secondary"}
-                          onPress={() => props.onThemeChange(id)}
-                          className="inline-flex items-center gap-1.5 whitespace-nowrap"
-                        >
-                          <Icon className="size-3.5 shrink-0" />
-                          <span>{label}</span>
-                        </Button>
-                      ))}
+                      ).map(({ id, label, icon: Icon }) => {
+                        const selected = props.profile.preferences.theme === id;
+                        return (
+                          <Button
+                            key={id}
+                            size="lg"
+                            variant="secondary"
+                            aria-pressed={selected}
+                            onPress={() => props.onThemeChange(id)}
+                            className={`whitespace-nowrap ${
+                              selected ? "ring-2 ring-foreground" : "text-muted"
+                            }`}
+                          >
+                            <Icon />
+                            <span>{label}</span>
+                          </Button>
+                        );
+                      })}
                     </div>
                   </div>
 
                   <Separator />
 
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="space-y-1">
-                      <label htmlFor="monthly-budget" className="text-xs font-medium">
-                        Monthly spend cap (USD)
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <label htmlFor="monthly-budget" className="text-sm font-medium text-muted">
+                        Spend cap (USD)
                       </label>
                       <Input
                         id="monthly-budget"
                         type="number"
+                        inputMode="decimal"
                         value={budget}
                         onChange={(e) => setBudget(e.target.value)}
                         fullWidth
+                        className="h-12 text-base md:h-10 md:text-sm"
                       />
                     </div>
-                    <div className="space-y-1">
-                      <label htmlFor="max-sandboxes" className="text-xs font-medium">
-                        Max concurrent sandboxes
+                    <div className="space-y-1.5">
+                      <label htmlFor="max-sandboxes" className="text-sm font-medium text-muted">
+                        Max sandboxes
                       </label>
                       <Input
                         id="max-sandboxes"
                         type="number"
+                        inputMode="numeric"
                         value={maxSandboxes}
                         onChange={(e) => setMaxSandboxes(e.target.value)}
                         fullWidth
+                        className="h-12 text-base md:h-10 md:text-sm"
                       />
                     </div>
                   </div>
-                  <Button size="sm" variant="primary" onPress={() => void handleSaveLimits()}>
-                    Save limits
+                  <Button
+                    size="lg"
+                    variant="primary"
+                    onPress={() => void handleSaveLimits()}
+                    className="btn-solid"
+                  >
+                    Save
                   </Button>
                 </Tabs.Panel>
 
-                <Tabs.Panel id="usage" className="pt-3 space-y-3">
+                <Tabs.Panel id="usage" className="space-y-3 pt-4">
                   {usage ? (
                     <>
+                      <SpendMeter spent={usage.cost.totalVariableUsd} cap={usage.monthlyBudgetUsd} />
                       <div className="grid grid-cols-2 gap-2">
-                        <Card variant="secondary">
-                          <Card.Content className="p-3">
-                            <div className="text-[11px] text-muted">
-                              Estimated monthly variable
-                            </div>
-                            <div className="text-lg font-semibold tabular-nums">
-                              ${usage.cost.totalVariableUsd.toFixed(4)}
-                            </div>
-                            <div className="text-[11px] text-muted">
-                              Cap ${usage.monthlyBudgetUsd.toFixed(2)} · Idle $0.00/hr
-                            </div>
-                          </Card.Content>
-                        </Card>
-                        <Card variant="secondary">
-                          <Card.Content className="p-3">
-                            <div className="text-[11px] text-muted">Workers AI inference</div>
-                            <div className="text-lg font-semibold tabular-nums">
-                              ${usage.cost.workersAiInferenceUsd.toFixed(4)}
-                            </div>
-                            <div className="text-[11px] text-muted">
-                              {usage.counters.agentInputTokens.toLocaleString()} in ·{" "}
-                              {usage.counters.agentOutputTokens.toLocaleString()} out
-                            </div>
-                          </Card.Content>
-                        </Card>
-                        <Card variant="secondary">
-                          <Card.Content className="p-3">
-                            <div className="text-[11px] text-muted">Active sandboxes</div>
-                            <div className="text-lg font-semibold tabular-nums">
-                              {usage.activeSandboxes.length} / {usage.maxConcurrentSandboxes}
-                            </div>
-                            <div className="text-[11px] text-muted">
-                              {Math.round(usage.counters.sandboxActiveSeconds)}s active this month
-                            </div>
-                          </Card.Content>
-                        </Card>
-                        <Card variant="secondary">
-                          <Card.Content className="p-3">
-                            <div className="text-[11px] text-muted">Sandbox compute</div>
-                            <div className="text-lg font-semibold tabular-nums">
-                              ${usage.cost.sandboxComputeUsd.toFixed(4)}
-                            </div>
-                            <div className="text-[11px] text-muted">
-                              ${usage.cost.marginalHourlyActiveSandboxUsd.toFixed(4)}/hr active
-                            </div>
-                          </Card.Content>
-                        </Card>
+                        <Stat
+                          label="Inference"
+                          value={`$${usage.cost.workersAiInferenceUsd.toFixed(4)}`}
+                          detail={`${usage.counters.agentInputTokens.toLocaleString()} in · ${usage.counters.agentOutputTokens.toLocaleString()} out`}
+                        />
+                        <Stat
+                          label="Compute"
+                          value={`$${usage.cost.sandboxComputeUsd.toFixed(4)}`}
+                          detail={`$${usage.cost.marginalHourlyActiveSandboxUsd.toFixed(4)}/hr active`}
+                        />
+                        <Stat
+                          label="Sandboxes"
+                          value={`${usage.activeSandboxes.length} / ${usage.maxConcurrentSandboxes}`}
+                          detail={`${Math.round(usage.counters.sandboxActiveSeconds)}s this month`}
+                        />
                       </div>
-                      <p className="text-[11px] text-muted">{usage.cost.disclaimer}</p>
+                      <p className="text-xs leading-relaxed text-muted">{usage.cost.disclaimer}</p>
                     </>
                   ) : (
-                    <p className="text-xs text-muted">Loading usage estimates…</p>
+                    <p className="text-sm text-muted">Loading…</p>
                   )}
                 </Tabs.Panel>
               </Tabs>
-            </Modal.Body>
-            <Modal.Footer className="flex items-center justify-between">
+            </div>
+
+            <div className="safe-bottom flex shrink-0 items-center justify-between border-t border-border/60 px-4 py-3">
               <Button
-                size="sm"
-                variant="danger-soft"
+                size="lg"
+                variant="ghost"
                 onPress={props.onLogout}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap"
+                className="whitespace-nowrap text-muted"
               >
-                <LogOut className="size-3.5 shrink-0" />
+                <LogOut />
                 <span>Sign out</span>
               </Button>
-              <Button size="sm" variant="secondary" onPress={() => props.onOpenChange(false)}>
-                Done
-              </Button>
-            </Modal.Footer>
-          </Modal.Dialog>
-        </Modal.Container>
-      </Modal.Backdrop>
-    </Modal>
+            </div>
+          </Drawer.Dialog>
+        </Drawer.Content>
+      </Drawer.Backdrop>
+    </Drawer>
+  );
+}
+
+function SettingsCard(props: {
+  icon: React.ReactNode;
+  title: string;
+  trailing?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="space-y-3 rounded-2xl border border-border bg-surface-secondary/50 p-4">
+      <div className="flex items-center justify-between gap-3">
+        <span className="inline-flex items-center gap-2.5 text-base font-semibold md:text-sm">
+          {props.icon}
+          <span>{props.title}</span>
+        </span>
+        {props.trailing}
+      </div>
+      {props.children}
+    </section>
+  );
+}
+
+function Stat(props: { label: string; value: string; detail: string }) {
+  return (
+    <div className="space-y-0.5 rounded-2xl border border-border bg-surface-secondary/50 p-4">
+      <div className="text-sm text-muted md:text-xs">{props.label}</div>
+      <div className="text-xl font-semibold tabular-nums">{props.value}</div>
+      <div className="text-xs text-muted">{props.detail}</div>
+    </div>
+  );
+}
+
+/** Spend against the monthly cap. Neutral until the cap is close — then it asks for attention. */
+function SpendMeter(props: { spent: number; cap: number }) {
+  const ratio = props.cap > 0 ? Math.min(props.spent / props.cap, 1) : 0;
+  const near = ratio >= 0.8;
+  return (
+    <div className="space-y-3 rounded-2xl border border-border bg-surface-secondary/50 p-4">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-sm text-muted md:text-xs">Spend</span>
+        <span className="text-sm text-muted tabular-nums md:text-xs">of ${props.cap.toFixed(2)}</span>
+      </div>
+      <div className="text-2xl font-semibold tabular-nums">${props.spent.toFixed(4)}</div>
+      <div
+        role="meter"
+        aria-label="Spend against monthly cap"
+        aria-valuemin={0}
+        aria-valuemax={props.cap}
+        aria-valuenow={Math.min(props.spent, props.cap)}
+        className="h-1.5 overflow-hidden rounded-full bg-default"
+      >
+        <div
+          className={`h-full rounded-full ${near ? "bg-warning" : "bg-foreground/70"}`}
+          style={{ width: `${Math.round(ratio * 100)}%` }}
+        />
+      </div>
+    </div>
   );
 }
