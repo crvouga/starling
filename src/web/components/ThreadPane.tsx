@@ -49,6 +49,7 @@ import {
 } from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
+import { useThreadSubscription } from "../../sync/react.tsx";
 import { ApprovalPromptCard, MessageCard, ToolStepCard } from "#ui-kit";
 
 interface ThreadPaneProps {
@@ -102,6 +103,11 @@ function normalizeSection(section: string): ThreadSection {
 
 export function ThreadPane(props: ThreadPaneProps) {
   const { thread } = props;
+  // Opening a thread loads ONLY this conversation (cached rows show instantly) and keeps it live
+  // while mounted; switching away closes its socket. Token streaming arrives as an in-memory overlay.
+  const conversation = useThreadSubscription(thread?.id ?? null);
+  const loadingConversation =
+    thread !== null && !conversation.synced && !conversation.cached && !conversation.error;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [settleModalOpen, setSettleModalOpen] = useState(false);
@@ -373,11 +379,15 @@ export function ThreadPane(props: ThreadPaneProps) {
         <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
-              <EmptyState className="items-center text-center">
-                <h2 className="text-xl font-medium tracking-tight text-foreground">
-                  What are we working on?
-                </h2>
-              </EmptyState>
+              {loadingConversation ? (
+                <Spinner size="sm" aria-label="Loading conversation" />
+              ) : (
+                <EmptyState className="items-center text-center">
+                  <h2 className="text-xl font-medium tracking-tight text-foreground">
+                    What are we working on?
+                  </h2>
+                </EmptyState>
+              )}
             </div>
           ) : (
             <>

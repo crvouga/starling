@@ -23,7 +23,6 @@ import {
   Moon,
   MoreHorizontal,
   Plus,
-  RotateCcw,
   Server,
   ShieldCheck,
   Terminal,
@@ -107,12 +106,17 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const runSandboxSleep = async (sandboxId: string) => {
+  const runSandboxSleep = async () => {
+    if (!thread) return;
     setBusy(true);
     setNotice(null);
     try {
-      await api.controlSandbox(sandboxId, "sleep");
-      setNotice("Sandbox checkpointed & sleeping ($0/hr)");
+      const res = await api.sleepThreadSandbox(thread.id);
+      setNotice(
+        res.released
+          ? "Workspace saved & sleeping ($0/hr)"
+          : "Workspace is busy — try again when the agent is idle",
+      );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
@@ -120,14 +124,21 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     }
   };
 
-  const runEmulatorReset = async () => {
-    if (!thread) return;
+  /** Previews are served from signed, short-lived URLs minted per click and opened in a NEW tab. */
+  const openPreview = async (resource: ResourceAssociation) => {
+    const port = resource.metadata.port;
+    if (!thread || !port) return;
+    // Open synchronously so the browser attributes the tab to the user's click.
+    const tab = window.open("about:blank", "_blank");
+    if (tab) tab.opener = null;
     setBusy(true);
     setNotice(null);
     try {
-      await api.controlEmulator(thread.id, { type: "reset" });
-      setNotice("Emulator reset cleanly");
+      const { url } = await api.createThreadPreview(thread.id, port);
+      if (tab) tab.location.href = url;
+      else window.open(url, "_blank", "noopener,noreferrer");
     } catch (err) {
+      tab?.close();
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -151,6 +162,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     <ul aria-label="Associated resources" className="space-y-0.5">
       {items.map((resource) => {
         const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
+        const isSignedPreview = resource.type === "preview" && !resource.url && Boolean(resource.metadata.port);
         return (
           <li
             key={resource.id}
@@ -160,6 +172,14 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               href={href}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={
+                isSignedPreview
+                  ? (event) => {
+                      event.preventDefault();
+                      void openPreview(resource);
+                    }
+                  : undefined
+              }
               className="flex min-w-0 flex-1 items-center gap-2 text-left"
             >
               <span className="shrink-0">
@@ -200,7 +220,8 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   onAction={(key) => {
                     const k = String(key);
                     if (k === "open") {
-                      window.open(href, "_blank", "noopener,noreferrer");
+                      if (isSignedPreview) void openPreview(resource);
+                      else window.open(href, "_blank", "noopener,noreferrer");
                     } else if (k === "toggle_role") {
                       props.onToggleRole(
                         resource.id,
@@ -210,10 +231,8 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                       props.onSendIntent(
                         composeIntentInstruction({ intentId: "fix_ci", resource }).text,
                       );
-                    } else if (k === "sleep_sandbox" && resource.metadata.sandboxId) {
-                      void runSandboxSleep(resource.metadata.sandboxId);
-                    } else if (k === "reset_emulator") {
-                      void runEmulatorReset();
+                    } else if (k === "sleep_sandbox") {
+                      void runSandboxSleep();
                     } else if (
                       k === "sim_ci_fail" &&
                       resource.metadata.owner &&
@@ -291,19 +310,12 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                       </span>
                     </Dropdown.Item>
                   )}
-                  {resource.type === "sandbox" && resource.metadata.sandboxId && (
+                  {(resource.type === "sandbox" ||
+                    resource.availableActions.some((a) => a.kind === "sleep_sandbox")) && (
                     <Dropdown.Item id="sleep_sandbox">
                       <span className="inline-flex items-center gap-2 text-xs">
                         <Moon className="size-3.5 text-muted" />
                         <span>Checkpoint &amp; sleep</span>
-                      </span>
-                    </Dropdown.Item>
-                  )}
-                  {resource.type === "mockingbird_fleet" && (
-                    <Dropdown.Item id="reset_emulator">
-                      <span className="inline-flex items-center gap-2 text-xs">
-                        <RotateCcw className="size-3.5 text-muted" />
-                        <span>Reset emulator</span>
                       </span>
                     </Dropdown.Item>
                   )}

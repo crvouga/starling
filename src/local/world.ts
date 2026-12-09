@@ -42,6 +42,8 @@ export interface WorldOptions {
   readonly config?: { maxAgentSteps?: number; maxRunTokens?: number };
   /** Use real timers for alarms (development host) instead of explicit `advance()` (tests). */
   readonly realTimers?: boolean;
+  /** Origin embedded in enrollment commands and webhook config (default: a fake https origin). */
+  readonly appOrigin?: string;
 }
 
 interface Alarm {
@@ -155,7 +157,7 @@ export class World {
       keepAlive: (p) => this.#track(p),
       cloudflareApi: () => this.#fakeCloudflare(),
       config: {
-        appOrigin: "https://starling.test",
+        appOrigin: this.#options.appOrigin ?? "https://starling.test",
         imageRefs: { cloudflared: "x@sha256:" + "a".repeat(64), opensandbox: "y@sha256:" + "b".repeat(64), runtime: "z@sha256:" + "c".repeat(64) },
       },
       clock: this.clock,
@@ -202,7 +204,7 @@ export class World {
       broadcast: (m) => this.#fanOut(node.listeners, m),
       setAlarm: async (at) => this.#setAlarm(`thread:${userId}:${threadId}`, at, () => this.#threadNode(userId, threadId).runtime.alarm()),
       keepAlive: (p) => this.#track(p),
-      config: { ...this.#options.config, defaultModel: this.#options.defaultModel, webhookSecret: "whsec_test", appOrigin: "https://starling.test" },
+      config: { ...this.#options.config, defaultModel: this.#options.defaultModel, webhookSecret: "whsec_test", appOrigin: this.#options.appOrigin ?? "https://starling.test" },
       clock: this.clock,
     });
   }
@@ -288,8 +290,8 @@ export class World {
     let n = 0;
     return {
       hostnameFor: (id: string) => `${id.replaceAll("_", "-")}.machines.test`,
-      createTunnel: async () => ({ id: `tun_${++n}`, token: "tunnel-token" }),
-      getTunnelToken: async () => "tunnel-token",
+      createTunnel: async () => ({ id: `tun_${++n}`, token: "tunnel-token-".padEnd(40, "x") }),
+      getTunnelToken: async () => "tunnel-token-".padEnd(40, "x"),
       putTunnelIngress: async () => undefined,
       createDnsRecord: async () => ({ id: `dns_${n}` }),
       findDnsRecordId: async () => `dns_${n}`,
@@ -306,9 +308,11 @@ export class World {
   /** Simulates a Thread DO restart: in-memory state is lost, SQLite survives, recovery runs. */
   async restartThread(userId: string, threadId: string): Promise<void> {
     const node = this.#threadNode(userId, threadId);
+    node.runtime.crash();
     this.#bootThread(node);
     await node.runtime.recoverOnStart();
-    await this.settle();
+    // No settle(): the dead process's in-flight work may still be parked on something the caller controls.
+    await new Promise((r) => setImmediate(r));
   }
 
   /** Simulates a User DO restart. */

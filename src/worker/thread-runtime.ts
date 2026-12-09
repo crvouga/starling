@@ -101,6 +101,7 @@ export class ThreadRuntime {
   #holdDepth = 0;
   #held: SyncPatch[] = [];
   #flushing: Promise<void> | null = null;
+  #crashed = false;
 
   constructor(ports: ThreadRuntimePorts) {
     this.#p = ports;
@@ -118,7 +119,18 @@ export class ThreadRuntime {
   async recoverOnStart(): Promise<void> {
     if (!this.#store.getMeta()) return;
     this.#recover();
+    // Tell the User DO right away (best effort); the outbox + alarm retry covers a failure here.
+    await this.#flushOutbox().catch(() => undefined);
     await this.#armAlarm();
+  }
+
+  /**
+   * Simulates process death (tests, fault injection): the runner stops and nothing in this
+   * instance writes to storage or talks to the User DO again. Durable state is untouched.
+   */
+  crash(): void {
+    this.#crashed = true;
+    this.#abort?.abort();
   }
 
   /** Resolves when the active agent loop (if any) has finished. For tests and graceful drains. */
@@ -216,6 +228,10 @@ export class ThreadRuntime {
         case "interrupt": {
           const out = this.#store.interrupt(`cmd:${command.opId}`);
           if (out.cancelledRunIds.length > 0) this.#abort?.abort();
+          break;
+        }
+        case "import_legacy": {
+          this.#store.importLegacyRows(command.table, command.rows);
           break;
         }
         case "lease_fenced": {
@@ -354,6 +370,7 @@ export class ThreadRuntime {
   // ---------------------------------------------------------------------------
 
   async #callUser(op: ThreadToUserOp): Promise<ThreadToUserResult> {
+    if (this.#crashed) throw new Error("Thread runtime has crashed");
     const meta = this.#store.getMeta();
     if (!meta) throw new Error("Thread is not initialized");
     const user = this.#p.user(meta.ownerUserId);
@@ -372,11 +389,12 @@ export class ThreadRuntime {
 
   /** Delivers due outbox entries in order; stops at the first failure so ordering is preserved. */
   #flushOutbox(): Promise<void> {
-    if (this.#flushing) return this.#flushing;
+    if (this.#flushing || this.#crashed) return this.#flushing ?? Promise.resolve();
     const meta = this.#store.getMeta();
     if (!meta) return Promise.resolve();
     const user = this.#p.user(meta.ownerUserId);
     this.#flushing = (async () => {
+      await null; // start asynchronously so the assignment below always precedes the cleanup in `finally`
       try {
         for (let guard = 0; guard < 8; guard++) {
           const due = this.#store.dueOps(25);
@@ -392,6 +410,7 @@ export class ThreadRuntime {
           }
         }
       } finally {
+        // Synchronous with the last due-check: no window where a new op sees a finished flush as in flight.
         this.#flushing = null;
       }
     })();
@@ -403,7 +422,23 @@ export class ThreadRuntime {
   // ---------------------------------------------------------------------------
 
   #recover(): void {
-    const { next } = this.#store.recoverOrphanedRuns();
+    const { failed, next } = this.#store.recoverOrphanedRuns();
+    // A run interrupted by a restart never reported its usage; settle with zero so the User DO releases
+    // the run's budget reservation (same opId as the normal path, so a late duplicate is a no-op).
+    const meta = this.#store.getMeta();
+    if (meta) {
+      for (const runId of failed) {
+        this.#store.enqueueOp({
+          kind: "settle_run",
+          opId: `settle:${runId}`,
+          threadId: meta.threadId,
+          runId,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+        });
+      }
+    }
     if (next) this.#startRunner({ runId: next.runId, effort: next.effort });
   }
 
@@ -549,6 +584,7 @@ export class ThreadRuntime {
     } finally {
       if (timer !== null) clearTimeout(timer);
     }
+    if (this.#crashed) return null;
     if (abort.signal.aborted) result = { ...result, status: "cancelled" };
 
     // Usage settles the reservation (durable, idempotent), whatever the outcome.

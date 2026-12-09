@@ -1,4 +1,3 @@
-import type { SandboxLifecycleSnapshot } from "../domain/sandbox.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import type {
   LocalWebhookSimulationInput,
@@ -53,9 +52,28 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export interface MachineEnrollment {
+  readonly machineId: string;
+  /** The generated `curl … | docker compose …` command. Shown once; never stored by the client. */
+  readonly command: string;
+  readonly expiresAtMs: number;
+}
+
+export interface MachineVerification {
+  readonly ok: boolean;
+  readonly reason?: string;
+}
+
+export interface AutomationCredentialSummary {
+  readonly id: string;
+  readonly label: string;
+  readonly createdAtMs: number;
+  readonly revoked: boolean;
+}
+
 /**
  * Minimal non-domain HTTP client for authentication bootstrap, private usage reports,
- * GitHub repo discovery, and privileged sandbox/emulator controls.
+ * GitHub repo discovery, and privileged compute / automation controls.
  * All domain reads and writes flow exclusively through local SQLite (`useQuery` / `useMutation`).
  */
 export const api = {
@@ -69,25 +87,49 @@ export const api = {
   getUsage: () => requestJson<UserUsageReport>("/api/usage"),
   listGitHubRepos: () =>
     requestJson<{ repos: GitHubRepoSummary[]; authError?: string | null }>("/api/github/repos"),
-  controlEmulator: (
-    threadId: string,
-    payload:
-      | { type: "reset" }
-      | { type: "clock_advance"; value: string | number }
-      | { type: "clock_freeze"; frozen: boolean }
-      | { type: "clock_set"; value: string }
-      | { type: "snapshot_export" }
-      | { type: "inject_fault"; service: string; status: number; path?: string },
-  ) =>
-    requestJson<{ ok: true; detail?: unknown }>(
-      `/api/threads/${encodeURIComponent(threadId)}/emulator`,
-      { method: "POST", body: JSON.stringify(payload) },
+
+  // ---- Compute (Settings → Compute) ----
+  beginMachineEnrollment: (name: string) =>
+    requestJson<MachineEnrollment>("/api/compute/machines", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+  verifyMachine: (machineId: string) =>
+    requestJson<MachineVerification>(`/api/compute/machines/${encodeURIComponent(machineId)}/verify`, {
+      method: "POST",
+    }),
+  revokeMachine: (machineId: string) =>
+    requestJson<{ ok: true; infraCleanup: "complete" | "incomplete" }>(
+      `/api/compute/machines/${encodeURIComponent(machineId)}`,
+      { method: "DELETE" },
     ),
-  controlSandbox: (sandboxId: string, action: "wake" | "sleep" | "checkpoint" | "status") =>
-    requestJson<{ sandbox: SandboxLifecycleSnapshot }>(
-      `/api/sandboxes/${encodeURIComponent(sandboxId)}/${action}`,
-      { method: "POST" },
+
+  // ---- Thread workspace ----
+  /** "Checkpoint & sleep": saves the workspace and releases the compute. The conversation is unaffected. */
+  sleepThreadSandbox: (threadId: string) =>
+    requestJson<{ released: boolean }>(`/api/threads/${encodeURIComponent(threadId)}/sandbox/sleep`, {
+      method: "POST",
+    }),
+  /** A short-lived signed preview URL; open it in a NEW browser tab. */
+  createThreadPreview: (threadId: string, port: number) =>
+    requestJson<{ url: string; expiresAtMs: number }>(
+      `/api/threads/${encodeURIComponent(threadId)}/preview`,
+      { method: "POST", body: JSON.stringify({ port }) },
     ),
+
+  // ---- External automation ----
+  listAutomationCredentials: () =>
+    requestJson<{ credentials: AutomationCredentialSummary[] }>("/api/automation/credentials"),
+  /** The secret is returned exactly once. */
+  createAutomationCredential: (label: string) =>
+    requestJson<{ id: string; secret: string }>("/api/automation/credentials", {
+      method: "POST",
+      body: JSON.stringify({ label }),
+    }),
+  revokeAutomationCredential: (id: string) =>
+    requestJson<{ ok: true }>(`/api/automation/credentials/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
   simulateWebhook: (params: LocalWebhookSimulationInput) =>
     requestJson<LocalWebhookSimulationResult>("/api/dev/simulate-webhook", {
       method: "POST",

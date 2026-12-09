@@ -21,7 +21,9 @@
     "bench": "node scripts/run-benchmarks.ts",
     "verify": "npm run arch:check && npm run check && npm test && npm run build",
     "deploy": "wrangler deploy",
-    "demo:test": "vitest run tests/commerce-demo.test.ts"
+    "demo:test": "vitest run tests/commerce-demo.test.ts",
+    "provision": "node scripts/provision-cloudflare.ts",
+    "test:nightly": "FAST_CHECK_NUM_RUNS=5000 vitest run"
   },
   "dependencies": {
     "@clerk/backend": "^3.37.0",
@@ -30,12 +32,12 @@
     "@heroui/react": "3.2.9",
     "@heroui/styles": "3.2.9",
     "@octokit/rest": "22.0.1",
-    "@octokit/webhooks-methods": "6.0.0",
     "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
     "hono": "4.13.22",
     "lucide-react": "1.81.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
+    "yaml": "2.9.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -44,7 +46,6 @@
     "@crvouga/mockingbird-service-aws": "0.21.1",
     "@crvouga/mockingbird-service-github": "1.22.1",
     "@crvouga/mockingbird-service-postgres": "3.27.1",
-    "@crvouga/mockingbird-service-redis": "2.23.1",
     "@crvouga/mockingbird-service-resend": "3.21.1",
     "@crvouga/mockingbird-service-stripe": "3.23.1",
     "@playwright/test": "1.65.1",

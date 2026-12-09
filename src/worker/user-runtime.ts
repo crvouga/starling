@@ -278,6 +278,7 @@ export class UserRuntime {
     if (this.#delivering) return this.#delivering;
     const userId = this.#store.getProfile().userId;
     this.#delivering = (async () => {
+      await null; // start asynchronously so the assignment below precedes the cleanup in `finally`
       try {
         for (let guard = 0; guard < 8; guard++) {
           const due = this.#store.dueCommands(20);

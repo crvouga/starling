@@ -747,6 +747,14 @@ export class ThreadStore {
       for (const raw of rows) {
         const clean = sanitizeRowForReplication(table, raw);
         clean.thread_id = meta.threadId;
+        if (table === "runs" && ["running", "queued", "waiting_approval", "waiting_input"].includes(String(clean.status))) {
+          // No runner survives the cutover: surface a clear, retryable failure instead of a phantom run.
+          clean.status = "failed";
+          clean.error_code = "RUN_INTERRUPTED";
+          clean.error_message = "The agent run was interrupted by the platform upgrade. Send a message to continue.";
+          clean.completed_at_ms = this.#clock.now();
+        }
+        if (table === "messages") clean.streaming = 0;
         const cols = schema.columns;
         this.#sql.exec(
           `INSERT OR IGNORE INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,

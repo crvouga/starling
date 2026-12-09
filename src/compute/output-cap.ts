@@ -7,7 +7,10 @@ export class CappedOutput {
   #bytes = 0;
   truncated = false;
 
-  constructor(readonly maxBytes: number) {}
+  readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    this.maxBytes = maxBytes;
+  }
 
   push(chunk: Uint8Array): void {
     const room = this.maxBytes - this.#bytes;

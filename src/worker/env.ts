@@ -1,6 +1,6 @@
 import type { ClerkAuthConfig } from "../integrations/clerk/auth.ts";
 import type { WorkersAiBinding } from "../integrations/workers-ai/agent.ts";
-import type { ComputeHost } from "../compute/cloudflare.ts";
+import type { ComputeHost } from "./compute-host.ts";
 import type { ThreadDO } from "./thread-do.ts";
 import type { UserDO } from "./user-do.ts";
 

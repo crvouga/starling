@@ -346,7 +346,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           title: "Open Settings",
           subtitle: "Connections, preferences, and usage limits",
           shortcut: "⌘,",
-          keywords: "settings preferences usage limits workers ai github",
+          keywords: "settings preferences usage limits workers ai github compute machines connect machine automation credentials",
           icon: <Settings className="size-3.5 shrink-0 text-muted" />,
           onSelect: props.onOpenSettings,
         },

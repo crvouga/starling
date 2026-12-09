@@ -75,6 +75,7 @@ export const PRIVATE_SERVER_TABLES = [
   "private_enrollments",
   "private_automation_credentials",
   "private_processed_ops",
+  "private_fenced_environments",
   "private_outbox",
   "_server_revisions",
   "_server_processed_mutations",

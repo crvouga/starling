@@ -9,6 +9,8 @@ Everything except the one-time external bootstrap below is automated by GitHub A
 | [`rollback.yml`](../.github/workflows/rollback.yml) | manual | `wrangler rollback` (previous deployment, or a given version id) + smoke test. |
 | [`nightly.yml`](../.github/workflows/nightly.yml) | cron, manual | High-iteration property/simulation tests, Playwright e2e, benchmarks (artifact), and an optional real-Cloudflare tunnel/DNS lifecycle check (skipped when credentials are absent). |
 
+Target budgets: PR checks 1-2 minutes, `main` (verify + image + deploy) 5-10 minutes, nightly 45-60 minutes. Property tests run with `FAST_CHECK_NUM_RUNS` = 50 by default and 5000 nightly (`npm run test:nightly` reproduces it locally). These are targets, not measurements: no workflow has been run yet.
+
 ---
 
 ## 1. One-time bootstrap (external, manual)
@@ -134,7 +136,7 @@ test "$(curl -s -o /dev/null -w '%{http_code}' "${BASE_URL}/enroll/ste_bogus.bog
 
 - **Automatic**: if the smoke step fails, `main.yml` runs `wrangler rollback --yes` (no version id = previous deployment). No version id has to be captured beforehand.
 - **Manual**: dispatch `rollback.yml` with the environment, an optional version id (`npx wrangler deployments list`), and a reason. Or locally: `npx wrangler rollback [<VERSION_ID>] [--env staging] --yes`.
-- **What rollback does not undo**: Durable Object migrations and SQLite data. The `v2` migration deleted `SandboxDO`; a version that still expects it cannot be rolled back to. Keep `UserDO` / `ThreadDO` schema changes additive, bump `SYNC_SCHEMA_VERSION` for breaking replica layout changes, and note that R2 checkpoints are immutable per id and retained 14 days (latest verified exempt). Rollback of container image changes is UNVERIFIED; the runtime image digest is a Worker var, so it follows the Worker version.
+- **What rollback does not undo**: Durable Object migrations and SQLite data. The `v2` migration deleted `SandboxDO`; a version that still expects it cannot be rolled back to. Keep `UserDO` / `ThreadDO` schema changes additive, bump `SYNC_SCHEMA_VERSION` for breaking replica layout changes, and note that R2 checkpoints are immutable per id (the User DO keeps the latest 3 per sandbox). Rollback of container image changes is UNVERIFIED; the runtime image digest is a Worker var, so it follows the Worker version.
 
 ---
 

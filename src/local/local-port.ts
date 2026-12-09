@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -35,7 +35,9 @@ export class LocalDirRawPort implements RawExecutionPort {
   /** Number of environments this port has been (re)created from; > 1 means it was recreated in place. */
   creates = 0;
 
-  constructor(readonly backend: ComputeBackend = "cloudflare") {
+  readonly backend: ComputeBackend;
+  constructor(backend: ComputeBackend = "cloudflare") {
+    this.backend = backend;
     mkdirSync(this.workspaceDir, { recursive: true });
   }
 
@@ -73,6 +75,7 @@ export class LocalDirRawPort implements RawExecutionPort {
 
   /** Simulates the physical environment disappearing. Workspace contents are lost. */
   kill(): void {
+    spawnSync("node", [SUPERVISOR_PATH, "process", "stop", "--all"], { env: { ...process.env, ...this.supervisorEnv() } });
     this.gone = true;
     rmSync(this.root, { recursive: true, force: true });
   }

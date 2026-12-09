@@ -30,7 +30,7 @@ export default defineConfig({
   ],
   webServer: {
     command:
-      "rm -rf .wrangler/e2e-state && node scripts/dev-server.ts --port 18797 --preview-port 18798 --state-dir .wrangler/e2e-state --no-open",
+      "node scripts/dev-server.ts --port 18797 --preview-port 18798 --no-open",
     url: "http://127.0.0.1:18797/healthz",
     reuseExistingServer: false,
     timeout: 45_000,
