@@ -144,6 +144,12 @@ npx wrangler secret put PREVIEW_SIGNING_SECRET --env staging
 
 ## 5. DNS, Routes & Wildcard TLS Setup
 
+### Registrar delegation (required once)
+
+Worker routes only receive traffic when the registrar delegates `starling.codes` to Cloudflare. The **Deploy** workflow runs `scripts/ensure-dns.ts` after `wrangler deploy`: it finds (or creates) the Cloudflare zone, ensures proxied placeholder records for the control-plane host and preview wildcard (replacing stale registrar parking records), and **fails with the exact nameservers to set** while delegation is missing. Set those nameservers at the registrar, then re-run Deploy. The API token needs Zone:Read and DNS:Edit (Zone:Edit only if the zone must be created).
+
+Until delegation propagates, the Worker is reachable at its `workers.dev` URL. `ADDITIONAL_APP_ORIGINS` in `wrangler.jsonc` lists that origin so Clerk tokens and CSRF checks are accepted there too.
+
 ### Control Plane Domains
 Attach Worker Routes or Custom Domains in Cloudflare Dashboard (zone: `starling.codes`):
 

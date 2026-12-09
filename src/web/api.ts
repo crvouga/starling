@@ -11,6 +11,7 @@ export interface MeResponse {
   readonly profile?: UserProfile;
   readonly workersAiModel?: string;
   readonly authMode: "clerk" | "local_dev" | "unconfigured";
+  readonly authError?: string | null;
   readonly clerkPublishableKey?: string | null;
   readonly allowLocalDevLogin: boolean;
   readonly emulatorMode?: boolean;

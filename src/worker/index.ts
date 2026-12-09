@@ -16,6 +16,7 @@ import type { StarlingControlPlane } from "./control-plane.ts";
 import {
   DirectoryBackupGateway,
   Outbound,
+  parseOriginList,
   S3Gateway,
   SandboxDO,
   UserDO,
@@ -34,16 +35,18 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     env.PREVIEW_SIGNING_SECRET ?? "dev-ephemeral-preview-secret-configure-in-production";
   const allowLocalDevLogin = env.ALLOW_LOCAL_DEV_LOGIN === "true";
 
+  const additionalOrigins = parseOriginList(env.ADDITIONAL_APP_ORIGINS);
   const clerkConfig: ClerkAuthConfig = {
     publishableKey: env.CLERK_PUBLISHABLE_KEY ?? null,
     secretKey: env.CLERK_SECRET_KEY ?? null,
     jwtKey: env.CLERK_JWT_KEY ?? null,
-    authorizedParties: [appOrigin],
+    authorizedParties: [appOrigin, ...additionalOrigins],
   };
   const clerkActive = isClerkConfigured(clerkConfig);
 
   return {
     appOrigin,
+    additionalOrigins,
     previewOrigin: `https://${previewDomain}`,
     workersAiModel,
     previewSigningSecret,

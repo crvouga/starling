@@ -347,6 +347,8 @@ function ClerkAuthenticatedShell(props: {
   const clerk = useClerk();
   const [me, setMe] = useState<MeResponse | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
+  const [meError, setMeError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
 
   const getTokenStable = useCallback(() => getToken(), [getToken]);
 
@@ -360,14 +362,25 @@ function ClerkAuthenticatedShell(props: {
     setAuthTokenProvider(getTokenStable);
     let active = true;
     setLoadingProfile(true);
+    setMeError(null);
     api
       .getMe()
       .then((res) => {
         if (!active) return;
         setMe(res);
-        if (res.profile) {
-          applyTheme(res.profile.preferences.theme);
+        if (!res.authenticated || !res.profile) {
+          setMeError(
+            res.authError
+              ? `The server rejected your session: ${res.authError}`
+              : "The server did not accept your session.",
+          );
+          return;
         }
+        applyTheme(res.profile.preferences.theme);
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setMeError(err instanceof Error ? err.message : "Could not reach the server.");
       })
       .finally(() => {
         if (active) setLoadingProfile(false);
@@ -375,7 +388,7 @@ function ClerkAuthenticatedShell(props: {
     return () => {
       active = false;
     };
-  }, [isLoaded, isSignedIn, userId, getTokenStable]);
+  }, [isLoaded, isSignedIn, userId, getTokenStable, retrySeq]);
 
   if (!isLoaded) {
     return (
@@ -391,7 +404,24 @@ function ClerkAuthenticatedShell(props: {
         <LoginRequiredModal mode="clerk" allowLocalDevLogin={false} />
       </Show>
       <Show when="signed-in">
-        {loadingProfile || !me?.authenticated || !me.profile || !userId ? (
+        {meError && !loadingProfile ? (
+          <div className="flex h-full flex-col items-center justify-center gap-4 bg-background p-6 text-center">
+            <p className="text-foreground">Starling could not load your workspace.</p>
+            <p className="max-w-md text-sm text-muted">{meError}</p>
+            <div className="flex gap-2">
+              <Button onPress={() => setRetrySeq((n) => n + 1)}>Retry</Button>
+              <Button
+                variant="secondary"
+                onPress={() => {
+                  setAuthTokenProvider(null);
+                  void clerk.signOut();
+                }}
+              >
+                Sign out
+              </Button>
+            </div>
+          </div>
+        ) : loadingProfile || !me?.authenticated || !me.profile || !userId ? (
           <div className="flex h-full items-center justify-center bg-background">
             <Spinner />
           </div>

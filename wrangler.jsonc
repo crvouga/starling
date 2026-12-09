@@ -58,6 +58,7 @@
   "vars": {
     "APP_ORIGIN": "https://starling.codes",
     "PREVIEW_DOMAIN": "preview.starling.codes",
+    "ADDITIONAL_APP_ORIGINS": "https://starling.crvouga.workers.dev",
     "CLERK_APPLICATION_ID": "app_3NDv5ePG46m06SIFWzAEdUqx9oY",
     "WORKERS_AI_MODEL": "@cf/deepseek-ai/deepseek-v4-flash-0731",
     "GITHUB_API_URL": "https://api.github.com",
