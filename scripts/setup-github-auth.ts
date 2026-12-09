@@ -42,14 +42,29 @@ interface RunResult {
   readonly stderr: string;
 }
 
-function run(cmd: readonly string[], opts: { input?: string; inherit?: boolean } = {}): RunResult {
+function run(
+  cmd: readonly string[],
+  opts: { input?: string; inherit?: boolean; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+): RunResult {
   const [bin, ...args] = cmd;
   const res = spawnSync(bin as string, args, {
     input: opts.input,
     encoding: "utf8",
+    env: opts.env ?? process.env,
+    timeout: opts.timeoutMs,
     stdio: opts.inherit ? "inherit" : ["pipe", "pipe", "pipe"],
   });
   return { ok: res.status === 0, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+}
+
+/**
+ * Environment for every Clerk CLI call (see `prepareKeyring` for why it may be altered).
+ */
+let clerkEnv: NodeJS.ProcessEnv = process.env;
+
+/** Clerk CLI invocation that never touches the OS keyring when it is locked. */
+function clerk(args: readonly string[], opts: { inherit?: boolean; timeoutMs?: number } = {}): RunResult {
+  return run([...CLERK, ...args], { ...opts, env: clerkEnv });
 }
 
 function openUrl(url: string): void {
@@ -112,13 +127,7 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-/**
- * On Linux the Clerk CLI stores its token in the GNOME keyring. When the login keyring is
- * locked, the CLI finishes the browser sign-in and then hangs on "Completing authentication"
- * waiting for an unlock dialog that is easy to miss. Tell the user up front.
- */
-function warnIfKeyringLocked(): void {
-  if (process.platform !== "linux") return;
+function keyringLocked(): boolean {
   const res = run([
     "gdbus",
     "call",
@@ -132,24 +141,45 @@ function warnIfKeyringLocked(): void {
     "org.freedesktop.Secret.Collection",
     "Locked",
   ]);
-  if (res.ok && res.stdout.includes("true")) {
-    console.log(
-      c.red(
-        "! Your login keyring is locked. After you approve in the browser, an “Unlock Keyring” dialog will appear on your desktop: enter your login password there or sign-in will hang.",
-      ),
-    );
-  }
+  return res.ok && res.stdout.includes("true");
 }
 
-function ensureLoggedIn(): void {
-  const whoami = run([...CLERK, "whoami"]);
+/**
+ * The Clerk CLI saves its token in the OS keyring. A locked GNOME keyring makes it block
+ * forever on an unlock dialog that appears on the machine's own screen (invisible over SSH /
+ * remote sessions). So: unlock it right here with the login password (never stored or echoed),
+ * and if that is skipped or fails, point the CLI at a dead D-Bus address so the keyring call
+ * fails immediately and the CLI uses its credentials file instead of hanging.
+ */
+async function prepareKeyring(): Promise<void> {
+  if (process.platform !== "linux" || !keyringLocked()) return;
+  console.log(c.dim("  Your login keyring is locked; the Clerk CLI would hang waiting to unlock it."));
+  const password = await askHidden("  Linux login password to unlock it (Enter to skip):");
+  if (password) {
+    run(["gnome-keyring-daemon", "--unlock"], { input: `${password}\n` });
+    if (!keyringLocked()) {
+      console.log(c.green("✓ Keyring unlocked"));
+      return;
+    }
+    console.log(c.red("! Could not unlock the keyring (wrong password?)."));
+  }
+  clerkEnv = { ...process.env, DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/starling-no-keyring" };
+  console.log(c.dim("  Continuing without the keyring: the Clerk token will go in ~/.config/clerk."));
+}
+
+async function ensureLoggedIn(): Promise<void> {
+  await prepareKeyring();
+  const whoami = clerk(["whoami"]);
   if (whoami.ok) {
     console.log(c.green("✓ Clerk CLI signed in"));
   } else {
-    warnIfKeyringLocked();
     console.log("Opening Clerk sign-in in your browser…");
-    const login = run([...CLERK, "auth", "login", "-y"], { inherit: true });
-    if (!login.ok) fail("Clerk sign-in failed.");
+    const login = clerk(["auth", "login", "-y"], { inherit: true, timeoutMs: 5 * 60_000 });
+    if (!login.ok) {
+      fail(
+        "Clerk sign-in failed or timed out. If it stalled after the browser step, the keyring is the likely cause: re-run and enter your login password when asked.",
+      );
+    }
   }
   if (!run(["gh", "auth", "status"]).ok) {
     console.log("Signing in to GitHub CLI…");
@@ -159,7 +189,7 @@ function ensureLoggedIn(): void {
 }
 
 function pullProdKeys(): { publishableKey: string; secretKey: string; frontendApi: string } {
-  const res = run([...CLERK, "env", "pull", "--app", APP_ID, "--instance", "prod", "--print"]);
+  const res = clerk(["env", "pull", "--app", APP_ID, "--instance", "prod", "--print"]);
   if (!res.ok) fail(`Could not read production keys from Clerk:\n${res.stderr || res.stdout}`);
   const pick = (re: RegExp) => res.stdout.match(re)?.[1]?.trim().replace(/^["']|["']$/g, "");
   const publishableKey = pick(/^[A-Z_]*PUBLISHABLE_KEY=(pk_live_\S+)/m);
@@ -190,8 +220,7 @@ function findKey(node: unknown, re: RegExp): string | null {
 }
 
 function configureClerk(clientId: string, clientSecret: string): void {
-  const schemaRes = run([
-    ...CLERK,
+  const schemaRes = clerk([
     "config",
     "schema",
     "--app",
@@ -219,10 +248,10 @@ function configureClerk(clientId: string, clientSecret: string): void {
   if (scopesKey) github[scopesKey] = [...REQUIRED_GITHUB_OAUTH_SCOPES];
   const body = JSON.stringify({ connection_oauth_github: github });
 
-  const args = [...CLERK, "config", "patch", "--app", APP_ID, "--instance", "prod", "--yes"];
-  const dry = run([...args, "--dry-run", "--json", body]);
+  const args = ["config", "patch", "--app", APP_ID, "--instance", "prod", "--yes"];
+  const dry = clerk([...args, "--dry-run", "--json", body]);
   if (!dry.ok) fail(`Clerk rejected the GitHub config (dry run):\n${dry.stderr || dry.stdout}`);
-  const applied = run([...args, "--json", body]);
+  const applied = clerk([...args, "--json", body]);
   if (!applied.ok) fail(`Could not update Clerk:\n${applied.stderr || applied.stdout}`);
   console.log(c.green("✓ GitHub connection saved in Clerk (production)"));
   if (!scopesKey) {
@@ -238,7 +267,7 @@ async function main(): Promise<void> {
   console.log(c.bold("Starling · GitHub sign-in setup (Clerk production)"));
 
   step(1, "Sign in to the CLIs");
-  ensureLoggedIn();
+  await ensureLoggedIn();
 
   step(2, "Read production Clerk keys");
   const keys = pullProdKeys();
