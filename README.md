@@ -1,6 +1,6 @@
 # Starling
 
-Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **Cloudflare Workers AI**, **SQLite Durable Objects** (`UserDO`, `SandboxDO`), **Local SQLite WASM (OPFS)** reactive sync, **Cloudflare Sandboxes**, **Cloudflare R2**, **Clerk + GitHub OAuth**, and **Mockingbird Emulators**.
+Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **Cloudflare Workers AI**, **SQLite Durable Objects** (`UserDO`, `ThreadDO`), **Local SQLite WASM (OPFS)** reactive sync, **Cloudflare Sandboxes or your own machines (OpenSandbox)**, **Cloudflare R2**, **Clerk + GitHub OAuth**, and **Mockingbird Emulators**.
 
 > **Threads are where work happens. Resources are what work involves.**
 
@@ -26,20 +26,22 @@ npm run Localhost
 Open `http://127.0.0.1:8787` and sign in via **Localhost Dev Mode** (or pull Clerk development keys locally with `npx -y clerk@latest link --app app_3NDv5ePG46m06SIFWzAEdUqx9oY && npx -y clerk@latest env pull`).
 
 - **HeroUI Pro (optional)**: `@heroui-pro/react` is an optional dependency. If you hold a license, authenticate via `npx heroui-pro login` (or `HEROUI_AUTH_TOKEN`) before `npm install`; otherwise [`vite.config.ts`](vite.config.ts) automatically uses the MIT-licensed HeroUI v3 OSS kit ([`src/web/ui/oss-kit.tsx`](src/web/ui/oss-kit.tsx)).
+- **Local server**: `npm run Localhost` runs the production `UserRuntime`/`ThreadRuntime` in-process (`src/local/`) with a scripted AI and temp-directory sandboxes; it is a simulation of Cloudflare, not Cloudflare.
 - **Built-in AI**: Starling runs exclusively on Cloudflare Workers AI—no third-party AI SDKs or user-supplied API keys are required.
 
 ---
 
 ## Architecture Summary
 
-- **Frontend (`src/web/`, `src/sync/`)**: React 19 + HeroUI v3 + Tailwind v4 SPA backed by an off-main-thread **SQLite WASM (`@sqlite.org/sqlite-wasm` OPFS)** replica synchronized with `UserDO` via `defineQuery`, `defineMutation`, `useQuery`, and `useMutation`—zero Redux, Zustand, or TanStack Query.
-- **2-DO Control Plane (`src/worker/`)**: Hono router + Clerk JWT verification backed by exactly two SQLite Durable Object classes and R2 (no D1, KV, Queues, or external databases):
-  - **`UserDO`**: Authoritative per-user SQLite store (9 replicated tables + server-private tables), monotonic revision log, Hibernating WebSocket sync hub ($0 idle duration), deterministic lifecycle alarms, and the privileged Cloudflare Workers AI coding agent loop.
-  - **`SandboxDO`**: 7-state disposable Cloudflare Container lifecycle, durable mutation leases, and verified 8-step checkpoint-before-sleep persistence into tenant-scoped R2 (`STORAGE`), sleeping to $0/hr when idle.
-- **Cloudflare Workers AI Exclusive (`src/domain/ai-config.ts`, `src/integrations/workers-ai/agent.ts`)**: Single centrally configurable default model (`@cf/deepseek-ai/deepseek-v4-flash-0731`), prefix caching (`x-session-affinity`), deterministic context compaction, and hard server-side step/token/budget caps.
-- **Zero-Viewer Browser-Tab Model**: Clicking any associated resource opens its native destination directly in a new browser tab (GitHub, isolated `*.preview.starling.codes` signed preview, Mockingbird Emulator dashboard, or CSP-hardened `/resources/:threadId/:resourceId`).
-- **Clerk Auth & Credential Isolation (`src/integrations/clerk/auth.ts`, `Outbound`)**: GitHub OAuth tokens are fetched exclusively server-side from Clerk (`getUserOauthAccessToken`) and injected only over HTTPS at the `Outbound` WorkerEntrypoint—never exposed to browsers, SQLite replicas, agent prompts, logs, or sandboxes.
-- **Hermetic Emulators (`container/Dockerfile`)**: Pre-installed Mockingbird fleet (`postgres`, `redis`, `aws`, `stripe`, `resend`) exposing stable URLs so repositories develop and test cleanly without touching production infrastructure.
+- **Two app-owned Durable Objects** (`src/worker/`): `UserDO` is the per-user relational database (threads, hierarchy, status, resources, sandboxes, machines, leases, checkpoint refs, preferences, usage and spend limits, automation credentials). `ThreadDO` is one conversation (messages, tool calls, agent context, streaming, queues, run history, recovery) and runs the agent loop. They talk through narrow, idempotent, durably delivered ops and commands. No D1, KV, Queues or other databases. `ComputeHost` is only the container host for managed sandboxes.
+- **One browser database** (`src/sync/`, `src/web/`): React 19 + HeroUI v3 SPA over a single reactive SQLite WASM (OPFS) replica per user. The user source syncs at startup; a thread's source is fetched on demand, each with its own revision. Typed `defineQuery`/`defineMutation`, optimistic transactions, a durable pending queue and rebase.
+- **Logical sandboxes, two compute backends** (`src/compute/`): a sandbox exists only when a thread first needs execution and is independent of where it runs: managed Cloudflare Sandboxes or the user's own OpenSandbox machine (Settings -> Compute -> Connect Machine, one `curl | docker compose` command, no daemon). The `UserDO` schedules and fences leases; portable R2 checkpoints move work between any two backends.
+- **Zero idle compute**: no polling or heartbeats; alarms only for concrete deadlines; sandboxes checkpoint and release when idle; spend limits are enforced by the `UserDO` before inference or placement.
+- **Workers AI only** (`src/integrations/workers-ai/agent.ts`): default `@cf/deepseek-ai/deepseek-v4-flash-0731`, hard step/token/budget caps.
+- **Zero-viewer browser-tab model**: resources open in separate tabs (GitHub, isolated `<sandboxId>-<port>.preview.starling.codes` previews, Mockingbird dashboards, CSP-hardened `/resources/...`).
+- **Credential isolation**: GitHub tokens are fetched from Clerk server-side only; Git is brokered by the Worker, so neither sandboxes nor user machines ever hold GitHub, Cloudflare or R2 credentials.
+
+Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), including the explicit decisions and limitations.
 
 ---
 
@@ -56,18 +58,21 @@ See [`docs/GLOSSARY.md`](docs/GLOSSARY.md) for the complete canonical vocabulary
 
 ---
 
-## Verification Commands
+## Verification
 
 ```bash
-npm run arch:check   # Static architecture, boundary, color token, auth & vocabulary checks
-npm run check        # Strict TypeScript typecheck (tsc --noEmit)
-npm test             # Vitest unit, sync, domain, security & property-based tests
-npm run build        # Vite production bundle build
-npm run verify       # Full verification suite: arch:check + check + test + build
-npm run test:e2e     # Playwright Desktop (1440x900) & Mobile (390x844) E2E tests
-npm run demo:test    # Commerce demo integration tests
-npm run bench        # Performance benchmarks
+npm run arch:check    # Static architecture checks: import cycles, domain purity, DO budget, wrangler bindings, host-agnostic runtimes, vocabulary
+npm run check         # Strict TypeScript typecheck (tsc --noEmit)
+npm test              # Vitest: unit, sync, simulation (src/local/World) and property tests (fast-check, 50 runs by default)
+npm run test:nightly  # Same suite with FAST_CHECK_NUM_RUNS=5000
+npm run build         # Vite production bundle build
+npm run verify        # arch:check + check + test + build
+npm run test:e2e      # Playwright desktop (1440x900) and mobile (390x844)
+npm run bench         # Benchmarks (only locally measurable figures are reported; the rest are "not measured")
+npm run provision     # Idempotent Cloudflare provisioning (used by CI; see docs/DEPLOYMENT.md)
 ```
+
+**What this verifies, and what it does not.** The simulation (`src/local/world.ts`) runs the *production* `UserRuntime` and `ThreadRuntime` over `node:sqlite`, in-memory R2, per-environment temp directories, a scripted AI and a virtual clock, with fault injection (lost messages, crashed objects, unreachable machines). Tests and property tests cover isolation, relational integrity, independent thread revisions, optimistic sync, cross-object recovery, auto-settlement, concurrent scheduling, lease/fencing correctness, machine revocation, portable restore (including uncommitted changes), preview routing, credential revocation, spend limits and zero unnecessary allocation. They do **not** exercise real Cloudflare (Workers, Durable Objects, Containers, R2, Tunnel, Access), OpenSandbox, GitHub Actions or a browser; those paths are covered only by unit tests of their adapters against fakes. CI budgets: PR 1-2 min, `main` 5-10 min, nightly 45-60 min (`.github/workflows`).
 
 ---
 
@@ -77,3 +82,4 @@ npm run bench        # Performance benchmarks
 - [System Architecture](docs/ARCHITECTURE.md)
 - [Security Model & Threat Boundaries](docs/SECURITY.md)
 - [Deployment, Clerk Setup, Secrets & Rollback](docs/DEPLOYMENT.md)
+- [Connecting your own machines](docs/MACHINES.md)

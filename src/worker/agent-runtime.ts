@@ -1,0 +1,331 @@
+import { canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
+import type { ThreadToUserOp, ThreadToUserResult } from "../domain/ops.ts";
+import { AgentToolRegistry } from "../integrations/agent/tools.ts";
+import { buildSignedWebhookCallbackUrl } from "../integrations/clerk/auth.ts";
+import {
+  deploymentToResource,
+  issueToResource,
+  pullRequestToResource,
+  releaseToResource,
+  type GitHubClient,
+} from "../integrations/github/client.ts";
+import { cloneIntoSandbox, pushFromSandbox } from "./git-broker.ts";
+import type { SandboxSession } from "./sandbox-session.ts";
+
+const MAX_READ_BYTES = 256 * 1024;
+const SUPERVISOR = "/usr/local/bin/sandbox-supervisor.mjs";
+
+export interface ThreadStatusView {
+  readonly threadId: string;
+  readonly section?: string;
+  readonly statusLabel?: string;
+  readonly status?: "not_found";
+}
+
+export interface AgentRuntimeDeps {
+  readonly userId: string;
+  readonly threadId: string;
+  readonly session: SandboxSession;
+  readonly callUser: (op: ThreadToUserOp) => Promise<ThreadToUserResult>;
+  readonly threadStatus: (threadId: string) => Promise<ThreadStatusView>;
+  readonly github: () => Promise<GitHubClient>;
+  readonly newId: (prefix: string) => string;
+  readonly now: () => number;
+  readonly webhookSecret: string;
+  readonly appOrigin: string;
+}
+
+/**
+ * Binds the agent's orthogonal tool primitives to this thread's runtime. Execution tools go through
+ * the logical `SandboxSession` (compute is provisioned lazily and the agent never learns which
+ * backend serves it); everything touching user-owned metadata is a typed operation to the User DO.
+ */
+export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry {
+  const associate = async (resource: ResourceAssociation): Promise<void> => {
+    await d.callUser({
+      kind: "associate_resource",
+      opId: `assoc:${d.newId("res")}`,
+      threadId: d.threadId,
+      resource,
+    });
+  };
+
+  const sandboxResource = (sandboxId: string): ResourceAssociation => ({
+    id: canonicalResourceId({ type: "sandbox", sandboxId }),
+    type: "sandbox",
+    displayName: "Workspace",
+    subtitle: "Development environment",
+    state: "ready",
+    resolution: "resolved",
+    role: "informational",
+    source: "agent_tool",
+    availableActions: [{ kind: "sleep_sandbox", label: "Checkpoint & sleep" }],
+    metadata: { sandboxId },
+    lastSyncedAtMs: d.now(),
+    staleAfterMs: null,
+    version: d.now(),
+  });
+
+  let sandboxAssociated = false;
+  const withSandbox = async <T>(
+    fn: (port: Parameters<Parameters<SandboxSession["use"]>[0]>[0]) => Promise<T>,
+    options?: { mutates?: boolean },
+  ): Promise<T> => {
+    const out = await d.session.use(fn, options);
+    if (!sandboxAssociated && d.session.sandboxId) {
+      sandboxAssociated = true;
+      await associate(sandboxResource(d.session.sandboxId));
+    }
+    return out;
+  };
+
+  const gh = async () => d.github();
+  const repoResource = (
+    kind: "pr" | "issue",
+    owner: string,
+    repo: string,
+    value: never,
+    role: "blocking" | "informational",
+  ) =>
+    kind === "pr"
+      ? pullRequestToResource({ owner, repo, pr: value, role, source: "agent_tool", nowMs: d.now() })
+      : issueToResource({ owner, repo, issue: value, role, source: "agent_tool", nowMs: d.now() });
+
+  return new AgentToolRegistry({
+    exec_command: (input) =>
+      withSandbox((p) => p.exec(input.argv, { cwd: input.cwd, timeoutMs: input.timeoutMs })),
+    process_start: (input) =>
+      withSandbox((p) =>
+        p.startProcess({ name: input.name, command: input.command, cwd: input.cwd, port: input.port }),
+      ),
+    process_stop: (input) => withSandbox((p) => p.stopProcess(input.name).then(() => ({ stopped: input.name }))),
+    process_logs: (input) =>
+      withSandbox((p) => p.processLogs(input.name, input.tailLines).then((logs) => ({ logs })), { mutates: false }),
+    fs_read: (input) =>
+      withSandbox(
+        async (p) => {
+          const bytes = await p.readFile(input.path);
+          const truncated = bytes.byteLength > MAX_READ_BYTES;
+          return {
+            content: new TextDecoder().decode(truncated ? bytes.subarray(0, MAX_READ_BYTES) : bytes),
+            truncated,
+          };
+        },
+        { mutates: false },
+      ),
+    fs_write: (input) => withSandbox((p) => p.writeFile(input.path, input.content).then(() => ({ written: input.path }))),
+    sandbox_provision: async () => {
+      const sandboxId = await withSandbox(async () => d.session.sandboxId);
+      return { sandboxId };
+    },
+
+    thread_create_child: async (input) => {
+      const childThreadId = d.newId("thr");
+      await d.callUser({
+        kind: "create_child_thread",
+        opId: `child:${childThreadId}`,
+        parentThreadId: d.threadId,
+        childThreadId,
+        title: input.title,
+        prompt: input.instruction,
+      });
+      return { threadId: childThreadId };
+    },
+    thread_send: async (input) => {
+      const res = await d.callUser({
+        kind: "send_to_thread",
+        opId: `send:${d.newId("snd")}`,
+        fromThreadId: d.threadId,
+        targetThreadId: input.targetThreadId,
+        text: input.instruction,
+      });
+      if (res.status === "denied") throw new Error(res.message);
+      return { delivered: true };
+    },
+    thread_status: (input) => d.threadStatus(input.targetThreadId),
+
+    resource_associate: async (input) => {
+      const nowMs = d.now();
+      const res: ResourceAssociation = {
+        id: input.id,
+        type: input.type,
+        displayName: input.displayName,
+        subtitle: input.subtitle ?? input.type,
+        state: input.state,
+        resolution: "resolved",
+        role: input.role,
+        source: "agent_tool",
+        url: input.url,
+        availableActions: [{ kind: "open_external", label: "Open in new tab" }],
+        metadata: {},
+        lastSyncedAtMs: nowMs,
+        staleAfterMs: null,
+        version: nowMs,
+      };
+      await associate(res);
+      return { associated: res.id };
+    },
+    resource_remove: async (input) => {
+      await d.callUser({
+        kind: "remove_resource",
+        opId: `rm:${d.newId("rm")}`,
+        threadId: d.threadId,
+        resourceId: input.resourceId,
+      });
+      return { removed: input.resourceId };
+    },
+
+    github_repos: async (input) => ({ repos: await (await gh()).listRepositories(input.perPage) }),
+    github_clone: async (input) => {
+      const client = await gh();
+      const out = await withSandbox((p) =>
+        cloneIntoSandbox(p, client, {
+          owner: input.owner,
+          repo: input.repo,
+          branch: input.branch,
+          targetDir: input.targetDir,
+        }),
+      );
+      await associate({
+        id: canonicalResourceId({ type: "github_repo", owner: input.owner, repo: input.repo }),
+        type: "github_repo",
+        displayName: `${input.owner}/${input.repo}`,
+        subtitle: out.branch,
+        state: "active",
+        resolution: "resolved",
+        role: "informational",
+        source: "agent_tool",
+        url: `https://github.com/${input.owner}/${input.repo}`,
+        availableActions: [{ kind: "open_external", label: "Open on GitHub" }],
+        metadata: { owner: input.owner, repo: input.repo, branch: out.branch },
+        lastSyncedAtMs: d.now(),
+        staleAfterMs: null,
+        version: d.now(),
+      });
+      return out;
+    },
+    github_push: async (input) => {
+      const client = await gh();
+      return withSandbox((p) =>
+        pushFromSandbox(p, client, {
+          owner: input.owner,
+          repo: input.repo,
+          branch: input.branch,
+          message: input.message,
+          repoDir: input.repoDir,
+        }),
+      );
+    },
+    github_repo_create: async (input) => {
+      const created = await (await gh()).createRepository(input);
+      await associate({
+        id: canonicalResourceId({ type: "github_repo", owner: created.owner, repo: created.name }),
+        type: "github_repo",
+        displayName: created.fullName,
+        subtitle: created.description ?? "GitHub repository",
+        state: "active",
+        resolution: "resolved",
+        role: "informational",
+        source: "agent_tool",
+        url: created.htmlUrl,
+        availableActions: [{ kind: "open_external", label: "Open on GitHub" }],
+        metadata: { owner: created.owner, repo: created.name, branch: created.defaultBranch },
+        lastSyncedAtMs: d.now(),
+        staleAfterMs: null,
+        version: d.now(),
+      });
+      return created;
+    },
+    github_branch_create: async (input) => (await gh()).createBranch(input),
+    github_inspect: async (input) => {
+      const client = await gh();
+      if (input.kind === "pull_request") {
+        const pr = await client.getPullRequest(input.owner, input.repo, Number(input.numberOrRef));
+        await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
+        return pr;
+      }
+      if (input.kind === "checks") {
+        return { checks: await client.listCheckRuns(input.owner, input.repo, String(input.numberOrRef)) };
+      }
+      const issues = await client.listIssues(input.owner, input.repo, "all");
+      return issues.find((i) => i.number === Number(input.numberOrRef)) ?? null;
+    },
+    github_pr_create: async (input) => {
+      const pr = await (await gh()).createPullRequest(input);
+      await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
+      return pr;
+    },
+    github_issue_manage: async (input) => {
+      const client = await gh();
+      if (input.action === "comment" && input.issueNumber && input.body) {
+        await client.createIssueComment(input.owner, input.repo, input.issueNumber, input.body);
+        return { commented: true };
+      }
+      const issue =
+        input.action === "create"
+          ? await client.createIssue({
+              owner: input.owner,
+              repo: input.repo,
+              title: input.title ?? "Issue",
+              body: input.body,
+              labels: input.labels,
+            })
+          : await client.updateIssueState({
+              owner: input.owner,
+              repo: input.repo,
+              issueNumber: input.issueNumber!,
+              state: input.action === "close" ? "closed" : "open",
+              stateReason: input.stateReason,
+            });
+      await associate(repoResource("issue", input.owner, input.repo, issue as never, "blocking"));
+      return issue;
+    },
+    github_workflow_runs: async (input) => ({ runs: await (await gh()).listWorkflowRuns(input) }),
+    github_webhooks: async (input) => {
+      const client = await gh();
+      if (input.action === "list") return { webhooks: await client.listWebhooks(input.owner, input.repo) };
+      const callbackUrl =
+        input.callbackUrl ??
+        (await buildSignedWebhookCallbackUrl({
+          appOrigin: d.appOrigin,
+          clerkUserId: d.userId,
+          webhookSecret: d.webhookSecret,
+        }));
+      return client.ensureRepositoryWebhook({
+        owner: input.owner,
+        repo: input.repo,
+        callbackUrl,
+        secret: d.webhookSecret,
+        events: input.events,
+      });
+    },
+    github_deployments: async (input) => {
+      const client = await gh();
+      const nowMs = d.now();
+      const deployments = input.kind === "releases" ? [] : await client.listDeployments(input.owner, input.repo, input.perPage);
+      const releases = input.kind === "deployments" ? [] : await client.listReleases(input.owner, input.repo, input.perPage);
+      for (const deployment of deployments.slice(0, 3)) {
+        await associate(
+          deploymentToResource({ owner: input.owner, repo: input.repo, deployment, role: "informational", source: "agent_tool", nowMs }),
+        );
+      }
+      for (const release of releases.slice(0, 3)) {
+        await associate(
+          releaseToResource({ owner: input.owner, repo: input.repo, release, role: "informational", source: "agent_tool", nowMs }),
+        );
+      }
+      return { deployments, releases };
+    },
+
+    mockingbird_fleet_control: (input) => {
+      const supported = new Set(["start", "stop", "export_archive", "import_archive"]);
+      if (!supported.has(input.operation)) throw new Error(`Unsupported emulator operation '${input.operation}'`);
+      const action = input.operation === "export_archive" ? "export" : input.operation === "import_archive" ? "import" : input.operation;
+      return withSandbox((p) => p.exec(["node", SUPERVISOR, "mockingbird", action], { cwd: "/workspace", timeoutMs: 120_000 }));
+    },
+    mockingbird_discover: () =>
+      withSandbox((p) => p.exec(["node", SUPERVISOR, "mockingbird", "status"], { cwd: "/workspace", timeoutMs: 30_000 }), {
+        mutates: false,
+      }),
+  });
+}

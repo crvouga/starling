@@ -1,0 +1,674 @@
+import type { ExecutionPort } from "../compute/port.ts";
+import { DEFAULT_WORKERS_AI_MODEL, WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
+import type { ExecutionTarget, MachineAccess } from "../domain/compute.ts";
+import type { QuotaDecision } from "../domain/cost.ts";
+import {
+  MAX_OUTBOX_ATTEMPTS,
+  outboxBackoffMs,
+  UserToThreadCommandSchema,
+  type ThreadToUserOp,
+  type ThreadToUserResult,
+} from "../domain/ops.ts";
+import { createRandomIdGenerator, systemClock, type Clock, type ReasoningEffort } from "../domain/types.ts";
+import type { GitHubClient } from "../integrations/github/client.ts";
+import { runWorkersAiAgentTurn, type WorkersAiBinding } from "../integrations/workers-ai/agent.ts";
+import { MUTATION_REGISTRY } from "../sync/mutations.ts";
+import type { SyncPatch, SyncServerMessage, SyncSnapshot } from "../sync/schema.ts";
+import { createThreadToolRegistry } from "./agent-runtime.ts";
+import { SandboxSession } from "./sandbox-session.ts";
+import type { ObjectStorePort } from "./storage.ts";
+import { ThreadStore, type ThreadMeta } from "./thread-store.ts";
+
+/**
+ * Operations whose result the caller needs immediately (a lease, a spend reservation, a denial).
+ * They are sent directly and retried by the caller with the same `opId`; everything else is written
+ * to the durable outbox first so a crash between "decided" and "told the User DO" loses nothing.
+ */
+const DIRECT_OPS = new Set<ThreadToUserOp["kind"]>([
+  "acquire_lease",
+  "renew_lease",
+  "commit_checkpoint",
+  "reserve_run",
+  "send_to_thread",
+  "create_child_thread",
+]);
+
+const STREAM_BATCH_MS = 50;
+const WATCHDOG_MS = 60_000;
+
+export interface UserApi {
+  applyThreadOp(op: ThreadToUserOp): Promise<ThreadToUserResult>;
+  getThreadMeta(threadId: string): Promise<{
+    id: string;
+    userId: string;
+    title: string;
+    model: string;
+    effort: ReasoningEffort;
+    section: string;
+    reasonCode: string;
+  } | null>;
+}
+
+/**
+ * Everything the thread runtime needs from its host. The Cloudflare Durable Object, the local
+ * development host and the simulation tests each supply these; the logic itself is identical.
+ */
+export interface ThreadRuntimePorts {
+  readonly store: ThreadStore;
+  readonly objects: ObjectStorePort;
+  /** The owning user's authoritative object (typed operations in, tenant verification out). */
+  readonly user: (userId: string) => UserApi;
+  readonly connect: (target: ExecutionTarget, access: MachineAccess | null) => ExecutionPort;
+  readonly ai: WorkersAiBinding;
+  readonly github: (userId: string) => Promise<GitHubClient>;
+  readonly broadcast: (message: SyncServerMessage) => void;
+  /** Schedules (or clears, with null) the single wake-up the runtime needs. */
+  readonly setAlarm: (atMs: number | null) => Promise<void>;
+  /** Keeps the host alive for a long-running promise (Durable Object `waitUntil`). */
+  readonly keepAlive: (promise: Promise<unknown>) => void;
+  readonly config: {
+    readonly defaultModel?: string;
+    readonly maxAgentSteps?: number;
+    readonly maxRunTokens?: number;
+    readonly webhookSecret: string;
+    readonly appOrigin: string;
+  };
+  readonly clock?: Clock;
+}
+
+interface RunNext {
+  readonly runId: string;
+  readonly effort: ReasoningEffort;
+}
+
+/**
+ * The thread's whole behavior: conversation, agent loop, streaming, queue, execution history,
+ * cancellation and crash recovery — and nothing relational: titles, hierarchy, resources,
+ * lifecycle, billing and scheduling live in the User DO and are changed only through typed,
+ * idempotent operations (`ThreadToUserOp`).
+ *
+ * Token deltas are broadcast in >=50 ms batches and are never written to SQLite; only completed
+ * messages and tool-call milestones are persisted.
+ */
+export class ThreadRuntime {
+  readonly #p: ThreadRuntimePorts;
+  readonly #store: ThreadStore;
+  readonly #clock: Clock;
+  readonly #ids = createRandomIdGenerator();
+  #session: SandboxSession | null = null;
+  #runner: Promise<void> | null = null;
+  #abort: AbortController | null = null;
+  #holdDepth = 0;
+  #held: SyncPatch[] = [];
+  #flushing: Promise<void> | null = null;
+  #crashed = false;
+
+  constructor(ports: ThreadRuntimePorts) {
+    this.#p = ports;
+    this.#store = ports.store;
+    this.#clock = ports.clock ?? systemClock;
+  }
+
+  /** The store's patch hook must call this: patches are held back while the User DO is being told. */
+  emitPatch(patch: SyncPatch): void {
+    if (this.#holdDepth > 0) this.#held.push(patch);
+    else this.#p.broadcast({ type: "patch", patch });
+  }
+
+  /** A fresh process has no runner: any run still marked active belongs to a previous incarnation. */
+  async recoverOnStart(): Promise<void> {
+    if (!this.#store.getMeta()) return;
+    this.#recover();
+    // Tell the User DO right away (best effort); the outbox + alarm retry covers a failure here.
+    await this.#flushOutbox().catch(() => undefined);
+    await this.#armAlarm();
+  }
+
+  /**
+   * Simulates process death (tests, fault injection): the runner stops and nothing in this
+   * instance writes to storage or talks to the User DO again. Durable state is untouched.
+   */
+  crash(): void {
+    this.#crashed = true;
+    this.#abort?.abort();
+  }
+
+  /** Resolves when the active agent loop (if any) has finished. For tests and graceful drains. */
+  async idle(): Promise<void> {
+    while (this.#runner) await this.#runner;
+  }
+
+  get sandboxSession(): SandboxSession {
+    return this.#getSession();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Entry points (RPC / HTTP / WebSocket all land here)
+  // ---------------------------------------------------------------------------
+
+  async getSnapshot(params: { userId: string; threadId: string }): Promise<SyncSnapshot> {
+    await this.#ensureInit(params.userId, params.threadId);
+    return this.#store.getSnapshot();
+  }
+
+  async pullSince(params: { userId: string; threadId: string; sinceRev: number }) {
+    await this.#ensureInit(params.userId, params.threadId);
+    return this.#store.pullSince(params.sinceRev);
+  }
+
+  /** Verifies tenancy (and initializes on first use). Throws for unknown or foreign threads. */
+  async authorize(userId: string, threadId: string): Promise<void> {
+    await this.#ensureInit(userId, threadId);
+  }
+
+  async executeMutation(params: {
+    actorUserId: string;
+    threadId: string;
+    mutationId: string;
+    name: string;
+    input: unknown;
+  }): Promise<{ deduplicated: boolean; patch: SyncPatch | null; result: Record<string, unknown> }> {
+    const meta = await this.#ensureInit(params.actorUserId, params.threadId);
+    return this.#held$(async () => {
+      switch (params.name) {
+        case "sendMessage": {
+          const input = MUTATION_REGISTRY.sendMessage.inputSchema.parse(params.input);
+          this.#assertThread(meta, input.threadId);
+          const out = this.#store.sendMessage({
+            mutationId: params.mutationId,
+            messageId: input.messageId,
+            runId: input.runId,
+            queuedId: input.queuedId,
+            text: input.text,
+            effort: input.effort,
+            mode: input.mode,
+            attachments: input.attachments,
+          });
+          if (!out.deduplicated && out.plan?.action === "started_run") {
+            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort });
+          }
+          await this.#flushOutbox();
+          return { deduplicated: out.deduplicated, patch: out.patch, result: { plan: out.plan } };
+        }
+        case "interruptRun": {
+          const input = MUTATION_REGISTRY.interruptRun.inputSchema.parse(params.input);
+          this.#assertThread(meta, input.threadId);
+          const out = this.#store.interrupt(params.mutationId);
+          if (out.cancelledRunIds.length > 0) this.#abort?.abort();
+          await this.#flushOutbox();
+          return { deduplicated: false, patch: out.patch, result: { cancelled: out.cancelledRunIds } };
+        }
+        case "resolveApproval": {
+          const input = MUTATION_REGISTRY.resolveApproval.inputSchema.parse(params.input);
+          this.#assertThread(meta, input.threadId);
+          const out = this.#store.resolveApproval(params.mutationId, input);
+          await this.#flushOutbox();
+          return { deduplicated: false, patch: out.patch, result: { runId: out.runId } };
+        }
+        default:
+          throw new Error(`Mutation '${params.name}' is not a thread mutation`);
+      }
+    });
+  }
+
+  /** Delivery endpoint for the User DO's durable outbox. Idempotent by `opId`. */
+  async applyCommand(params: { userId: string; command: unknown }): Promise<{ ok: true; duplicate: boolean }> {
+    const command = UserToThreadCommandSchema.parse(params.command);
+    await this.#ensureInit(params.userId, command.threadId);
+    if (this.#store.commandSeen(command.opId)) return { ok: true, duplicate: true };
+    await this.#held$(async () => {
+      switch (command.kind) {
+        case "deliver_message": {
+          const out = this.#store.deliverMessage(command);
+          if (!out.deduplicated && out.plan?.action === "started_run") {
+            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort });
+          }
+          break;
+        }
+        case "interrupt": {
+          const out = this.#store.interrupt(`cmd:${command.opId}`);
+          if (out.cancelledRunIds.length > 0) this.#abort?.abort();
+          break;
+        }
+        case "import_legacy": {
+          this.#store.importLegacyRows(command.table, command.rows);
+          break;
+        }
+        case "lease_fenced": {
+          const s = this.#store.getSandboxSession();
+          if (s && s.sandboxId === command.sandboxId && s.generation <= command.generation) {
+            this.#getSession().forget();
+          }
+          break;
+        }
+      }
+      this.#store.markCommandProcessed(command.opId);
+      await this.#flushOutbox();
+    });
+    return { ok: true, duplicate: false };
+  }
+
+  /** User-requested "checkpoint & sleep": checkpoint then release the compute. No effect on the conversation. */
+  async sleepSandbox(params: { userId: string; threadId: string }): Promise<{ released: boolean }> {
+    await this.#ensureInit(params.userId, params.threadId);
+    if (this.#runner) return { released: false };
+    const released = await this.#getSession().release("idle");
+    await this.#flushOutbox();
+    await this.#armAlarm();
+    return { released };
+  }
+
+  /** Alarm: outbox retry, orphan watchdog, idle release. Never a poll or heartbeat. */
+  async alarm(): Promise<void> {
+    if (!this.#store.getMeta()) return;
+    await this.#flushOutbox();
+    if (!this.#runner && this.#store.hasActiveRun()) this.#recover();
+    const s = this.#store.getSandboxSession();
+    if (
+      s &&
+      !this.#runner &&
+      this.#clock.now() - s.lastActivityMs >= s.idleReleaseMs &&
+      s.releaseAttempts < MAX_OUTBOX_ATTEMPTS
+    ) {
+      await this.#getSession().release("idle");
+      await this.#flushOutbox();
+    }
+    await this.#armAlarm();
+  }
+
+  /** WebSocket protocol shared by every host. */
+  async handleSocketMessage(message: string, reply: (m: SyncServerMessage) => void): Promise<void> {
+    if (message === "ping") {
+      reply({ type: "pong", timestampMs: this.#clock.now() });
+      return;
+    }
+    const meta = this.#store.getMeta();
+    if (!meta) return;
+    let parsed: { type?: string; sinceRev?: number; mutationId?: string; name?: string; input?: unknown };
+    try {
+      parsed = JSON.parse(message);
+    } catch {
+      return;
+    }
+    if (parsed.type === "pull") {
+      const res = this.#store.pullSince(parsed.sinceRev ?? 0);
+      if (res.mode === "snapshot") reply({ type: "snapshot", snapshot: res.snapshot });
+      else for (const patch of res.patches) reply({ type: "patch", patch });
+    } else if (parsed.type === "mutate" && parsed.mutationId && parsed.name) {
+      try {
+        const out = await this.executeMutation({
+          actorUserId: meta.ownerUserId,
+          threadId: meta.threadId,
+          mutationId: parsed.mutationId,
+          name: parsed.name,
+          input: parsed.input,
+        });
+        if (out.deduplicated && out.patch) reply({ type: "patch", patch: out.patch });
+      } catch (err) {
+        reply({ type: "mutation_rejected", mutationId: parsed.mutationId, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Initialization (tenant verification against the User DO, once)
+  // ---------------------------------------------------------------------------
+
+  async #ensureInit(userId: string, threadId: string): Promise<ThreadMeta> {
+    const existing = this.#store.getMeta();
+    if (existing) {
+      if (existing.ownerUserId !== userId || existing.threadId !== threadId) throw new Error("Thread tenant mismatch");
+      return existing;
+    }
+    const authoritative = await this.#p.user(userId).getThreadMeta(threadId);
+    if (!authoritative || authoritative.userId !== userId) throw new Error("Thread not found");
+    return this.#store.initialize({
+      threadId,
+      ownerUserId: userId,
+      title: authoritative.title,
+      model: authoritative.model,
+      effort: authoritative.effort,
+    });
+  }
+
+  #assertThread(meta: ThreadMeta, threadId: string): void {
+    if (meta.threadId !== threadId) throw new Error("Mutation addressed to a different thread");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sandbox session
+  // ---------------------------------------------------------------------------
+
+  #getSession(): SandboxSession {
+    if (this.#session) return this.#session;
+    const meta = this.#store.getMeta()!;
+    this.#session = new SandboxSession({
+      userId: meta.ownerUserId,
+      threadId: meta.threadId,
+      store: this.#store,
+      objects: this.#p.objects,
+      callUser: (op) => this.#callUser(op),
+      connect: this.#p.connect,
+      newId: (prefix) => this.#ids.next(prefix),
+      clock: this.#clock,
+      onEvent: (event) => {
+        if (event.kind === "checkpointed") return;
+        this.#store.upsertTimelineItem({
+          id: `env_${event.kind}_${this.#clock.now()}`,
+          kind: event.kind === "recovered" ? "recovery" : "checkpoint",
+          title: event.kind === "restored" ? "Workspace restored" : event.kind === "recovered" ? "Recovered" : "Workspace saved",
+          status: "completed",
+          summary: event.detail,
+        });
+      },
+    });
+    return this.#session;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Durable delivery to the User DO
+  // ---------------------------------------------------------------------------
+
+  async #callUser(op: ThreadToUserOp): Promise<ThreadToUserResult> {
+    if (this.#crashed) throw new Error("Thread runtime has crashed");
+    const meta = this.#store.getMeta();
+    if (!meta) throw new Error("Thread is not initialized");
+    const user = this.#p.user(meta.ownerUserId);
+    if (DIRECT_OPS.has(op.kind)) return user.applyThreadOp(op);
+    this.#store.enqueueOp(op);
+    try {
+      const res = await user.applyThreadOp(op);
+      this.#store.settleOp(op.opId, true);
+      return res;
+    } catch {
+      this.#store.settleOp(op.opId, false);
+      await this.#armAlarm();
+      return { status: "ok" };
+    }
+  }
+
+  /** Delivers due outbox entries in order; stops at the first failure so ordering is preserved. */
+  #flushOutbox(): Promise<void> {
+    if (this.#flushing || this.#crashed) return this.#flushing ?? Promise.resolve();
+    const meta = this.#store.getMeta();
+    if (!meta) return Promise.resolve();
+    const user = this.#p.user(meta.ownerUserId);
+    this.#flushing = (async () => {
+      await null; // start asynchronously so the assignment below always precedes the cleanup in `finally`
+      try {
+        for (let guard = 0; guard < 8; guard++) {
+          const due = this.#store.dueOps(25);
+          if (due.length === 0) return;
+          for (const op of due) {
+            try {
+              await user.applyThreadOp(op);
+              this.#store.settleOp(op.opId, true);
+            } catch {
+              this.#store.settleOp(op.opId, false);
+              return;
+            }
+          }
+        }
+      } finally {
+        // Synchronous with the last due-check: no window where a new op sees a finished flush as in flight.
+        this.#flushing = null;
+      }
+    })();
+    return this.#flushing;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Agent runner
+  // ---------------------------------------------------------------------------
+
+  #recover(): void {
+    const { failed, next } = this.#store.recoverOrphanedRuns();
+    // A run interrupted by a restart never reported its usage; settle with zero so the User DO releases
+    // the run's budget reservation (same opId as the normal path, so a late duplicate is a no-op).
+    const meta = this.#store.getMeta();
+    if (meta) {
+      for (const runId of failed) {
+        this.#store.enqueueOp({
+          kind: "settle_run",
+          opId: `settle:${runId}`,
+          threadId: meta.threadId,
+          runId,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+        });
+      }
+    }
+    if (next) this.#startRunner({ runId: next.runId, effort: next.effort });
+  }
+
+  #startRunner(first: RunNext): void {
+    if (this.#runner) return; // The active loop picks the next queued run itself.
+    const loop = (async () => {
+      let current: RunNext | null = first;
+      while (current) current = await this.#runOne(current);
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        this.#runner = null;
+        this.#abort = null;
+        void this.#armAlarm();
+      });
+    this.#runner = loop;
+    this.#p.keepAlive(loop);
+  }
+
+  async #runOne(run: RunNext): Promise<RunNext | null> {
+    const meta = this.#store.getMeta()!;
+    const abort = new AbortController();
+    this.#abort = abort;
+    const model = meta.model || this.#p.config.defaultModel || DEFAULT_WORKERS_AI_MODEL;
+    const maxSteps = this.#p.config.maxAgentSteps ?? WORKERS_AI_RUN_LIMITS.maxStepsPerRun;
+    const maxTokens = this.#p.config.maxRunTokens ?? WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun;
+
+    // Spend is reserved by the User DO BEFORE any inference; the agent cannot influence this decision.
+    let denied: { code: string; message: string } | null = null;
+    try {
+      const res = await this.#callUser({
+        kind: "reserve_run",
+        opId: `reserve:${run.runId}`,
+        threadId: meta.threadId,
+        runId: run.runId,
+        model,
+        maxTokens,
+      });
+      if (res.status === "denied") denied = { code: res.code, message: res.message };
+    } catch {
+      denied = { code: "CONTROL_PLANE_UNAVAILABLE", message: "Could not reserve spend with the control plane. Try again shortly." };
+    }
+    if (denied) return this.#finish(run.runId, { status: "failed", errorCode: denied.code, errorMessage: denied.message });
+
+    const usage = { input: 0, cached: 0, output: 0 };
+    const assistantMessageId = `assistant_${run.runId}_main`;
+    const createdAtMs = this.#clock.now();
+    let accumulated = "";
+    let lastBroadcastAt = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const sendDelta = (streaming: boolean) => {
+      lastBroadcastAt = this.#clock.now();
+      this.#p.broadcast({
+        type: "stream_delta",
+        threadId: meta.threadId,
+        messageId: assistantMessageId,
+        runId: run.runId,
+        text: accumulated,
+        streaming,
+        createdAtMs,
+      });
+    };
+
+    const session = this.#getSession();
+    const registry = createThreadToolRegistry({
+      userId: meta.ownerUserId,
+      threadId: meta.threadId,
+      session,
+      callUser: (op) => this.#callUser(op),
+      threadStatus: async (threadId) => {
+        const target = await this.#p.user(meta.ownerUserId).getThreadMeta(threadId);
+        return target
+          ? { threadId: target.id, section: target.section, statusLabel: target.reasonCode }
+          : { threadId, status: "not_found" as const };
+      },
+      github: () => this.#p.github(meta.ownerUserId),
+      newId: (prefix) => this.#ids.next(prefix),
+      now: () => this.#clock.now(),
+      webhookSecret: this.#p.config.webhookSecret,
+      appOrigin: this.#p.config.appOrigin,
+    });
+
+    let result: Awaited<ReturnType<typeof runWorkersAiAgentTurn>>;
+    try {
+      result = await runWorkersAiAgentTurn({
+        ai: this.#p.ai,
+        model,
+        threadId: meta.threadId,
+        effort: run.effort,
+        history: this.#store.history(),
+        toolRegistry: registry,
+        toolContext: { actorUserId: meta.ownerUserId, threadId: meta.threadId, threadOwnerUserId: meta.ownerUserId },
+        checkQuota: (stepIndex, runTokensUsed): QuotaDecision => {
+          if (stepIndex >= maxSteps) {
+            return { allowed: false, code: "MAX_STEPS_EXCEEDED", message: `Run reached its ${maxSteps}-step limit.` };
+          }
+          if (runTokensUsed >= maxTokens) {
+            return { allowed: false, code: "RUN_TOKEN_BUDGET_EXCEEDED", message: `Run reached its ${maxTokens}-token budget.` };
+          }
+          return { allowed: true };
+        },
+        signal: abort.signal,
+        maxSteps,
+        onTextDelta: (delta) => {
+          accumulated += delta;
+          const wait = STREAM_BATCH_MS - (this.#clock.now() - lastBroadcastAt);
+          if (wait <= 0) sendDelta(true);
+          else if (timer === null) {
+            timer = setTimeout(() => {
+              timer = null;
+              sendDelta(true);
+            }, wait);
+          }
+        },
+        onStepEvent: (ev) => {
+          if (ev.kind === "compacted") return;
+          this.#store.upsertTimelineItem({
+            id: `tool_${run.runId}_${ev.callId ?? this.#clock.now()}`,
+            runId: run.runId,
+            kind: "tool_call",
+            title: ev.toolName ?? "Tool",
+            status: ev.kind === "tool_start" ? "running" : ev.ok ? "completed" : "failed",
+            summary: ev.summary,
+            output: ev.kind === "tool_end" ? ev.output : undefined,
+          });
+        },
+        onUsageStep: (u) => {
+          usage.input += u.inputTokens;
+          usage.cached += u.cachedInputTokens;
+          usage.output += u.outputTokens;
+        },
+      });
+    } catch (err) {
+      result = {
+        status: "failed",
+        finalText: "",
+        stepsExecuted: 0,
+        compacted: false,
+        usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+        errorCode: "WORKERS_AI_ERROR",
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    if (this.#crashed) return null;
+    if (abort.signal.aborted) result = { ...result, status: "cancelled" };
+
+    // Usage settles the reservation (durable, idempotent), whatever the outcome.
+    this.#store.enqueueOp({
+      kind: "settle_run",
+      opId: `settle:${run.runId}`,
+      threadId: meta.threadId,
+      runId: run.runId,
+      inputTokens: usage.input,
+      cachedInputTokens: usage.cached,
+      outputTokens: usage.output,
+    });
+
+    let next: RunNext | null = null;
+    await this.#held$(async () => {
+      if (result.status === "completed") {
+        this.#store.appendAssistantMessage({
+          runId: run.runId,
+          messageId: assistantMessageId,
+          text: result.finalText || accumulated || "Done.",
+        });
+        next = this.#finishNow(run.runId, { status: "completed" });
+      } else if (result.status === "cancelled") {
+        this.#store.finishRun({ runId: run.runId, status: "cancelled" });
+      } else {
+        next = this.#finishNow(run.runId, {
+          status: "failed",
+          errorCode: result.errorCode ?? (result.status === "quota_exceeded" ? "RUN_TOKEN_BUDGET_EXCEEDED" : "WORKERS_AI_ERROR"),
+          errorMessage: result.errorMessage ?? "Workers AI execution failed",
+        });
+      }
+      await this.#flushOutbox();
+    });
+
+    // Persist workspace state at the end of the turn (no-op for threads that never executed anything).
+    if (session.hasSession()) {
+      await session.checkpointIfDirty().catch(() => undefined);
+      await this.#flushOutbox();
+    }
+    return next;
+  }
+
+  #finishNow(runId: string, outcome: { status: "completed" | "failed"; errorCode?: string; errorMessage?: string }): RunNext | null {
+    const out = this.#store.finishRun({ runId, ...outcome });
+    return out.next ? { runId: out.next.runId, effort: out.next.effort } : null;
+  }
+
+  async #finish(runId: string, outcome: { status: "failed"; errorCode: string; errorMessage: string }): Promise<RunNext | null> {
+    let next: RunNext | null = null;
+    await this.#held$(async () => {
+      next = this.#finishNow(runId, outcome);
+      await this.#flushOutbox();
+    });
+    return next;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Patch hold + alarm
+  // ---------------------------------------------------------------------------
+
+  /** Holds patch broadcast while the User DO is told, so clients see both sources move together. */
+  async #held$<T>(fn: () => Promise<T>): Promise<T> {
+    this.#holdDepth++;
+    try {
+      return await fn();
+    } finally {
+      if (--this.#holdDepth === 0) {
+        for (const patch of this.#held.splice(0)) this.#p.broadcast({ type: "patch", patch });
+      }
+    }
+  }
+
+  async #armAlarm(): Promise<void> {
+    if (!this.#store.getMeta()) return;
+    const now = this.#clock.now();
+    let at = this.#store.nextAlarmAtMs(this.#runner !== null);
+    const s = this.#store.getSandboxSession();
+    if (s && s.releaseAttempts > 0 && this.#runner === null) {
+      // Back off after a failed release rather than spinning; the lease TTL bounds the cost meanwhile.
+      const retryAt = now + outboxBackoffMs(s.releaseAttempts);
+      at = at === null ? retryAt : Math.max(at, retryAt);
+    }
+    if (at === null) return this.#p.setAlarm(null);
+    // While a run is active the watchdog fires within a minute even with no other work pending.
+    return this.#p.setAlarm(Math.max(at, now + (this.#runner ? WATCHDOG_MS : 0)));
+  }
+}

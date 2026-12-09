@@ -57,7 +57,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     description: "Execute a command inside a workspace sandbox.",
     requiresApproval: true,
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
       argv: z.array(z.string().min(1)).min(1),
       cwd: z.string().default("/workspace"),
       timeoutMs: z.number().int().min(1_000).max(600_000).default(60_000),
@@ -68,7 +68,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     category: "execution",
     description: "Start a supervised background process inside a sandbox.",
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
       name: z.string().min(1).max(64),
       command: z.string().min(1),
       cwd: z.string().default("/workspace"),
@@ -80,7 +80,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     category: "execution",
     description: "Stop a supervised background process inside a sandbox.",
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
       name: z.string().min(1).max(64),
     }),
   },
@@ -89,7 +89,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     category: "execution",
     description: "Inspect recent log lines from a sandbox process.",
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
       name: z.string().min(1).max(64),
       tailLines: z.number().int().min(1).max(2000).default(200),
     }),
@@ -99,7 +99,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     category: "execution",
     description: "Read a file from a sandbox workspace.",
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
       path: z.string().min(1),
     }),
   },
@@ -109,7 +109,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     description: "Write a file into a sandbox workspace.",
     requiresApproval: true,
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
       path: z.string().min(1),
       content: z.string(),
     }),
@@ -196,13 +196,27 @@ export const AGENT_TOOL_DEFINITIONS = {
   github_clone: {
     name: "github_clone",
     category: "github",
-    description: "Clone an authorized GitHub repository into a sandbox without persisting credentials on disk.",
+    description:
+      "Clone an authorized GitHub repository into the sandbox. The control plane fetches the source; no credentials ever enter the sandbox.",
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
       owner: z.string().min(1),
       repo: z.string().min(1),
       branch: z.string().optional(),
       targetDir: z.string().optional(),
+    }),
+  },
+  github_push: {
+    name: "github_push",
+    category: "github",
+    description:
+      "Commit the changes made in a cloned repository to a branch on GitHub. The control plane performs the push; no credentials exist in the sandbox.",
+    inputSchema: z.object({
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      branch: z.string().min(1).max(200),
+      message: z.string().min(1).max(500),
+      repoDir: z.string().optional(),
     }),
   },
   github_inspect: {
@@ -349,7 +363,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     description:
       "Discover supported Emulator services exposing stable URLs and their fleet capability contract.",
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
     }),
   },
   mockingbird_fleet_control: {
@@ -358,7 +372,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     description:
       "Start, stop, reset, snapshot, restore, or adjust virtual clock/faults on an Emulator service fleet.",
     inputSchema: z.object({
-      sandboxId: z.string().min(1),
+      sandboxId: z.string().min(1).optional(),
       operation: z.enum([
         "start",
         "stop",

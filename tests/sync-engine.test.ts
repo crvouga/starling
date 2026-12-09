@@ -1,22 +1,21 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import fc from "fast-check";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
-import { DEFAULT_WORKERS_AI_MODEL } from "../src/domain/ai-config.ts";
-import { canonicalResourceId, type ResourceAssociation } from "../src/domain/resources.ts";
 import { createDeterministicIdGenerator, type Clock } from "../src/domain/types.ts";
-import { LocalReplicaEngine, type StreamDeltaOverlay } from "../src/sync/client-engine.ts";
-import type { SyncMutationName } from "../src/sync/mutations.ts";
-import type { QueryDefinition } from "../src/sync/primitives.ts";
 import {
-  getMessages,
-  getProfile,
-  getResources,
-  getThreadSnapshot,
-  getThreads,
-} from "../src/sync/queries.ts";
+  createEnginePort,
+  LocalReplicaEngine,
+  SyncCoordinator,
+  type MutateOutcome,
+  type PullOutcome,
+  type SyncSocket,
+  type SyncSocketHandlers,
+  type SyncTransport,
+} from "../src/sync/client-engine.ts";
+import { mutationTarget, type SyncMutationName } from "../src/sync/mutations.ts";
+import { getMachines, getMessages, getProfile, getThreadSnapshot, getThreads } from "../src/sync/queries.ts";
 import {
   assertTableReplicable,
   FORBIDDEN_REPLICATED_COLUMNS,
@@ -24,60 +23,20 @@ import {
   REPLICATED_TABLE_SCHEMAS,
   REPLICATED_TABLES,
   sanitizeRowForReplication,
+  THREAD_SOURCE_TABLES,
+  threadSource,
+  USER_SOURCE_TABLES,
   type ReplicatedTable,
   type SyncPatch,
+  type SyncSnapshot,
+  type SyncSource,
 } from "../src/sync/schema.ts";
-import type { SqlCursor, SqlStoragePort } from "../src/worker/storage.ts";
+import type { SqlStoragePort } from "../src/worker/storage.ts";
+import { ThreadStore } from "../src/worker/thread-store.ts";
 import { UserStore } from "../src/worker/user-store.ts";
+import { wrapNodeSqlite } from "./helpers/sqlite.ts";
 
-function wrapNodeSqlite(db: DatabaseSync): SqlStoragePort {
-  return {
-    exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlCursor<T> {
-      const trimmed = query.trim();
-      const nonEmptyStatements = trimmed
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (bindings.length === 0 && nonEmptyStatements.length > 1) {
-        db.exec(trimmed);
-        return {
-          toArray: () => [],
-          one: () => {
-            throw new Error("DDL statement returned no rows");
-          },
-        };
-      }
-      if (bindings.length === 0 && /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(trimmed)) {
-        db.exec(trimmed);
-        return {
-          toArray: () => [],
-          one: () => {
-            throw new Error("Transaction statement returned no rows");
-          },
-        };
-      }
-      const stmt = db.prepare(trimmed);
-      const normalized = bindings.map((b) => (b === undefined ? null : b) as SQLInputValue);
-      if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
-        const rows = stmt.all(...normalized) as T[];
-        return {
-          toArray: () => rows,
-          one: () => {
-            if (rows.length === 0) throw new Error("Expected single row, got none");
-            return rows[0]!;
-          },
-        };
-      }
-      stmt.run(...normalized);
-      return {
-        toArray: () => [],
-        one: () => {
-          throw new Error("Non-SELECT statement returned no rows");
-        },
-      };
-    },
-  };
-}
+const USER = "user_1";
 
 class FakeClock implements Clock {
   #now: number;
@@ -93,1220 +52,1152 @@ class FakeClock implements Clock {
   }
 }
 
-/**
- * Reactive table-invalidation harness matching `StarlingSyncClient` + `sqlite-worker.ts`
- * stream overlay merging, backed directly by `LocalReplicaEngine` on `node:sqlite`.
- */
-class ReactiveReplicaHarness {
-  readonly engine: LocalReplicaEngine;
-  readonly #listeners = new Map<ReplicatedTable, Set<() => void>>();
-
-  constructor(sql: SqlStoragePort, defaultModel = DEFAULT_WORKERS_AI_MODEL) {
-    this.engine = new LocalReplicaEngine(sql, { defaultModel });
-  }
-
-  subscribe<TParams, TResult>(
-    query: QueryDefinition<TParams, TResult>,
-    params: TParams,
-    onResult: (result: TResult) => void,
-  ): () => void {
-    const emit = () => {
-      const raw = this.engine.runQuery(query, params);
-      onResult(this.#mergeOverlays(query.name, params, raw) as TResult);
-    };
-    emit();
-    for (const table of query.tables) {
-      let set = this.#listeners.get(table);
-      if (!set) {
-        set = new Set();
-        this.#listeners.set(table, set);
-      }
-      set.add(emit);
-    }
-    return () => {
-      for (const table of query.tables) {
-        this.#listeners.get(table)?.delete(emit);
-      }
-    };
-  }
-
-  query<TParams, TResult>(query: QueryDefinition<TParams, TResult>, params: TParams): TResult {
-    const raw = this.engine.runQuery(query, params);
-    return this.#mergeOverlays(query.name, params, raw) as TResult;
-  }
-
-  applySnapshot(snapshot: Parameters<LocalReplicaEngine["applySnapshot"]>[0]) {
-    const res = this.engine.applySnapshot(snapshot);
-    this.#notify(res.touchedTables);
-    return res;
-  }
-
-  applyPatch(patch: SyncPatch) {
-    const res = this.engine.applyPatch(patch);
-    if (res.status === "applied") {
-      this.#notify(res.touchedTables);
-    }
-    return res;
-  }
-
-  enqueueOptimisticMutation(params: Parameters<LocalReplicaEngine["enqueueOptimisticMutation"]>[0]) {
-    const res = this.engine.enqueueOptimisticMutation(params);
-    this.#notify(res.touchedTables);
-    return res;
-  }
-
-  rejectMutation(mutationId: string) {
-    const res = this.engine.rejectMutation(mutationId);
-    if (res.removed) {
-      this.#notify(res.touchedTables);
-    }
-    return res;
-  }
-
-  applyStreamOverlay(delta: StreamDeltaOverlay) {
-    const res = this.engine.applyStreamOverlay(delta);
-    this.#notify(res.touchedTables);
-    return res;
-  }
-
-  #notify(tables: readonly ReplicatedTable[]): void {
-    const called = new Set<() => void>();
-    for (const table of tables) {
-      const set = this.#listeners.get(table);
-      if (!set) continue;
-      for (const listener of set) {
-        if (!called.has(listener)) {
-          called.add(listener);
-          listener();
-        }
-      }
-    }
-  }
-
-  #mergeOverlays(queryName: string, params: unknown, result: unknown): unknown {
-    if (queryName === "getMessages" && Array.isArray(result)) {
-      const tid = (params as { threadId?: string | null })?.threadId;
-      if (!tid) return result;
-      const overlays = this.engine.getStreamOverlaysForThread(tid);
-      if (overlays.length === 0) return result;
-      const merged = [...result] as Array<Record<string, unknown>>;
-      for (const ov of overlays) {
-        const idx = merged.findIndex((m) => m.id === ov.messageId);
-        if (idx >= 0) {
-          merged[idx] = { ...merged[idx]!, text: ov.text, streaming: ov.streaming };
-        } else {
-          merged.push({
-            id: ov.messageId,
-            role: "assistant",
-            text: ov.text,
-            streaming: ov.streaming,
-            createdAtMs: ov.createdAtMs,
-            runId: ov.runId,
-          });
-        }
-      }
-      return merged;
-    }
-    if (queryName === "getThreadSnapshot" && result && typeof result === "object") {
-      const snap = result as { id: string; messages: Array<Record<string, unknown>> };
-      const overlays = this.engine.getStreamOverlaysForThread(snap.id);
-      if (overlays.length === 0) return result;
-      const mergedMsgs = [...snap.messages];
-      for (const ov of overlays) {
-        const idx = mergedMsgs.findIndex((m) => m.id === ov.messageId);
-        if (idx >= 0) {
-          mergedMsgs[idx] = { ...mergedMsgs[idx]!, text: ov.text, streaming: ov.streaming };
-        } else {
-          mergedMsgs.push({
-            id: ov.messageId,
-            role: "assistant",
-            text: ov.text,
-            streaming: ov.streaming,
-            createdAtMs: ov.createdAtMs,
-            runId: ov.runId,
-          });
-        }
-      }
-      return { ...snap, messages: mergedMsgs };
-    }
-    return result;
-  }
+function memSql(): SqlStoragePort {
+  return wrapNodeSqlite(new DatabaseSync(":memory:"));
 }
 
-function dumpNormalizedReplicatedTables(sql: SqlStoragePort): Record<ReplicatedTable, Record<string, unknown>[]> {
-  const dump = {} as Record<ReplicatedTable, Record<string, unknown>[]>;
-  for (const table of REPLICATED_TABLES) {
+/** Rows of the tables a source owns (for a thread: only that thread's rows), normalized and sorted. */
+function dumpSource(sql: SqlStoragePort, source: SyncSource): Record<string, Record<string, unknown>[]> {
+  const threadId = source === "user" ? null : source.slice("thread:".length);
+  const tables: readonly ReplicatedTable[] = threadId ? THREAD_SOURCE_TABLES : USER_SOURCE_TABLES;
+  const out: Record<string, Record<string, unknown>[]> = {};
+  for (const table of tables) {
     const schema = REPLICATED_TABLE_SCHEMAS[table];
-    const rows = sql
-      .exec<Record<string, unknown>>(`SELECT * FROM ${table}`)
-      .toArray()
+    const rows = threadId
+      ? sql.exec<Record<string, unknown>>(`SELECT * FROM ${table} WHERE thread_id = ?`, threadId).toArray()
+      : sql.exec<Record<string, unknown>>(`SELECT * FROM ${table}`).toArray();
+    out[table] = rows
       .map((row) => sanitizeRowForReplication(table, row))
       .sort((a, b) => String(a[schema.pkColumn] ?? "").localeCompare(String(b[schema.pkColumn] ?? "")));
-    dump[table] = rows;
   }
-  return dump;
+  return out;
 }
 
-function syncClientFromServer(client: LocalReplicaEngine, server: UserStore): void {
-  const pulled = server.pullSince(client.getLastRev());
-  if (pulled.mode === "snapshot") {
-    client.applySnapshot(pulled.snapshot);
-    return;
+function count(sql: SqlStoragePort, table: string, threadId?: string): number {
+  return (
+    threadId
+      ? sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM ${table} WHERE thread_id = ?`, threadId)
+      : sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM ${table}`)
+  ).toArray()[0]!.c;
+}
+
+/** Lets promise chains and zero-delay timers drain. */
+async function settle(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise((r) => setTimeout(r, 0));
   }
-  for (const patch of pulled.patches) {
-    const res = client.applyPatch(patch);
-    if (res.status === "gap") {
-      client.applySnapshot(server.getSnapshot());
-      return;
+}
+
+// =================================================================================================
+// A real two-tier server: one UserStore + one ThreadStore per thread, exposed through a fake transport
+// =================================================================================================
+
+class FakeSocket implements SyncSocket {
+  closed = false;
+  readonly sent: string[] = [];
+  constructor(
+    readonly source: SyncSource,
+    readonly handlers: SyncSocketHandlers,
+    private readonly server: FakeServer,
+  ) {}
+  send(data: string): void {
+    this.sent.push(data);
+    this.server.onClientFrame(this, data);
+  }
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.server.sockets.delete(this);
+  }
+  /** The server side hangs up. */
+  drop(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.server.sockets.delete(this);
+    queueMicrotask(() => this.handlers.onClose());
+  }
+  deliver(msg: unknown): void {
+    if (!this.closed) this.handlers.onMessage(JSON.stringify(msg));
+  }
+}
+
+class FakeServer {
+  readonly clock = new FakeClock();
+  readonly userSql = memSql();
+  readonly user: UserStore;
+  readonly threads = new Map<string, { store: ThreadStore; sql: SqlStoragePort }>();
+  readonly sockets = new Set<FakeSocket>();
+  online = true;
+  /** When set, a mutation is executed but its HTTP response is lost (client sees "unavailable"). */
+  dropNextMutationResponse = false;
+  rejectWith: string | null = null;
+  readonly log = {
+    snapshots: [] as SyncSource[],
+    pulls: [] as { source: SyncSource; sinceRev: number }[],
+    mutations: [] as string[],
+    sockets: [] as SyncSource[],
+  };
+
+  constructor() {
+    this.user = new UserStore(this.userSql, {
+      clock: this.clock,
+      ids: createDeterministicIdGenerator(1),
+      hooks: { onPatch: (patch) => this.broadcast(patch) },
+    });
+    this.user.ensureProfile({ userId: USER, login: "alice", name: "Alice" });
+  }
+
+  thread(threadId: string): ThreadStore {
+    const existing = this.threads.get(threadId);
+    if (existing) return existing.store;
+    const meta = this.user.getThreadMeta(threadId);
+    if (!meta) throw new Error("Thread not found");
+    const sql = memSql();
+    const store = new ThreadStore(sql, {
+      clock: this.clock,
+      ids: createDeterministicIdGenerator(100),
+      onPatch: (patch) => this.broadcast(patch),
+    });
+    store.initialize({
+      threadId,
+      ownerUserId: USER,
+      title: meta.title,
+      model: meta.model,
+      effort: meta.effort,
+    });
+    this.threads.set(threadId, { store, sql });
+    return store;
+  }
+
+  /** Server-side creation of a thread (as if another device had made it). */
+  createThread(threadId: string, title = "Thread"): SyncPatch {
+    this.clock.advance(10);
+    const out = this.user.executeClientMutation({
+      actorUserId: USER,
+      mutationId: `srv_create_${threadId}`,
+      name: "createThread",
+      input: { threadId, title },
+    });
+    return out.patch!;
+  }
+
+  say(threadId: string, text: string, id = `srv_msg_${threadId}_${this.clock.now()}`): SyncPatch {
+    this.clock.advance(10);
+    return this.thread(threadId).sendMessage({ mutationId: `srv_${id}`, messageId: id, text }).patch!;
+  }
+
+  broadcast(patch: SyncPatch): void {
+    for (const s of this.sockets) if (s.source === patch.source) s.deliver({ type: "patch", patch });
+  }
+
+  storeFor(source: SyncSource): UserStore | ThreadStore {
+    return source === "user" ? this.user : this.thread(source.slice("thread:".length));
+  }
+
+  onClientFrame(socket: FakeSocket, data: string): void {
+    const msg = JSON.parse(data) as { type: string; sinceRev?: number };
+    if (msg.type !== "pull") return;
+    const res = this.storeFor(socket.source).pullSince(msg.sinceRev ?? 0);
+    queueMicrotask(() => {
+      if (res.mode === "snapshot") socket.deliver({ type: "snapshot", snapshot: res.snapshot });
+      else for (const patch of res.patches) socket.deliver({ type: "patch", patch });
+    });
+  }
+
+  readonly transport: SyncTransport = {
+    fetchSnapshot: async (source) => {
+      if (!this.online) throw new Error("offline");
+      this.log.snapshots.push(source);
+      return this.storeFor(source).getSnapshot();
+    },
+    fetchPull: async (source, sinceRev): Promise<PullOutcome> => {
+      if (!this.online) throw new Error("offline");
+      this.log.pulls.push({ source, sinceRev });
+      return this.storeFor(source).pullSince(sinceRev);
+    },
+    mutate: async (req): Promise<MutateOutcome> => {
+      if (!this.online) return { kind: "unavailable" };
+      if (this.rejectWith) return { kind: "rejected", error: this.rejectWith };
+      let target: ReturnType<typeof mutationTarget>;
+      try {
+        target = mutationTarget(req.name, req.input);
+      } catch (err) {
+        return { kind: "rejected", error: (err as Error).message };
+      }
+      this.log.mutations.push(`${req.name}:${req.mutationId}`);
+      this.clock.advance(10);
+      try {
+        const out =
+          target.source === "user"
+            ? this.user.executeClientMutation({
+                actorUserId: USER,
+                mutationId: req.mutationId,
+                name: req.name,
+                input: req.input,
+              })
+            : this.#executeThread(target.threadId, req);
+        if (this.dropNextMutationResponse) {
+          this.dropNextMutationResponse = false;
+          return { kind: "unavailable" };
+        }
+        return { kind: "ok", deduplicated: out.deduplicated, patch: out.patch, result: out.result };
+      } catch (err) {
+        return { kind: "rejected", error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    openSocket: (source, handlers) => {
+      const socket = new FakeSocket(source, handlers, this);
+      if (!this.online) {
+        queueMicrotask(() => handlers.onClose());
+        return socket;
+      }
+      this.log.sockets.push(source);
+      this.sockets.add(socket);
+      queueMicrotask(() => handlers.onOpen());
+      return socket;
+    },
+  };
+
+  #executeThread(
+    threadId: string,
+    req: { mutationId: string; name: SyncMutationName; input: unknown },
+  ): { deduplicated: boolean; patch: SyncPatch | null; result: Record<string, unknown> } {
+    const store = this.thread(threadId);
+    const input = req.input as Record<string, unknown>;
+    if (req.name === "sendMessage") {
+      const out = store.sendMessage({
+        mutationId: req.mutationId,
+        messageId: input.messageId as string,
+        runId: input.runId as string | undefined,
+        text: input.text as string,
+      });
+      return { deduplicated: out.deduplicated, patch: out.patch, result: { plan: out.plan } };
     }
+    if (req.name === "interruptRun") {
+      const out = store.interrupt(req.mutationId);
+      return { deduplicated: false, patch: out.patch, result: {} };
+    }
+    throw new Error(`unsupported thread mutation ${req.name}`);
   }
+
+  disconnectAll(): void {
+    for (const s of [...this.sockets]) s.drop();
+  }
+}
+
+interface Rig {
+  readonly server: FakeServer;
+  readonly sql: SqlStoragePort;
+  readonly engine: LocalReplicaEngine;
+  readonly coordinator: SyncCoordinator;
+  readonly changed: ReplicatedTable[][];
+}
+
+function makeRig(server = new FakeServer()): Rig {
+  const sql = memSql();
+  const engine = new LocalReplicaEngine(sql);
+  engine.initializeForUser(USER);
+  const changed: ReplicatedTable[][] = [];
+  let n = 0;
+  const coordinator = new SyncCoordinator({
+    port: createEnginePort(engine),
+    transport: server.transport,
+    onTablesChanged: (tables) => changed.push([...tables]),
+    newMutationId: () => `mut_${++n}`,
+    now: () => server.clock.now(),
+    reconnectDelayMs: () => 0,
+  });
+  return { server, sql, engine, coordinator, changed };
 }
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
   while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
 });
 
-describe("SQLite-to-SQLite Sync Engine (UserStore <-> LocalReplicaEngine on node:sqlite)", () => {
-  it("hydrates initial snapshot and drives table-scoped reactive invalidation for all 5 queries", () => {
-    const clock = new FakeClock();
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_1", login: "alice", name: "Alice" });
-    server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "m_init",
-      name: "createThread",
-      input: {
-        threadId: "thr_1",
-        title: "Setup billing",
-        initialMessage: "Wire Stripe emulator",
-        messageId: "msg_1",
-        runId: "run_1",
-      },
+// =================================================================================================
+// Engine: independent per-source revisions, isolation, rebase, ack, rollback
+// =================================================================================================
+
+describe("LocalReplicaEngine: per-source revisions and isolation", () => {
+  it("keeps an independent revision per source and never lets one source's gap affect another", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.createThread("thr_b", "B");
+    server.say("thr_a", "hello a");
+    server.say("thr_b", "hello b");
+
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    expect(engine.getRev("user")).toBeNull();
+    expect(engine.getRev(threadSource("thr_a"))).toBeNull();
+
+    const userSnap = server.user.getSnapshot();
+    const aSnap = server.thread("thr_a").getSnapshot();
+    engine.applySnapshot(userSnap);
+    engine.applySnapshot(aSnap);
+    expect(engine.getRev("user")).toBe(userSnap.rev);
+    expect(engine.getRev(threadSource("thr_a"))).toBe(aSnap.rev);
+    expect(engine.getRev(threadSource("thr_b"))).toBeNull();
+    expect(engine.getKnownSources().sort()).toEqual(["thread:thr_a", "user"]);
+
+    // A thread patch advances only that thread's revision.
+    const aPatch = server.say("thr_a", "second");
+    expect(engine.applyPatch(aPatch)).toMatchObject({ status: "applied", rev: aPatch.rev });
+    expect(engine.getRev("user")).toBe(userSnap.rev);
+    expect(engine.getRev(threadSource("thr_a"))).toBe(aPatch.rev);
+
+    // A user patch advances only the user revision.
+    const userPatch = server.createThread("thr_c", "C");
+    expect(engine.applyPatch(userPatch).status).toBe("applied");
+    expect(engine.getRev("user")).toBe(userPatch.rev);
+    expect(engine.getRev(threadSource("thr_a"))).toBe(aPatch.rev);
+
+    // A gap in thread A (skipping a revision) is reported for A and leaves every other revision alone.
+    server.say("thr_a", "third");
+    const aFifth = server.say("thr_a", "fourth");
+    expect(engine.applyPatch(aFifth)).toMatchObject({ status: "gap", rev: aPatch.rev });
+    expect(engine.getRev(threadSource("thr_a"))).toBe(aPatch.rev);
+    expect(engine.getRev("user")).toBe(userPatch.rev);
+
+    // The same revision NUMBER in different sources is not a duplicate: revisions are independent.
+    const bPatch = server.say("thr_b", "b only");
+    expect(bPatch.rev).toBeGreaterThan(0);
+    expect(engine.applyPatch(bPatch).status).toBe(bPatch.rev === 1 ? "applied" : "gap");
+  });
+
+  it("applies snapshots only to the tables and rows of their own source", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.createThread("thr_b", "B");
+    server.say("thr_a", "a1");
+    server.say("thr_b", "b1");
+
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+    engine.applySnapshot(server.thread("thr_b").getSnapshot());
+    const userBefore = dumpSource(sql, "user");
+    const bBefore = dumpSource(sql, threadSource("thr_b"));
+    expect(count(sql, "messages", "thr_a")).toBe(1);
+    expect(count(sql, "messages", "thr_b")).toBe(1);
+
+    // Re-snapshotting thread A (now with more rows) replaces A only.
+    server.say("thr_a", "a2");
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+    expect(count(sql, "messages", "thr_a")).toBe(2);
+    expect(dumpSource(sql, threadSource("thr_b"))).toEqual(bBefore);
+    expect(dumpSource(sql, "user")).toEqual(userBefore);
+
+    // A stale/changed user snapshot replaces user tables and leaves every conversation alone.
+    server.createThread("thr_c", "C");
+    const aBefore = dumpSource(sql, threadSource("thr_a"));
+    engine.applySnapshot(server.user.getSnapshot());
+    expect(count(sql, "threads")).toBe(3);
+    expect(dumpSource(sql, threadSource("thr_a"))).toEqual(aBefore);
+    expect(dumpSource(sql, threadSource("thr_b"))).toEqual(bBefore);
+
+    // Partial snapshot: only the named tables are replaced.
+    const partial: SyncSnapshot = {
+      ...server.user.getSnapshot(),
+      tables: { user_profile: server.user.getSnapshot().tables.user_profile ?? [] },
+    };
+    const threadsBefore = dumpSource(sql, "user").threads;
+    engine.applySnapshot(partial);
+    expect(dumpSource(sql, "user").threads).toEqual(threadsBefore);
+  });
+
+  it("rejects snapshots and patches that reach outside their source", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.createThread("thr_b", "B");
+    server.say("thr_a", "a1");
+    server.say("thr_b", "b1");
+    const engine = new LocalReplicaEngine(memSql());
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+
+    const aSnap = server.thread("thr_a").getSnapshot();
+    // A thread snapshot naming a user-source table.
+    expect(() =>
+      engine.applySnapshot({ ...aSnap, tables: { ...aSnap.tables, threads: [] } }),
+    ).toThrow(/foreign table/);
+    // A thread-A snapshot carrying thread B's rows.
+    const bSnap = server.thread("thr_b").getSnapshot();
+    expect(() => engine.applySnapshot({ ...bSnap, source: threadSource("thr_a") })).toThrow(/another thread/);
+
+    // A user-source patch touching a conversation table, and a thread-A patch carrying B's row.
+    const aPatch = server.say("thr_a", "a2");
+    expect(() => engine.applyPatch({ ...aPatch, source: "user" })).toThrow(/foreign table/);
+    const bPatch = server.say("thr_b", "b2");
+    expect(() => engine.applyPatch({ ...bPatch, source: threadSource("thr_a") })).toThrow(/another thread/);
+    expect(engine.getRev(threadSource("thr_a"))).toBe(aSnap.rev);
+  });
+
+  it("rebases pending user and thread mutations on top of concurrent authoritative patches from both sources", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.say("thr_a", "existing");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_pref",
+      name: "updatePreferences",
+      input: { theme: "dark" },
+      createdAtMs: server.clock.now(),
+    });
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_send",
+      name: "sendMessage",
+      input: { threadId: "thr_a", messageId: "msg_local", runId: "run_local", text: "typed offline" },
+      createdAtMs: server.clock.now() + 1,
+    });
+    expect(engine.getPendingMutations().map((p) => [p.mutationId, p.source])).toEqual([
+      ["m_pref", "user"],
+      ["m_send", "thread:thr_a"],
+    ]);
+    expect(engine.runQuery(getProfile, {})?.preferences.theme).toBe("dark");
+    expect(engine.runQuery(getMessages, { threadId: "thr_a" }).map((m) => m.text)).toEqual([
+      "existing",
+      "typed offline",
+    ]);
+
+    // Concurrent authoritative changes in BOTH sources (another device).
+    const userPatch = server.createThread("thr_other", "Other");
+    const threadPatch = server.say("thr_a", "from another device");
+    expect(engine.applyPatch(userPatch).status).toBe("applied");
+    expect(engine.applyPatch(threadPatch).status).toBe("applied");
+
+    // Both previews survived the rebase and sit on top of the new authoritative rows.
+    expect(engine.getPendingMutations()).toHaveLength(2);
+    expect(engine.runQuery(getProfile, {})?.preferences.theme).toBe("dark");
+    expect(engine.runQuery(getThreads, {}).total).toBe(2);
+    expect(engine.runQuery(getMessages, { threadId: "thr_a" }).map((m) => m.text)).toEqual([
+      "existing",
+      "from another device",
+      "typed offline",
+    ]);
+  });
+
+  it("acknowledges a pending mutation from whichever source stream delivers the ack", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_send",
+      name: "sendMessage",
+      input: { threadId: "thr_a", messageId: "msg_1", runId: "run_1", text: "hi" },
+      createdAtMs: server.clock.now(),
+    });
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_pref",
+      name: "updatePreferences",
+      input: { theme: "dark" },
+      createdAtMs: server.clock.now() + 1,
     });
 
-    const clientSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const harness = new ReactiveReplicaHarness(clientSql);
-    harness.engine.initializeForUser("user_1");
+    // The thread stream carries the ack of the thread mutation...
+    const sent = server.thread("thr_a").sendMessage({ mutationId: "m_send", messageId: "msg_1", runId: "run_1", text: "hi" });
+    expect(engine.applyPatch(sent.patch!).status).toBe("applied");
+    expect(engine.getPendingMutations().map((p) => p.mutationId)).toEqual(["m_pref"]);
 
-    const counts = { profile: 0, threads: 0, snapshot: 0, messages: 0, resources: 0 };
-    const observed = {
-      profile: null as ReturnType<typeof getProfile.run>,
-      threads: null as ReturnType<typeof getThreads.run> | null,
-      snapshot: null as ReturnType<typeof getThreadSnapshot.run>,
-      messages: [] as ReturnType<typeof getMessages.run>,
-      resources: [] as ReturnType<typeof getResources.run>,
-    };
-
-    const unsubs = [
-      harness.subscribe(getProfile, {}, (res) => {
-        counts.profile += 1;
-        observed.profile = res;
-      }),
-      harness.subscribe(getThreads, {}, (res) => {
-        counts.threads += 1;
-        observed.threads = res;
-      }),
-      harness.subscribe(getThreadSnapshot, { threadId: "thr_1", nowMs: clock.now() }, (res) => {
-        counts.snapshot += 1;
-        observed.snapshot = res;
-      }),
-      harness.subscribe(getMessages, { threadId: "thr_1" }, (res) => {
-        counts.messages += 1;
-        observed.messages = res;
-      }),
-      harness.subscribe(getResources, { threadId: "thr_1" }, (res) => {
-        counts.resources += 1;
-        observed.resources = res;
-      }),
-    ];
-
-    // Hydrate initial snapshot -> all 5 queries update
-    harness.applySnapshot(server.getSnapshot());
-    expect(observed.profile?.login).toBe("alice");
-    expect(observed.threads?.total).toBe(1);
-    expect(observed.snapshot?.id).toBe("thr_1");
-    expect(observed.messages).toHaveLength(1);
-    expect(observed.resources).toHaveLength(0);
-
-    const beforePrefCounts = { ...counts };
-
-    // Updating user_profile invalidates ONLY getProfile (not messages/resources/threads/snapshot!)
-    clock.advance(1_000);
-    const prefRes = server.executeClientMutation({
-      actorUserId: "user_1",
+    // ...and a patch that arrives on ANOTHER source's stream can still ack a mutation (idempotent delivery).
+    const pref = server.user.executeClientMutation({
+      actorUserId: USER,
       mutationId: "m_pref",
       name: "updatePreferences",
       input: { theme: "dark" },
     });
-    harness.applyPatch(prefRes.patch!);
-    expect(observed.profile?.preferences.theme).toBe("dark");
-    expect(counts.profile).toBe(beforePrefCounts.profile + 1);
-    expect(counts.threads).toBe(beforePrefCounts.threads);
-    expect(counts.snapshot).toBe(beforePrefCounts.snapshot);
-    expect(counts.messages).toBe(beforePrefCounts.messages);
-    expect(counts.resources).toBe(beforePrefCounts.resources);
-
-    const beforeResourceCounts = { ...counts };
-    // Upserting a resource invalidates resources, threads, and threadSnapshot (NOT profile or messages!)
-    clock.advance(1_000);
-    const resObj: ResourceAssociation = {
-      id: canonicalResourceId({ type: "github_repo", owner: "acme", repo: "billing" }),
-      type: "github_repo",
-      displayName: "acme/billing",
-      subtitle: "GitHub Repository",
-      state: "linked",
-      resolution: "resolved",
-      role: "informational",
-      source: "user",
-      url: "https://github.com/acme/billing",
-      availableActions: [],
-      metadata: { owner: "acme", repo: "billing" },
-      lastSyncedAtMs: clock.now(),
-      staleAfterMs: null,
-      version: clock.now(),
-    };
-    const resPatch = server.upsertResource("thr_1", resObj);
-    harness.applyPatch(resPatch!);
-    expect(observed.resources).toHaveLength(1);
-    expect(counts.resources).toBe(beforeResourceCounts.resources + 1);
-    expect(counts.threads).toBe(beforeResourceCounts.threads + 1);
-    expect(counts.snapshot).toBe(beforeResourceCounts.snapshot + 1);
-    expect(counts.profile).toBe(beforeResourceCounts.profile);
-    expect(counts.messages).toBe(beforeResourceCounts.messages);
-
-    for (const unsub of unsubs) unsub();
-  });
-
-  it("applies optimistic mutations atomically before server ack and confirms cleanly on ack", () => {
-    const clock = new FakeClock();
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_1", login: "alice" });
-
-    const clientSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const client = new LocalReplicaEngine(clientSql);
-    client.initializeForUser("user_1");
-    client.applySnapshot(server.getSnapshot());
-
-    // Optimistic createThread + sendMessage BEFORE server ever hears about them
-    client.enqueueOptimisticMutation({
-      mutationId: "mut_opt_1",
-      name: "createThread",
-      input: { threadId: "thr_opt", title: "Optimistic thread" },
-      createdAtMs: clock.now(),
-    });
-    client.enqueueOptimisticMutation({
-      mutationId: "mut_opt_2",
-      name: "sendMessage",
-      input: {
-        threadId: "thr_opt",
-        messageId: "msg_opt_1",
-        runId: "run_opt_1",
-        text: "Immediate local echo",
-      },
-      createdAtMs: clock.now() + 10,
-    });
-
-    // Immediately visible in local SQLite before server ack
-    expect(client.getPendingMutations()).toHaveLength(2);
-    expect(client.runQuery(getThreads, {}).total).toBe(1);
-    const optimisticSnap = client.runQuery(getThreadSnapshot, { threadId: "thr_opt" });
-    expect(optimisticSnap?.messages[0]?.text).toBe("Immediate local echo");
-    expect(optimisticSnap?.lifecycle.section).toBe("working");
-
-    // Server doesn't have the thread yet
-    expect(server.listThreads().total).toBe(0);
-
-    // Commit both mutations to server and deliver ack patches
-    for (const pending of client.getPendingMutations()) {
-      clock.advance(50);
-      const res = server.executeClientMutation({
-        actorUserId: "user_1",
-        mutationId: pending.mutationId,
-        name: pending.name,
-        input: pending.input,
-      });
-      const applyRes = client.applyPatch(res.patch!);
-      expect(applyRes.status).toBe("applied");
-    }
-
-    expect(client.getPendingMutations()).toHaveLength(0);
-    expect(dumpNormalizedReplicatedTables(clientSql)).toEqual(
-      dumpNormalizedReplicatedTables(serverSql),
+    const crossed: SyncPatch = { ...pref.patch!, source: "user" };
+    expect(engine.applyPatch(crossed).status).toBe("applied");
+    expect(engine.getPendingMutations()).toHaveLength(0);
+    expect(dumpSource(sql, "user")).toEqual(dumpSource(server.userSql, "user"));
+    expect(dumpSource(sql, threadSource("thr_a"))).toEqual(
+      dumpSource(server.threads.get("thr_a")!.sql, threadSource("thr_a")),
     );
   });
 
-  it("rebases pending optimistic mutations cleanly when concurrent authoritative server patches arrive", () => {
-    const clock = new FakeClock();
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_1", login: "alice" });
-    server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "m_a",
-      name: "createThread",
-      input: { threadId: "thr_a", title: "Thread A" },
-    });
-    server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "m_b",
-      name: "createThread",
-      input: { threadId: "thr_b", title: "Thread B" },
-    });
+  it("still acknowledges a pending mutation when its ack arrives on an already-applied (duplicate) patch", () => {
+    const server = new FakeServer();
+    const engine = new LocalReplicaEngine(memSql());
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
 
-    const clientSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const client = new LocalReplicaEngine(clientSql);
-    client.initializeForUser("user_1");
-    client.applySnapshot(server.getSnapshot());
-
-    // Client has an unacknowledged optimistic message on Thread A
-    clock.advance(100);
-    client.enqueueOptimisticMutation({
-      mutationId: "mut_local_a",
-      name: "sendMessage",
-      input: {
-        threadId: "thr_a",
-        messageId: "msg_local_a",
-        runId: "run_local_a",
-        text: "Pending optimistic work on A",
-      },
-      createdAtMs: clock.now(),
-    });
-
-    // Concurrently, server receives an authoritative mutation on Thread B AND preferences update
-    clock.advance(100);
-    const patchB = server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "mut_remote_b",
-      name: "sendMessage",
-      input: {
-        threadId: "thr_b",
-        messageId: "msg_remote_b",
-        runId: "run_remote_b",
-        text: "Authoritative update on B",
-      },
-    }).patch!;
-    const patchPref = server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "mut_remote_pref",
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_pref",
       name: "updatePreferences",
       input: { theme: "dark" },
-    }).patch!;
-
-    // Apply both authoritative patches BEFORE local mutation on Thread A is acknowledged!
-    expect(client.applyPatch(patchB).status).toBe("applied");
-    expect(client.applyPatch(patchPref).status).toBe("applied");
-
-    // BOTH survive cleanly without losing pending optimistic work on Thread A!
-    expect(client.getPendingMutations().map((m) => m.mutationId)).toEqual(["mut_local_a"]);
-    expect(client.runQuery(getMessages, { threadId: "thr_a" }).map((m) => m.text)).toEqual([
-      "Pending optimistic work on A",
-    ]);
-    expect(client.runQuery(getMessages, { threadId: "thr_b" }).map((m) => m.text)).toEqual([
-      "Authoritative update on B",
-    ]);
-    expect(client.runQuery(getProfile, {})?.preferences.theme).toBe("dark");
-
-    // Now acknowledge Thread A's optimistic mutation -> exact convergence!
-    const pending = client.getPendingMutations()[0]!;
-    const ackA = server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: pending.mutationId,
-      name: pending.name,
-      input: pending.input,
-    }).patch!;
-    expect(client.applyPatch(ackA).status).toBe("applied");
-    expect(client.getPendingMutations()).toHaveLength(0);
-    expect(dumpNormalizedReplicatedTables(clientSql)).toEqual(
-      dumpNormalizedReplicatedTables(serverSql),
-    );
-  });
-
-  it("rolls back a rejected optimistic mutation cleanly without corrupting other pending mutations or base state", () => {
-    const clock = new FakeClock();
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_1", login: "alice" });
-    server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "m_base",
-      name: "createThread",
-      input: { threadId: "thr_base", title: "Base thread" },
+      createdAtMs: server.clock.now(),
     });
-
-    const clientSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const client = new LocalReplicaEngine(clientSql);
-    client.initializeForUser("user_1");
-    client.applySnapshot(server.getSnapshot());
-
-    // Queue 2 optimistic mutations: mut_bad (will be rejected) and mut_good (stays pending)
-    client.enqueueOptimisticMutation({
-      mutationId: "mut_bad",
-      name: "sendMessage",
-      input: {
-        threadId: "thr_base",
-        messageId: "msg_bad",
-        runId: "run_bad",
-        text: "This mutation will be rejected",
-      },
-      createdAtMs: clock.now(),
-    });
-    client.enqueueOptimisticMutation({
-      mutationId: "mut_good",
+    const out = server.user.executeClientMutation({
+      actorUserId: USER,
+      mutationId: "m_pref",
       name: "updatePreferences",
-      input: { theme: "light", defaultEffort: "high" },
-      createdAtMs: clock.now() + 10,
+      input: { theme: "dark" },
     });
-
-    expect(client.runQuery(getMessages, { threadId: "thr_base" })).toHaveLength(1);
-    expect(client.runQuery(getProfile, {})?.preferences.theme).toBe("light");
-
-    // Reject mut_bad -> Thread message rolls back completely, while mut_good preferences stay intact!
-    const rejectRes = client.rejectMutation("mut_bad");
-    expect(rejectRes.removed).toBe(true);
-    expect(client.runQuery(getMessages, { threadId: "thr_base" })).toHaveLength(0);
-    expect(client.runQuery(getThreadSnapshot, { threadId: "thr_base" })?.runs).toHaveLength(0);
-    expect(client.runQuery(getProfile, {})?.preferences.theme).toBe("light");
-    expect(client.getPendingMutations().map((m) => m.mutationId)).toEqual(["mut_good"]);
-
-    // Rejecting non-existent mutationId is an idempotent no-op
-    expect(client.rejectMutation("mut_bad").removed).toBe(false);
+    // The revision is already known (e.g. a pull delivered rows) but the ack was lost.
+    engine.applyPatch({ ...out.patch!, ackedMutationId: undefined });
+    expect(engine.getPendingMutations()).toHaveLength(1);
+    const dup = engine.applyPatch(out.patch!);
+    expect(dup.status).toBe("duplicate");
+    expect(engine.getPendingMutations()).toHaveLength(0);
+    expect(engine.runQuery(getProfile, {})?.preferences.theme).toBe("dark");
   });
 
-  it("handles duplicate patches, out-of-order patches, and missing revision gaps with automatic snapshot/delta resync", () => {
-    const clock = new FakeClock();
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_1", login: "alice" });
+  it("ignores duplicate patches, reports gaps without applying, and converges when order is restored", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
 
-    const clientSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const client = new LocalReplicaEngine(clientSql);
-    client.initializeForUser("user_1");
-    client.applySnapshot(server.getSnapshot());
-    const rev0 = client.getLastRev();
+    const p1 = server.say("thr_a", "one");
+    const p2 = server.say("thr_a", "two");
+    const p3 = server.say("thr_a", "three");
 
-    // Generate 3 sequential server patches: rev+1, rev+2, rev+3
-    const p1 = server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "m1",
-      name: "createThread",
-      input: { threadId: "thr_1", title: "One" },
-    }).patch!;
-    const p2 = server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "m2",
-      name: "createThread",
-      input: { threadId: "thr_2", title: "Two" },
-    }).patch!;
-    const p3 = server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "m3",
-      name: "createThread",
-      input: { threadId: "thr_3", title: "Three" },
-    }).patch!;
+    expect(engine.applyPatch(p3).status).toBe("gap");
+    expect(count(sql, "messages", "thr_a")).toBe(0);
+    expect(engine.applyPatch(p1).status).toBe("applied");
+    expect(engine.applyPatch(p1).status).toBe("duplicate");
+    expect(engine.applyPatch(p3).status).toBe("gap");
+    expect(engine.applyPatch(p2).status).toBe("applied");
+    expect(engine.applyPatch(p3).status).toBe("applied");
+    expect(engine.applyPatch(p2).status).toBe("duplicate");
+    expect(dumpSource(sql, threadSource("thr_a"))).toEqual(
+      dumpSource(server.threads.get("thr_a")!.sql, threadSource("thr_a")),
+    );
+  });
 
-    expect(p1.rev).toBe(rev0 + 1);
-    expect(p2.rev).toBe(rev0 + 2);
-    expect(p3.rev).toBe(rev0 + 3);
+  it("treats thread-source optimistic effects as previews: rows the server changed win over a pending preview", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
 
-    // 1. Apply p1 normally
-    expect(client.applyPatch(p1).status).toBe("applied");
-    expect(client.getLastRev()).toBe(p1.rev);
-
-    // 2. Duplicate delivery of p1 is ignored idempotently
-    expect(client.applyPatch(p1)).toEqual({ status: "duplicate", touchedTables: [] });
-    expect(client.getLastRev()).toBe(p1.rev);
-
-    // 3. Out-of-order delivery of p3 (skipping p2!) triggers `gap`
-    const gapRes = client.applyPatch(p3);
-    expect(gapRes).toEqual({ status: "gap", touchedTables: [] });
-    expect(client.getLastRev()).toBe(p1.rev);
-
-    // 4. Client recovers cleanly from gap via pullSince (or full snapshot resync)
-    const pulled = server.pullSince(client.getLastRev());
-    expect(pulled.mode).toBe("patches");
-    if (pulled.mode === "patches") {
-      expect(pulled.patches.map((p) => p.rev)).toEqual([p2.rev, p3.rev]);
-      for (const patch of pulled.patches) {
-        expect(client.applyPatch(patch).status).toBe("applied");
-      }
-    }
-    expect(client.getLastRev()).toBe(p3.rev);
-    expect(dumpNormalizedReplicatedTables(clientSql)).toEqual(
-      dumpNormalizedReplicatedTables(serverSql),
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_send",
+      name: "sendMessage",
+      input: { threadId: "thr_a", messageId: "msg_1", runId: "run_1", text: "build it" },
+      createdAtMs: server.clock.now(),
+    });
+    expect(sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = 'run_1'").toArray()[0]?.status).toBe(
+      "running",
     );
 
-    // 5. When sinceRev is ahead of server or negative, pullSince falls back to full snapshot
-    expect(server.pullSince(-1).mode).toBe("snapshot");
-    expect(server.pullSince(p3.rev + 50).mode).toBe("snapshot");
+    // The authoritative run row for the same id advances (no ack yet): the server's row wins.
+    const authoritative: SyncPatch = {
+      source: threadSource("thr_a"),
+      rev: 1,
+      createdAtMs: server.clock.now(),
+      ops: [
+        {
+          table: "runs",
+          op: "upsert",
+          pk: "run_1",
+          row: {
+            id: "run_1",
+            thread_id: "thr_a",
+            seq: 1,
+            status: "completed",
+            error_code: null,
+            error_message: null,
+            started_at_ms: 1,
+            updated_at_ms: 2,
+            completed_at_ms: 2,
+          },
+        },
+      ],
+    };
+    expect(engine.applyPatch(authoritative).status).toBe("applied");
+    expect(sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = 'run_1'").toArray()[0]?.status).toBe(
+      "completed",
+    );
+    // Rows the server never touched keep their preview until the ack.
+    expect(engine.runQuery(getMessages, { threadId: "thr_a" }).map((m) => m.text)).toEqual(["build it"]);
+    // Further rebases (any source) keep the server row.
+    engine.applyPatch(server.createThread("thr_b", "B"));
+    expect(sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = 'run_1'").toArray()[0]?.status).toBe(
+      "completed",
+    );
+
+    // The ack removes the preview entirely; protection bookkeeping is pruned.
+    engine.applyPatch({
+      source: threadSource("thr_a"),
+      rev: 2,
+      createdAtMs: server.clock.now(),
+      ackedMutationId: "m_send",
+      ops: [],
+    });
+    expect(engine.getPendingMutations()).toHaveLength(0);
+    expect(count(sql, "messages", "thr_a")).toBe(0);
+    expect(sql.exec("SELECT * FROM _sync_server_touched").toArray()).toHaveLength(0);
   });
 
-  it("recovers durably across crash/reopen on file-backed SQLite and replays pending mutations idempotently", () => {
+  it("rolls back a rejected mutation (user or thread) without disturbing other pending work or base state", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.say("thr_a", "base");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+    const base = {
+      user: dumpSource(sql, "user"),
+      thread: dumpSource(sql, threadSource("thr_a")),
+    };
+
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_send",
+      name: "sendMessage",
+      input: { threadId: "thr_a", messageId: "msg_bad", runId: "run_bad", text: "will be refused" },
+      createdAtMs: server.clock.now(),
+    });
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_pref",
+      name: "updatePreferences",
+      input: { theme: "dark" },
+      createdAtMs: server.clock.now() + 1,
+    });
+
+    const rolled = engine.rejectMutation("m_send");
+    expect(rolled.removed).toBe(true);
+    expect(rolled.touchedTables).toContain("messages");
+    expect(engine.getPendingMutations().map((p) => p.mutationId)).toEqual(["m_pref"]);
+    expect(dumpSource(sql, threadSource("thr_a"))).toEqual(base.thread);
+    expect(engine.runQuery(getProfile, {})?.preferences.theme).toBe("dark");
+
+    expect(engine.rejectMutation("m_pref").removed).toBe(true);
+    expect(dumpSource(sql, "user")).toEqual(base.user);
+    expect(engine.rejectMutation("unknown").removed).toBe(false);
+  });
+
+  it("keeps stream deltas as an in-memory overlay cleared when the final message row arrives", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.say("thr_a", "go");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+
+    const delta = (text: string, streaming = true) => ({
+      threadId: "thr_a",
+      messageId: "assistant_run_1_main",
+      runId: "run_1",
+      text,
+      streaming,
+      createdAtMs: 5,
+    });
+    expect(engine.applyStreamOverlay(delta("Hel")).touchedTables).toEqual(["messages"]);
+    engine.applyStreamOverlay(delta("Hello wor"));
+    expect(engine.getStreamOverlaysForThread("thr_a")).toHaveLength(1);
+    expect(engine.getStreamOverlaysForThread("thr_b")).toHaveLength(0);
+    // Never persisted.
+    expect(sql.exec("SELECT * FROM messages WHERE id = 'assistant_run_1_main'").toArray()).toHaveLength(0);
+
+    const final = server.thread("thr_a").appendAssistantMessage({
+      runId: "run_1",
+      messageId: "assistant_run_1_main",
+      text: "Hello world",
+    })!;
+    engine.applyPatch(final);
+    expect(engine.getStreamOverlaysForThread("thr_a")).toHaveLength(0);
+    // A late delta for a finalized message must not resurrect an overlay.
+    expect(engine.applyStreamOverlay(delta("Hello worl", true)).touchedTables).toEqual([]);
+    expect(engine.getStreamOverlaysForThread("thr_a")).toHaveLength(0);
+
+    // Overlays are also dropped by a snapshot of that thread and by clearStreamOverlays.
+    engine.applyStreamOverlay({ ...delta("next"), messageId: "assistant_run_2_main" });
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+    expect(engine.getStreamOverlaysForThread("thr_a")).toHaveLength(0);
+    engine.applyStreamOverlay({ ...delta("again"), messageId: "assistant_run_3_main" });
+    expect(engine.clearStreamOverlays("thr_a").touchedTables).toEqual(["messages"]);
+    expect(engine.getStreamOverlaysForThread("thr_a")).toHaveLength(0);
+  });
+
+  it("persists per-source revisions and the pending queue across crash/reopen on file-backed SQLite", () => {
     const dir = mkdtempSync(join(tmpdir(), "starling-sync-crash-"));
     tempDirs.push(dir);
-    const clientDbPath = join(dir, "replica.sqlite");
-    const clock = new FakeClock();
+    const path = join(dir, "replica.sqlite");
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.say("thr_a", "synced");
 
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_crash", login: "crasher" });
-    server.executeClientMutation({
-      actorUserId: "user_crash",
-      mutationId: "m_existing",
-      name: "createThread",
-      input: { threadId: "thr_existing", title: "Already synced" },
-    });
-
-    const initialRev = server.getCurrentRev();
-
-    // --- Phase 1: Client hydrates, queues offline mutations, and crashes before network flush ---
     {
-      const clientDb = new DatabaseSync(clientDbPath);
-      const client = new LocalReplicaEngine(wrapNodeSqlite(clientDb));
-      expect(client.initializeForUser("user_crash")).toEqual({ reset: false, lastRev: 0 });
-      client.applySnapshot(server.getSnapshot());
-      expect(client.getLastRev()).toBe(initialRev);
-
-      client.enqueueOptimisticMutation({
+      const db = new DatabaseSync(path);
+      const engine = new LocalReplicaEngine(wrapNodeSqlite(db));
+      expect(engine.initializeForUser(USER)).toEqual({ reset: false, lastRev: 0, hasUserSnapshot: false });
+      engine.applySnapshot(server.user.getSnapshot());
+      engine.applySnapshot(server.thread("thr_a").getSnapshot());
+      engine.enqueueOptimisticMutation({
         mutationId: "mut_offline_1",
-        name: "createThread",
-        input: {
-          threadId: "thr_offline",
-          title: "Drafted offline",
-          initialMessage: "Survive tab crash",
-          messageId: "msg_offline_1",
-          runId: "run_offline_1",
-        },
-        createdAtMs: clock.now(),
+        name: "sendMessage",
+        input: { threadId: "thr_a", messageId: "msg_off", runId: "run_off", text: "typed offline" },
+        createdAtMs: server.clock.now(),
       });
-      client.enqueueOptimisticMutation({
+      engine.enqueueOptimisticMutation({
         mutationId: "mut_offline_2",
         name: "updatePreferences",
         input: { theme: "dark" },
-        createdAtMs: clock.now() + 5,
+        createdAtMs: server.clock.now() + 5,
       });
-      expect(client.getPendingMutations()).toHaveLength(2);
-      clientDb.close();
+      db.close();
     }
 
-    // --- Phase 2: Fresh LocalReplicaEngine reopens the same SQLite file ---
-    {
-      const clientDb2 = new DatabaseSync(clientDbPath);
-      const clientSql2 = wrapNodeSqlite(clientDb2);
-      const client2 = new LocalReplicaEngine(clientSql2);
-      const initRes = client2.initializeForUser("user_crash");
-      expect(initRes).toEqual({ reset: false, lastRev: initialRev });
+    const db2 = new DatabaseSync(path);
+    const sql2 = wrapNodeSqlite(db2);
+    const engine2 = new LocalReplicaEngine(sql2);
+    const init = engine2.initializeForUser(USER);
+    expect(init).toEqual({ reset: false, lastRev: server.user.getCurrentRev(), hasUserSnapshot: true });
+    expect(engine2.getRev(threadSource("thr_a"))).toBe(server.thread("thr_a").getCurrentRev());
+    expect(engine2.getPendingMutations().map((p) => p.mutationId)).toEqual(["mut_offline_1", "mut_offline_2"]);
 
-      // Both unacknowledged mutations survived crash in `_sync_mutations`
-      const pending = client2.getPendingMutations();
-      expect(pending.map((p) => p.mutationId)).toEqual(["mut_offline_1", "mut_offline_2"]);
-      expect(client2.runQuery(getThreads, {}).total).toBe(2);
-
-      // Replay pending mutations TWICE to prove server & client idempotency (zero duplicate rows!)
-      const ackPatches: SyncPatch[] = [];
-      for (const mut of pending) {
-        const first = server.executeClientMutation({
-          actorUserId: "user_crash",
-          mutationId: mut.mutationId,
-          name: mut.name,
-          input: mut.input,
-        });
-        expect(first.deduplicated).toBe(false);
-
-        const duplicateRetry = server.executeClientMutation({
-          actorUserId: "user_crash",
-          mutationId: mut.mutationId,
-          name: mut.name,
-          input: mut.input,
-        });
-        expect(duplicateRetry.deduplicated).toBe(true);
-        if (first.patch) ackPatches.push(first.patch);
-      }
-
-      for (const patch of ackPatches) {
-        expect(client2.applyPatch(patch).status).toBe("applied");
-      }
-
-      expect(client2.getPendingMutations()).toHaveLength(0);
-      expect(server.getThread("thr_offline")?.messages).toHaveLength(1);
-      expect(dumpNormalizedReplicatedTables(clientSql2)).toEqual(
-        dumpNormalizedReplicatedTables(serverSql),
-      );
-      clientDb2.close();
+    // Replaying twice is idempotent on the server and the client converges with zero duplicates.
+    const acks: SyncPatch[] = [];
+    for (const mut of engine2.getPendingMutations()) {
+      const run = () =>
+        mut.source === "user"
+          ? server.user.executeClientMutation({ actorUserId: USER, mutationId: mut.mutationId, name: mut.name, input: mut.input })
+          : {
+              deduplicated: false,
+              patch: server.thread("thr_a").sendMessage({
+                mutationId: mut.mutationId,
+                messageId: (mut.input as { messageId: string }).messageId,
+                runId: (mut.input as { runId: string }).runId,
+                text: (mut.input as { text: string }).text,
+              }).patch,
+            };
+      const first = run();
+      const second = run();
+      expect(second.patch?.rev).toBe(first.patch?.rev);
+      acks.push(first.patch!);
     }
+    for (const patch of acks) expect(engine2.applyPatch(patch).status).toBe("applied");
+    expect(engine2.getPendingMutations()).toHaveLength(0);
+    expect(dumpSource(sql2, "user")).toEqual(dumpSource(server.userSql, "user"));
+    expect(dumpSource(sql2, threadSource("thr_a"))).toEqual(
+      dumpSource(server.threads.get("thr_a")!.sql, threadSource("thr_a")),
+    );
+    db2.close();
   });
 
-  it("wipes all local tables and pending mutations on wipeAllData() and cross-user switch", () => {
-    const clock = new FakeClock();
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_alice", login: "alice" });
-    server.executeClientMutation({
-      actorUserId: "user_alice",
-      mutationId: "m_a1",
-      name: "createThread",
-      input: {
-        threadId: "thr_alice",
-        title: "Alice secret",
-        initialMessage: "Private message",
-        messageId: "msg_a1",
-        runId: "run_a1",
-      },
-    });
-
-    const clientSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const client = new LocalReplicaEngine(clientSql);
-    client.initializeForUser("user_alice");
-    client.applySnapshot(server.getSnapshot());
-    client.enqueueOptimisticMutation({
-      mutationId: "mut_pending_alice",
+  it("wipes every source, the queue and revisions on wipeAllData() and on a cross-user switch", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.say("thr_a", "x");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.applySnapshot(server.thread("thr_a").getSnapshot());
+    engine.enqueueOptimisticMutation({
+      mutationId: "m1",
       name: "updatePreferences",
       input: { theme: "dark" },
-      createdAtMs: clock.now(),
-    });
-    client.applyStreamOverlay({
-      threadId: "thr_alice",
-      messageId: "msg_stream_a",
-      runId: "run_a1",
-      text: "partial secret token",
-      streaming: true,
-      createdAtMs: clock.now(),
+      createdAtMs: 1,
     });
 
-    // Reject cross-tenant snapshot before wipe
-    expect(() =>
-      client.applySnapshot({
-        ...server.getSnapshot(),
-        userId: "user_bob",
-      }),
-    ).toThrow(/Cross-tenant snapshot rejected/);
+    expect(engine.initializeForUser("user_2")).toEqual({ reset: true, lastRev: 0, hasUserSnapshot: false });
+    for (const table of REPLICATED_TABLES) expect(count(sql, table)).toBe(0);
+    expect(engine.getPendingMutations()).toHaveLength(0);
+    expect(engine.getKnownSources()).toEqual([]);
+    expect(() => engine.applySnapshot(server.user.getSnapshot())).toThrow(/Cross-tenant/);
 
-    // 1. User switch wipes ALL replicated rows, pending mutations, and overlays automatically!
-    const switched = client.initializeForUser("user_bob");
-    expect(switched).toEqual({ reset: true, lastRev: 0 });
-    expect(client.getUserId()).toBe("user_bob");
-    expect(client.getLastRev()).toBe(0);
-    expect(client.getPendingMutations()).toHaveLength(0);
-    expect(client.getStreamOverlaysForThread("thr_alice")).toHaveLength(0);
-    expect(client.runQuery(getProfile, {})).toBeNull();
-    expect(client.runQuery(getThreads, {}).total).toBe(0);
-    for (const table of REPLICATED_TABLES) {
-      expect(clientSql.exec(`SELECT * FROM ${table}`).toArray()).toHaveLength(0);
-    }
-
-    // 2. Explicit logout wipe (`wipeAllData()`) clears everything as well
-    client.applySnapshot({ ...server.getSnapshot(), userId: "user_bob" });
-    expect(client.runQuery(getThreads, {}).total).toBe(1);
-    client.wipeAllData();
-    expect(client.getLastRev()).toBe(0);
-    expect(client.getPendingMutations()).toHaveLength(0);
-    expect(client.runQuery(getThreads, {}).total).toBe(0);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.wipeAllData();
+    expect(engine.getRev("user")).toBeNull();
+    expect(count(sql, "threads")).toBe(0);
   });
 
-  it("mechanically enforces the replication boundary so private tables and secret columns never leak", () => {
-    const clock = new FakeClock();
-    const emittedPatches: SyncPatch[] = [];
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, {
-      clock,
-      ids: createDeterministicIdGenerator(1),
-      hooks: { onPatch: (p) => emittedPatches.push(p) },
-    });
+  it("only ever puts the owning tables, and no private tables or secret columns, on the wire", () => {
+    const server = new FakeServer();
+    const emitted: SyncPatch[] = [];
+    server.createThread("thr_a", "A");
+    server.user.recordWebhookDeliveryIfNew("del_private_1");
+    const userSnap = server.user.getSnapshot();
+    const threadSnap = server.thread("thr_a").getSnapshot();
+    emitted.push(server.say("thr_a", "hello"));
 
-    server.ensureProfile({
-      userId: "user_sec",
-      login: "sec",
-      githubConnected: true,
-      githubLogin: "sec",
-    });
-    server.recordWebhookDeliveryIfNew("del_private_1");
-    server.checkAndRegisterSandboxStart("sbx_priv_1", "thr_priv_1");
-    server.recordUsage({ workerRequests: 100, agentInputTokens: 5000 });
-
-    const snapshot = server.getSnapshot();
-    const snapshotKeys = Object.keys(snapshot.tables);
-
-    // Snapshot contains ONLY REPLICATED_TABLES and ZERO PRIVATE_SERVER_TABLES
-    expect(snapshotKeys.sort()).toEqual([...REPLICATED_TABLES].sort());
-    for (const privTable of PRIVATE_SERVER_TABLES) {
-      expect(snapshotKeys).not.toContain(privTable);
-      expect(() => assertTableReplicable(privTable)).toThrow(/not replicable/);
-    }
-
-    // Serialized snapshot & every emitted SyncPatch contain ZERO private table values or forbidden secret columns
-    const allWireJson = JSON.stringify({ snapshot, emittedPatches });
-    expect(allWireJson).not.toContain("del_private_1");
-    expect(allWireJson).not.toContain("sbx_priv_1");
-    for (const privTable of PRIVATE_SERVER_TABLES) {
-      expect(allWireJson).not.toContain(privTable);
+    expect(Object.keys(userSnap.tables).sort()).toEqual([...USER_SOURCE_TABLES].sort());
+    expect(Object.keys(threadSnap.tables).sort()).toEqual([...THREAD_SOURCE_TABLES].sort());
+    const wire = JSON.stringify({ userSnap, threadSnap, emitted });
+    expect(wire).not.toContain("del_private_1");
+    for (const priv of PRIVATE_SERVER_TABLES) {
+      expect(wire).not.toContain(priv);
+      expect(() => assertTableReplicable(priv)).toThrow(/not replicable/);
     }
     for (const forbidden of FORBIDDEN_REPLICATED_COLUMNS) {
-      expect(allWireJson).not.toContain(`"${forbidden}"`);
+      expect(wire).not.toContain(`"${forbidden}"`);
     }
-    expect(FORBIDDEN_REPLICATED_COLUMNS.has("github_token")).toBe(true);
-    expect(FORBIDDEN_REPLICATED_COLUMNS.has("clerk_secret_key")).toBe(true);
-    expect(FORBIDDEN_REPLICATED_COLUMNS.has("access_token")).toBe(true);
-    expect(FORBIDDEN_REPLICATED_COLUMNS.has("session_secret")).toBe(true);
-
-    // sanitizeRowForReplication strips any forbidden / non-schema columns mechanically
-    const dirtyRow: Record<string, unknown> = {
-      user_id: "user_sec",
-      login: "sec",
-      name: "Sec",
-      avatar_url: null,
-      github_connected: 1,
-      github_login: "sec",
-      theme: "dark",
-      default_effort: "medium",
-      inactivity_timeout_ms: 600_000,
-      max_concurrent_sandboxes: 2,
-      monthly_budget_usd: 25,
-      issue_automation_repos_json: "[]",
-      issue_automation_trusted_actors_json: "[]",
-      updated_at_ms: clock.now(),
-      github_token: "ghp_super_secret_token_1234567890abcdef",
-      clerk_secret_key: "sk_live_clerk_secret_key_999",
-      access_token: "tok_secret",
-      refresh_token: "ref_secret",
-      api_key: "sk-proj-secret",
-      session_secret: "sess_secret",
-      webhook_secret: "wh_secret",
-      password: "pw_secret",
+    const dirty = {
+      ...Object.fromEntries(REPLICATED_TABLE_SCHEMAS.user_profile.columns.map((c) => [c, null])),
+      github_token: "ghp_secret",
+      secret_hash: "deadbeef",
     };
-    const sanitized = sanitizeRowForReplication("user_profile", dirtyRow);
-    for (const forbidden of FORBIDDEN_REPLICATED_COLUMNS) {
-      expect(forbidden in sanitized).toBe(false);
+    const clean = sanitizeRowForReplication("user_profile", dirty);
+    for (const forbidden of FORBIDDEN_REPLICATED_COLUMNS) expect(forbidden in clean).toBe(false);
+  });
+});
+
+// =================================================================================================
+// Coordinator: on-demand thread sources, ordered durable submission, offline replay, rollback
+// =================================================================================================
+
+describe("SyncCoordinator: per-source sync over fake transports", () => {
+  it("syncs only the user source at startup and never downloads conversations", async () => {
+    const server = new FakeServer();
+    for (const id of ["thr_a", "thr_b", "thr_c"]) {
+      server.createThread(id, id);
+      server.say(id, `hello ${id}`);
     }
-    expect(sanitized.github_connected).toBe(1);
-    expect(sanitized.github_login).toBe("sec");
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    await settle();
+
+    expect(server.log.snapshots).toEqual(["user"]);
+    expect(server.log.sockets).toEqual(["user"]);
+    expect(rig.engine.getKnownSources()).toEqual(["user"]);
+    expect(count(rig.sql, "threads")).toBe(3);
+    for (const table of THREAD_SOURCE_TABLES) expect(count(rig.sql, table)).toBe(0);
+    expect(rig.coordinator.getStatus().lastRev).toBe(server.user.getCurrentRev());
+    rig.coordinator.stop();
   });
 
-  it("merges transient stream_delta overlays with getThreadSnapshot/getMessages and clears cleanly once durable message lands", () => {
-    const clock = new FakeClock();
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_1", login: "alice" });
-    server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "m_1",
-      name: "createThread",
-      input: {
-        threadId: "thr_stream",
-        title: "Stream test",
-        initialMessage: "Explain sync engine",
-        messageId: "msg_user_1",
-        runId: "run_stream_1",
-      },
-    });
+  it("loads exactly the opened thread, streams its patches and tokens, and ref-counts the subscription", async () => {
+    const server = new FakeServer();
+    for (const id of ["thr_a", "thr_b"]) {
+      server.createThread(id, id);
+      server.say(id, `hello ${id}`);
+    }
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    await settle();
 
-    const clientSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const harness = new ReactiveReplicaHarness(clientSql);
-    harness.engine.initializeForUser("user_1");
-    harness.applySnapshot(server.getSnapshot());
+    const unsubFirst = rig.coordinator.subscribeThread("thr_a");
+    const unsubSecond = rig.coordinator.subscribeThread("thr_a");
+    await settle();
+    expect(server.log.snapshots).toEqual(["user", "thread:thr_a"]);
+    expect(server.log.sockets).toEqual(["user", "thread:thr_a"]);
+    expect(count(rig.sql, "messages", "thr_a")).toBe(1);
+    expect(count(rig.sql, "messages", "thr_b")).toBe(0);
+    expect(rig.coordinator.getStatus().threads.thr_a).toMatchObject({ cached: true, synced: true, connected: true });
 
-    const observedTexts: string[] = [];
-    const unsub = harness.subscribe(
-      getThreadSnapshot,
-      { threadId: "thr_stream", nowMs: clock.now() },
-      (snap) => {
-        const last = snap?.messages.at(-1);
-        if (last) observedTexts.push(`${last.role}:${last.text}:${Boolean(last.streaming)}`);
-      },
-    );
-
-    // Stream incremental assistant deltas (transient overlay — zero SQLite writes)
-    harness.applyStreamOverlay({
-      threadId: "thr_stream",
-      messageId: "msg_asst_1",
-      runId: "run_stream_1",
-      text: "The sync engine ",
+    // Live patch + token stream over the thread socket.
+    const live = server.thread("thr_a");
+    live.appendAssistantMessage({ runId: "run_x", messageId: "assistant_run_x_main", text: "final" });
+    await settle();
+    expect(count(rig.sql, "messages", "thr_a")).toBe(2);
+    const threadSocket = [...server.sockets].find((s) => s.source === "thread:thr_a")!;
+    threadSocket.deliver({
+      type: "stream_delta",
+      threadId: "thr_a",
+      messageId: "assistant_run_y_main",
+      runId: "run_y",
+      text: "partial tok",
       streaming: true,
-      createdAtMs: clock.now() + 10,
+      createdAtMs: 1,
     });
-    harness.applyStreamOverlay({
-      threadId: "thr_stream",
-      messageId: "msg_asst_1",
-      runId: "run_stream_1",
-      text: "The sync engine uses SQLite.",
+    await settle();
+    expect(rig.engine.getStreamOverlaysForThread("thr_a").map((o) => o.text)).toEqual(["partial tok"]);
+    // A delta addressed to another thread on this socket is ignored.
+    threadSocket.deliver({
+      type: "stream_delta",
+      threadId: "thr_b",
+      messageId: "m",
+      runId: "r",
+      text: "leak",
       streaming: true,
-      createdAtMs: clock.now() + 20,
+      createdAtMs: 1,
     });
+    await settle();
+    expect(rig.engine.getStreamOverlaysForThread("thr_b")).toHaveLength(0);
 
-    expect(harness.engine.getStreamOverlaysForThread("thr_stream")).toHaveLength(1);
-    expect(harness.query(getMessages, { threadId: "thr_stream" }).at(-1)?.text).toBe(
-      "The sync engine uses SQLite.",
-    );
+    // One of two subscriptions released: still connected.
+    unsubFirst();
+    await settle();
+    expect([...server.sockets].some((s) => s.source === "thread:thr_a")).toBe(true);
+    unsubFirst(); // idempotent
+    expect([...server.sockets].some((s) => s.source === "thread:thr_a")).toBe(true);
 
-    // Durable assistant message commits on server and arrives as SyncPatch -> overlay clears cleanly!
-    const durablePatch = server.recordAssistantMessage({
-      threadId: "thr_stream",
-      runId: "run_stream_1",
-      messageId: "msg_asst_1",
-      text: "The sync engine uses SQLite WASM + Durable Objects.",
-      streaming: false,
-    })!;
-    harness.applyPatch(durablePatch);
+    unsubSecond();
+    await settle();
+    expect([...server.sockets].some((s) => s.source === "thread:thr_a")).toBe(false);
+    expect(rig.coordinator.getStatus().threads.thr_a).toBeUndefined();
+    // Rows stay cached; the transient overlay does not.
+    expect(count(rig.sql, "messages", "thr_a")).toBe(2);
+    expect(rig.engine.getStreamOverlaysForThread("thr_a")).toHaveLength(0);
+    rig.coordinator.stop();
+  });
 
-    expect(harness.engine.getStreamOverlaysForThread("thr_stream")).toHaveLength(0);
-    const finalSnap = harness.query(getThreadSnapshot, { threadId: "thr_stream" });
-    expect(finalSnap?.messages).toHaveLength(2);
-    expect(finalSnap?.messages[1]?.text).toBe(
-      "The sync engine uses SQLite WASM + Durable Objects.",
-    );
-    expect(finalSnap?.messages[1]?.streaming).toBeUndefined();
-    expect(observedTexts).toEqual([
-      "user:Explain sync engine:false",
-      "assistant:The sync engine :true",
-      "assistant:The sync engine uses SQLite.:true",
-      "assistant:The sync engine uses SQLite WASM + Durable Objects.:false",
-    ]);
+  it("resumes a closed thread with a pull since its stored revision and replaces its tables only on a snapshot answer", async () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.createThread("thr_b", "B");
+    server.say("thr_a", "one");
+    server.say("thr_b", "b-one");
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    const unsub = rig.coordinator.subscribeThread("thr_a");
+    await settle();
+    const storedRev = rig.engine.getRev("thread:thr_a")!;
     unsub();
+    await settle();
+
+    // The thread moves on while closed.
+    server.say("thr_a", "two");
+    server.say("thr_a", "three");
+    expect(count(rig.sql, "messages", "thr_a")).toBe(1);
+
+    rig.coordinator.subscribeThread("thr_a");
+    await settle();
+    expect(server.log.pulls).toContainEqual({ source: "thread:thr_a", sinceRev: storedRev });
+    expect(server.log.snapshots.filter((s) => s === "thread:thr_a")).toHaveLength(1);
+    expect(count(rig.sql, "messages", "thr_a")).toBe(3);
+    expect(server.log.snapshots).not.toContain("thread:thr_b");
+    expect(count(rig.sql, "messages", "thr_b")).toBe(0);
+    rig.coordinator.stop();
+
+    // A server that answers with a snapshot (revision history gone) replaces that thread's tables.
+    const rig2 = makeRig(server);
+    await rig2.coordinator.start();
+    rig2.engine.applySnapshot(server.thread("thr_a").getSnapshot());
+    const stale = rig2.engine.getRev("thread:thr_a")!;
+    expect(stale).toBeGreaterThan(0);
+    // Fabricate a replica that is ahead of the server (e.g. server reset): pull answers with a snapshot.
+    rig2.sql.exec("UPDATE _sync_meta SET value = ? WHERE key = 'rev:thread:thr_a'", String(stale + 50));
+    rig2.sql.exec("DELETE FROM messages WHERE thread_id = 'thr_a' AND seq > 1");
+    rig2.coordinator.subscribeThread("thr_a");
+    await settle();
+    expect(rig2.engine.getRev("thread:thr_a")).toBe(stale);
+    expect(count(rig2.sql, "messages", "thr_a")).toBe(3);
+    rig2.coordinator.stop();
   });
 
-  it("applies @model: and @effort: directives as execution config without creating stateful resources", () => {
-    const clock = new FakeClock();
-    const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const server = new UserStore(serverSql, { clock, ids: createDeterministicIdGenerator(1) });
-    server.ensureProfile({ userId: "user_1", login: "alice" });
+  it("submits createThread then sendMessage in order, with instant optimistic rows and no duplicate on the server", async () => {
+    const server = new FakeServer();
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    await settle();
 
-    const clientSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-    const client = new LocalReplicaEngine(clientSql);
-    client.initializeForUser("user_1");
-    client.applySnapshot(server.getSnapshot());
-
-    const msgInput = {
-      threadId: "thr_mentions",
-      title: "New thread",
-      initialMessage:
-        "@model:glm-5.3-flash @effort:xhigh @repo:acme/web @file:src/checkout.ts Fix rounding bug",
-      messageId: "msg_mentions_1",
-      runId: "run_mentions_1",
-    };
-
-    // Optimistic client apply
-    client.enqueueOptimisticMutation({
-      mutationId: "mut_mentions",
-      name: "createThread",
-      input: msgInput,
-      createdAtMs: clock.now(),
+    const created = rig.coordinator.mutate("createThread", { threadId: "thr_new" });
+    const sent = rig.coordinator.mutate("sendMessage", {
+      threadId: "thr_new",
+      messageId: "msg_1",
+      runId: "run_1",
+      text: "ship the feature",
     });
-    const optSnap = client.runQuery(getThreadSnapshot, { threadId: "thr_mentions" })!;
-    expect(optSnap.model).toBe("@cf/zai-org/glm-5.3-flash");
-    expect(optSnap.effort).toBe("xhigh");
-    expect(optSnap.title).toBe("Fix rounding bug");
-    expect(optSnap.resources.map((r) => r.id).sort()).toEqual([
-      "artifact:file:src/checkout.ts",
-      "github:repo:acme/web",
-    ]);
+    // Visible locally before any server round trip.
+    await settle(1);
+    expect(rig.engine.runQuery(getThreads, {}).total).toBe(1);
+    expect(rig.engine.runQuery(getThreadSnapshot, { threadId: "thr_new" })?.messages[0]?.text).toBe("ship the feature");
 
-    // Authoritative server commit matches identically and NEVER creates resources for @model or @effort
-    const res = server.executeClientMutation({
-      actorUserId: "user_1",
-      mutationId: "mut_mentions",
-      name: "createThread",
-      input: msgInput,
-    });
-    client.applyPatch(res.patch!);
-
-    const serverSnap = server.getThread("thr_mentions")!;
-    expect(serverSnap.model).toBe("@cf/zai-org/glm-5.3-flash");
-    expect(serverSnap.effort).toBe("xhigh");
-    expect(serverSnap.resources).toHaveLength(2);
-    expect(serverSnap.resources.some((r) => r.id.includes("model") || r.id.includes("effort"))).toBe(
-      false,
+    rig.coordinator.subscribeThread("thr_new");
+    const [c, s] = await Promise.all([created, sent]);
+    await settle();
+    expect(c.mutationId).toBe("mut_1");
+    expect(s.mutationId).toBe("mut_2");
+    expect(server.log.mutations).toEqual(["createThread:mut_1", "sendMessage:mut_2"]);
+    expect(rig.engine.getPendingMutations()).toHaveLength(0);
+    expect(rig.coordinator.getStatus().pendingCount).toBe(0);
+    expect(dumpSource(rig.sql, "user")).toEqual(dumpSource(server.userSql, "user"));
+    expect(dumpSource(rig.sql, threadSource("thr_new"))).toEqual(
+      dumpSource(server.threads.get("thr_new")!.sql, threadSource("thr_new")),
     );
-    expect(dumpNormalizedReplicatedTables(clientSql)).toEqual(
-      dumpNormalizedReplicatedTables(serverSql),
-    );
+    rig.coordinator.stop();
   });
 
-  it("property-based multi-client convergence: 2 independent LocalReplicaEngines + 1 UserStore converge across all 9 REPLICATED_TABLES under random drops, duplicates, and reordering", () => {
-    type SimOp =
-      | { kind: "createThread"; clientIdx: 0 | 1; slot: number; title: string; withInitial: boolean }
-      | { kind: "sendMessage"; clientIdx: 0 | 1; slot: number; text: string; mode: "send" | "queue" | "steer" }
-      | { kind: "snoozeThread"; clientIdx: 0 | 1; slot: number; offsetMs: number }
-      | { kind: "unsnoozeThread"; clientIdx: 0 | 1; slot: number }
-      | { kind: "settleThread"; clientIdx: 0 | 1; slot: number }
-      | { kind: "reactivateThread"; clientIdx: 0 | 1; slot: number }
-      | { kind: "updatePreferences"; clientIdx: 0 | 1; theme: "system" | "light" | "dark"; effort: "low" | "medium" | "high" | "xhigh" }
-      | { kind: "deliverRandom"; clientIdx: 0 | 1; mode: "next" | "duplicate" | "drop" | "out_of_order" };
+  it("keeps mutations durably queued while offline and replays them idempotently on reconnect", async () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    rig.coordinator.subscribeThread("thr_a");
+    await settle();
 
-    const opArb: fc.Arbitrary<SimOp> = fc.oneof(
-      fc.record({
-        kind: fc.constant("createThread" as const),
-        clientIdx: fc.constantFrom(0 as const, 1 as const),
-        slot: fc.integer({ min: 0, max: 3 }),
-        title: fc.constantFrom("Checkout", "Payments", "Search", "Auth"),
-        withInitial: fc.boolean(),
-      }),
-      fc.record({
-        kind: fc.constant("sendMessage" as const),
-        clientIdx: fc.constantFrom(0 as const, 1 as const),
-        slot: fc.integer({ min: 0, max: 3 }),
-        text: fc.constantFrom(
-          "Fix unit test",
-          "@effort:high Inspect PR",
-          "@repo:acme/shop Check cart",
-          "Run vitest",
-        ),
-        mode: fc.constantFrom("send" as const, "queue" as const, "steer" as const),
-      }),
-      fc.record({
-        kind: fc.constant("snoozeThread" as const),
-        clientIdx: fc.constantFrom(0 as const, 1 as const),
-        slot: fc.integer({ min: 0, max: 3 }),
-        offsetMs: fc.integer({ min: 10_000, max: 3_600_000 }),
-      }),
-      fc.record({
-        kind: fc.constant("unsnoozeThread" as const),
-        clientIdx: fc.constantFrom(0 as const, 1 as const),
-        slot: fc.integer({ min: 0, max: 3 }),
-      }),
-      fc.record({
-        kind: fc.constant("settleThread" as const),
-        clientIdx: fc.constantFrom(0 as const, 1 as const),
-        slot: fc.integer({ min: 0, max: 3 }),
-      }),
-      fc.record({
-        kind: fc.constant("reactivateThread" as const),
-        clientIdx: fc.constantFrom(0 as const, 1 as const),
-        slot: fc.integer({ min: 0, max: 3 }),
-      }),
-      fc.record({
-        kind: fc.constant("updatePreferences" as const),
-        clientIdx: fc.constantFrom(0 as const, 1 as const),
-        theme: fc.constantFrom("system" as const, "light" as const, "dark" as const),
-        effort: fc.constantFrom("low" as const, "medium" as const, "high" as const, "xhigh" as const),
-      }),
-      fc.record({
-        kind: fc.constant("deliverRandom" as const),
-        clientIdx: fc.constantFrom(0 as const, 1 as const),
-        mode: fc.constantFrom(
-          "next" as const,
-          "duplicate" as const,
-          "drop" as const,
-          "out_of_order" as const,
-        ),
-      }),
+    server.online = false;
+    server.disconnectAll();
+    await settle();
+    expect(rig.coordinator.getStatus().connected).toBe(false);
+
+    const queued = await rig.coordinator.mutate("sendMessage", {
+      threadId: "thr_a",
+      messageId: "msg_off",
+      runId: "run_off",
+      text: "written offline",
+    });
+    expect(queued).toEqual({ mutationId: "mut_1" });
+    await rig.coordinator.mutate("updatePreferences", { theme: "dark" });
+    expect(rig.engine.getPendingMutations()).toHaveLength(2);
+    expect(rig.engine.runQuery(getProfile, {})?.preferences.theme).toBe("dark");
+    expect(server.log.mutations).toEqual([]);
+
+    server.online = true;
+    rig.coordinator.resume();
+    await settle(12);
+    expect(rig.engine.getPendingMutations()).toHaveLength(0);
+    expect(server.log.mutations).toEqual(["sendMessage:mut_1", "updatePreferences:mut_2"]);
+    expect(count(server.threads.get("thr_a")!.sql, "messages")).toBe(1);
+    expect(dumpSource(rig.sql, "user")).toEqual(dumpSource(server.userSql, "user"));
+    expect(dumpSource(rig.sql, threadSource("thr_a"))).toEqual(
+      dumpSource(server.threads.get("thr_a")!.sql, threadSource("thr_a")),
     );
+    expect(rig.coordinator.getStatus().connected).toBe(true);
+    rig.coordinator.stop();
+  });
 
-    fc.assert(
-      fc.property(fc.array(opArb, { minLength: 8, maxLength: 28 }), (ops) => {
-        const clock = new FakeClock(1_750_000_000_000);
-        const serverSql = wrapNodeSqlite(new DatabaseSync(":memory:"));
-        const inboxes: [SyncPatch[], SyncPatch[]] = [[], []];
-        const appliedHistory: [SyncPatch[], SyncPatch[]] = [[], []];
+  it("retries a mutation whose response was lost with the same id and the server deduplicates it", async () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    rig.coordinator.subscribeThread("thr_a");
+    await settle();
 
-        const server = new UserStore(serverSql, {
-          clock,
-          ids: createDeterministicIdGenerator(1),
-          hooks: {
-            onPatch: (patch) => {
-              inboxes[0].push(patch);
-              inboxes[1].push(patch);
-            },
-          },
-        });
-        server.ensureProfile({ userId: "user_pbt", login: "pbt" });
+    server.dropNextMutationResponse = true;
+    const first = await rig.coordinator.mutate("sendMessage", {
+      threadId: "thr_a",
+      messageId: "msg_1",
+      runId: "run_1",
+      text: "exactly once",
+    });
+    // Executed by the server, but the client never heard back: still pending locally.
+    expect(first).toEqual({ mutationId: "mut_1" });
+    expect(server.log.mutations).toEqual(["sendMessage:mut_1"]);
 
-        const clientSqls: [SqlStoragePort, SqlStoragePort] = [
-          wrapNodeSqlite(new DatabaseSync(":memory:")),
-          wrapNodeSqlite(new DatabaseSync(":memory:")),
-        ];
-        const clients: [LocalReplicaEngine, LocalReplicaEngine] = [
-          new LocalReplicaEngine(clientSqls[0]),
-          new LocalReplicaEngine(clientSqls[1]),
-        ];
+    await settle(12); // the retry timer fires; the live socket may also have already delivered the ack
+    expect(rig.engine.getPendingMutations()).toHaveLength(0);
+    expect(count(server.threads.get("thr_a")!.sql, "messages")).toBe(1);
+    expect(count(rig.sql, "messages", "thr_a")).toBe(1);
+    expect(server.threads.get("thr_a")!.store.getCurrentRev()).toBe(rig.engine.getRev("thread:thr_a"));
+    rig.coordinator.stop();
+  });
 
-        const initialSnap = server.getSnapshot();
-        inboxes[0].length = 0;
-        inboxes[1].length = 0;
-        for (const c of clients) {
-          c.initializeForUser("user_pbt");
-          c.applySnapshot(initialSnap);
-        }
+  it("rolls back the optimistic effect and rejects the caller when the server refuses a mutation", async () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    rig.coordinator.subscribeThread("thr_a");
+    await settle();
+    const baseUser = dumpSource(rig.sql, "user");
+    const baseThread = dumpSource(rig.sql, threadSource("thr_a"));
 
-        const createdSlots = new Set<number>();
-        let mutCounter = 0;
+    server.rejectWith = "Mutation rejected by policy";
+    const refused = rig.coordinator.mutate("sendMessage", {
+      threadId: "thr_a",
+      messageId: "msg_bad",
+      runId: "run_bad",
+      text: "nope",
+    });
+    await expect(refused).rejects.toThrow("Mutation rejected by policy");
+    expect(rig.engine.getPendingMutations()).toHaveLength(0);
+    expect(dumpSource(rig.sql, threadSource("thr_a"))).toEqual(baseThread);
+    expect(dumpSource(rig.sql, "user")).toEqual(baseUser);
 
-        const enqueueAndMaybeFlush = (
-          clientIdx: 0 | 1,
-          name: SyncMutationName,
-          input: unknown,
-          flushImmediately: boolean,
-        ) => {
-          mutCounter += 1;
-          const mutationId = `mut_${clientIdx}_${mutCounter}`;
-          clock.advance(10);
-          clients[clientIdx].enqueueOptimisticMutation({
-            mutationId,
-            name,
-            input,
-            createdAtMs: clock.now(),
-          });
-          if (flushImmediately) {
-            clock.advance(5);
-            server.executeClientMutation({
-              actorUserId: "user_pbt",
-              mutationId,
-              name,
-              input,
-            });
-          }
-        };
+    // A WebSocket rejection rolls back too, and leaves later mutations alone.
+    server.rejectWith = null;
+    server.online = false;
+    await rig.coordinator.mutate("updatePreferences", { theme: "dark" });
+    await rig.coordinator.mutate("sendMessage", {
+      threadId: "thr_a",
+      messageId: "msg_2",
+      runId: "run_2",
+      text: "second",
+    });
+    const userSocket = [...server.sockets].find((s) => s.source === "user")!;
+    userSocket.deliver({ type: "mutation_rejected", mutationId: "mut_3", error: "denied" });
+    await settle();
+    // mut_2 (preferences) is untouched; mut_3 (the refused sendMessage) is rolled back.
+    expect(rig.engine.getPendingMutations().map((p) => p.mutationId)).toEqual(["mut_2"]);
+    expect(rig.engine.runQuery(getProfile, {})?.preferences.theme).toBe("dark");
+    expect(rig.engine.runQuery(getMessages, { threadId: "thr_a" })).toEqual([]);
+    rig.coordinator.stop();
+  });
 
-        for (let i = 0; i < ops.length; i++) {
-          const op = ops[i]!;
-          const threadId = `thr_slot_${"slot" in op ? op.slot : 0}`;
-          const flushNow = i % 3 !== 0; // Leave ~1/3 buffered offline for rebase & later flush!
+  it("acks a thread mutation sent for a thread that is not open without downloading that thread", async () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.createThread("thr_b", "B");
+    server.say("thr_b", "someone else's history");
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    await settle();
 
-          switch (op.kind) {
-            case "createThread": {
-              createdSlots.add(op.slot);
-              enqueueAndMaybeFlush(
-                op.clientIdx,
-                "createThread",
-                {
-                  threadId,
-                  title: op.title,
-                  ...(op.withInitial
-                    ? {
-                        initialMessage: `Start ${op.title}`,
-                        messageId: `msg_init_${op.clientIdx}_${i}`,
-                        runId: `run_init_${op.clientIdx}_${i}`,
-                      }
-                    : {}),
-                },
-                flushNow,
-              );
-              break;
-            }
-            case "sendMessage": {
-              if (!createdSlots.has(op.slot)) break;
-              enqueueAndMaybeFlush(
-                op.clientIdx,
-                "sendMessage",
-                {
-                  threadId,
-                  messageId: `msg_${op.clientIdx}_${i}`,
-                  runId: `run_${op.clientIdx}_${i}`,
-                  queuedId: `qcmd_${op.clientIdx}_${i}`,
-                  text: op.text,
-                  mode: op.mode,
-                },
-                flushNow,
-              );
-              break;
-            }
-            case "snoozeThread": {
-              if (!createdSlots.has(op.slot)) break;
-              enqueueAndMaybeFlush(
-                op.clientIdx,
-                "snoozeThread",
-                {
-                  threadId,
-                  rule: { kind: "until_time", wakeAtMs: clock.now() + op.offsetMs },
-                },
-                flushNow,
-              );
-              break;
-            }
-            case "unsnoozeThread": {
-              if (!createdSlots.has(op.slot)) break;
-              enqueueAndMaybeFlush(op.clientIdx, "unsnoozeThread", { threadId }, flushNow);
-              break;
-            }
-            case "settleThread": {
-              if (!createdSlots.has(op.slot)) break;
-              enqueueAndMaybeFlush(
-                op.clientIdx,
-                "settleThread",
-                { threadId, acknowledgedObligations: [] },
-                flushNow,
-              );
-              break;
-            }
-            case "reactivateThread": {
-              if (!createdSlots.has(op.slot)) break;
-              enqueueAndMaybeFlush(op.clientIdx, "reactivateThread", { threadId }, flushNow);
-              break;
-            }
-            case "updatePreferences": {
-              enqueueAndMaybeFlush(
-                op.clientIdx,
-                "updatePreferences",
-                { theme: op.theme, defaultEffort: op.effort },
-                flushNow,
-              );
-              break;
-            }
-            case "deliverRandom": {
-              const inbox = inboxes[op.clientIdx];
-              const client = clients[op.clientIdx];
-              const hist = appliedHistory[op.clientIdx];
-              if (op.mode === "duplicate" && hist.length > 0) {
-                const dup = hist[hist.length - 1]!;
-                expect(client.applyPatch(dup).status).toBe("duplicate");
-              } else if (op.mode === "drop" && inbox.length > 0) {
-                inbox.shift(); // Drop a patch to force future revision gap!
-              } else if (op.mode === "out_of_order" && inbox.length > 1) {
-                const patch = inbox.pop()!;
-                const res = client.applyPatch(patch);
-                if (res.status === "gap") {
-                  syncClientFromServer(client, server);
-                } else if (res.status === "applied") {
-                  hist.push(patch);
-                }
-              } else if (inbox.length > 0) {
-                const patch = inbox.shift()!;
-                const res = client.applyPatch(patch);
-                if (res.status === "gap") {
-                  syncClientFromServer(client, server);
-                } else if (res.status === "applied") {
-                  hist.push(patch);
-                }
-              }
-              break;
-            }
-          }
-        }
+    await rig.coordinator.mutate("sendMessage", {
+      threadId: "thr_a",
+      messageId: "msg_1",
+      runId: "run_1",
+      text: "fire and forget",
+    });
+    await settle();
+    expect(rig.engine.getPendingMutations()).toHaveLength(0);
+    expect(count(server.threads.get("thr_a")!.sql, "messages")).toBe(1);
+    // Not open => never snapshotted/pulled, and thread B's history was never fetched.
+    expect(server.log.snapshots).toEqual(["user"]);
+    expect(count(rig.sql, "messages", "thr_b")).toBe(0);
+    expect(server.sockets.size).toBe(1);
+    rig.coordinator.stop();
+  });
 
-        // Final synchronization phase: flush ALL pending mutations from both clients (idempotently)
-        for (const clientIdx of [0, 1] as const) {
-          for (const pending of clients[clientIdx].getPendingMutations()) {
-            clock.advance(5);
-            server.executeClientMutation({
-              actorUserId: "user_pbt",
-              mutationId: pending.mutationId,
-              name: pending.name,
-              input: pending.input,
-            });
-          }
-        }
+  it("catches a reconnected thread socket up through a pull while keeping the user source independent", async () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    rig.coordinator.subscribeThread("thr_a");
+    await settle();
+    const userRevBefore = rig.engine.getRev("user");
 
-        // Pull all missing revisions / snapshot on both clients
-        syncClientFromServer(clients[0], server);
-        syncClientFromServer(clients[1], server);
+    server.disconnectAll();
+    server.say("thr_a", "missed 1");
+    server.say("thr_a", "missed 2");
+    await settle(12);
 
-        expect(clients[0].getPendingMutations()).toHaveLength(0);
-        expect(clients[1].getPendingMutations()).toHaveLength(0);
-        expect(clients[0].getLastRev()).toBe(server.getCurrentRev());
-        expect(clients[1].getLastRev()).toBe(server.getCurrentRev());
+    expect(count(rig.sql, "messages", "thr_a")).toBe(2);
+    expect(rig.engine.getRev("thread:thr_a")).toBe(server.thread("thr_a").getCurrentRev());
+    expect(rig.engine.getRev("user")).toBe(userRevBefore);
+    expect(rig.coordinator.getStatus().threads.thr_a?.connected).toBe(true);
+    rig.coordinator.stop();
+  });
 
-        const serverDump = dumpNormalizedReplicatedTables(serverSql);
-        const client0Dump = dumpNormalizedReplicatedTables(clientSqls[0]);
-        const client1Dump = dumpNormalizedReplicatedTables(clientSqls[1]);
+  it("surfaces machines from the user source and only touches affected tables on user patches", async () => {
+    const server = new FakeServer();
+    const rig = makeRig(server);
+    await rig.coordinator.start();
+    await settle();
+    expect(rig.engine.runQuery(getMachines, {})).toEqual([]);
 
-        expect(client0Dump).toEqual(serverDump);
-        expect(client1Dump).toEqual(serverDump);
-      }),
-      { numRuns: 35 },
-    );
+    rig.changed.length = 0;
+    await rig.coordinator.mutate("updatePreferences", { computePreference: "own_machines_only" });
+    await settle();
+    expect(rig.engine.runQuery(getProfile, {})?.preferences.computePreference).toBe("own_machines_only");
+    const touched = new Set(rig.changed.flat());
+    expect(touched.has("user_profile")).toBe(true);
+    expect(touched.has("messages")).toBe(false);
+    rig.coordinator.stop();
   });
 });

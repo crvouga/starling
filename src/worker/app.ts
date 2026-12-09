@@ -5,6 +5,7 @@ import {
   AuthorizationError,
   constantTimeEqual,
   hmacSha256Hex,
+  signPreviewTicket,
   verifyCsrfOrigin,
   verifyGitHubWebhookSignature,
   verifyPreviewTicket,
@@ -14,11 +15,12 @@ import {
   verifySignedWebhookUserParam,
 } from "../integrations/clerk/auth.ts";
 import { parseGitHubWebhookEvent } from "../integrations/github/webhooks.ts";
-import { MUTATION_REGISTRY, type SyncMutationName } from "../sync/mutations.ts";
+import { MUTATION_REGISTRY } from "../sync/mutations.ts";
 import type {
   LocalWebhookSimulationInput,
   StarlingControlPlane,
 } from "./control-plane.ts";
+import { handleEnrollRequest } from "./machines.ts";
 
 const LOCAL_DEV_COOKIE_NAME = "starling_local_dev";
 const LOCAL_DEV_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -35,20 +37,6 @@ const SyncMutateSchema = z.object({
   input: z.unknown(),
   clientNowMs: z.number().int().positive().optional(),
 });
-
-const EmulatorControlSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("reset") }),
-  z.object({ type: z.literal("clock_advance"), value: z.union([z.string(), z.number()]) }),
-  z.object({ type: z.literal("clock_freeze"), frozen: z.boolean() }),
-  z.object({ type: z.literal("clock_set"), value: z.string().min(1) }),
-  z.object({ type: z.literal("snapshot_export") }),
-  z.object({
-    type: z.literal("inject_fault"),
-    service: z.string().min(1),
-    status: z.number().int().min(400).max(599),
-    path: z.string().optional(),
-  }),
-]);
 
 const SimulateWebhookSchema = z.object({
   kind: z.enum([
@@ -205,50 +193,203 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     });
   });
 
-  // ---------- Single SQLite-to-SQLite Synchronization Protocol ----------
+  // ---------- One sync protocol, independent revisions per source ----------
 
-  app.get("/api/sync/snapshot", async (c) => {
+  const authed = async (c: Context) => {
     const auth = await cp.authenticateRequest(c.req.raw);
-    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
-    return c.json(await cp.getSyncSnapshot(auth.userId));
+    return auth.authenticated ? auth : null;
+  };
+  const sinceRevOf = (c: Context) => {
+    const n = Number(c.req.query("sinceRev") ?? "0");
+    return Number.isFinite(n) ? n : 0;
+  };
+
+  app.get("/api/sync/user/snapshot", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await cp.getUserSnapshot(auth.userId));
+  });
+  app.get("/api/sync/user/pull", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return c.json(await cp.pullUserSince(auth.userId, sinceRevOf(c)));
+  });
+  app.get("/api/sync/user/ws", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return cp.connectUserSocket(auth.userId, c.req.raw);
   });
 
-  app.get("/api/sync/pull", async (c) => {
-    const auth = await cp.authenticateRequest(c.req.raw);
-    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
-    const sinceRev = Number(c.req.query("sinceRev") ?? "0");
-    return c.json(await cp.pullSyncSince(auth.userId, Number.isFinite(sinceRev) ? sinceRev : 0));
+  // Thread sources are read on demand (opening a thread), never all at startup.
+  app.get("/api/sync/threads/:id/snapshot", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    try {
+      return c.json(await cp.getThreadSnapshot(auth.userId, c.req.param("id")));
+    } catch (err) {
+      return mapDomainError(c, err);
+    }
+  });
+  app.get("/api/sync/threads/:id/pull", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    try {
+      return c.json(await cp.pullThreadSince(auth.userId, c.req.param("id"), sinceRevOf(c)));
+    } catch (err) {
+      return mapDomainError(c, err);
+    }
+  });
+  app.get("/api/sync/threads/:id/ws", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    try {
+      return await cp.connectThreadSocket(auth.userId, c.req.param("id"), c.req.raw);
+    } catch (err) {
+      return mapDomainError(c, err);
+    }
   });
 
   app.post("/api/sync/mutate", async (c) => {
-    const auth = await cp.authenticateRequest(c.req.raw);
-    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
     const parsed = SyncMutateSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
     if (!(parsed.data.name in MUTATION_REGISTRY)) {
       return c.json({ error: `Unknown mutation '${parsed.data.name}'` }, 400);
     }
     try {
-      const out = await cp.executeSyncMutation({
-        userId: auth.userId,
-        mutationId: parsed.data.mutationId,
-        name: parsed.data.name as SyncMutationName,
-        input: parsed.data.input,
-        clientNowMs: parsed.data.clientNowMs,
-      });
-      return c.json(out);
+      return c.json(
+        await cp.executeSyncMutation({
+          userId: auth.userId,
+          mutationId: parsed.data.mutationId,
+          name: parsed.data.name,
+          input: parsed.data.input,
+        }),
+      );
     } catch (err) {
       return mapDomainError(c, err);
     }
   });
 
-  app.get("/api/sync/ws", async (c) => {
-    const auth = await cp.authenticateRequest(c.req.raw);
-    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
-    if (!cp.connectSyncWebSocket) {
-      return c.json({ error: "Sync WebSocket transport unavailable" }, 501);
+  // ---------- Compute (Settings → Compute) ----------
+
+  app.post("/api/compute/machines", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    const parsed = z.object({ name: z.string().min(1).max(60) }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+    try {
+      return c.json(await cp.beginMachineEnrollment(auth.userId, parsed.data.name));
+    } catch (err) {
+      return mapDomainError(c, err);
     }
-    return cp.connectSyncWebSocket(auth.userId, c.req.raw);
+  });
+  app.post("/api/compute/machines/:id/verify", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    try {
+      return c.json(await cp.verifyMachine(auth.userId, c.req.param("id")));
+    } catch (err) {
+      return mapDomainError(c, err);
+    }
+  });
+  app.delete("/api/compute/machines/:id", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    try {
+      return c.json(await cp.revokeMachine(auth.userId, c.req.param("id")));
+    } catch (err) {
+      return mapDomainError(c, err);
+    }
+  });
+
+  // Unauthenticated by design: the single-use credential in the path IS the authorization. Every
+  // failure mode is the same 404 so the endpoint reveals nothing about tokens.
+  app.get("/enroll/:token", (c) =>
+    handleEnrollRequest({
+      request: c.req.raw,
+      token: c.req.param("token"),
+      resolveUser: (userId) => ({ enroll: (tokenHash) => cp.enrollMachine(userId, tokenHash) }),
+    }),
+  );
+
+  app.post("/api/threads/:id/sandbox/sleep", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    try {
+      return c.json(await cp.sleepSandbox(auth.userId, c.req.param("id")));
+    } catch (err) {
+      return mapDomainError(c, err);
+    }
+  });
+
+  // ---------- Previews: signed, per-sandbox/port origin ----------
+
+  app.post("/api/threads/:id/preview", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    const parsed = z
+      .object({ port: z.number().int().min(1024).max(65_535) })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+    const sandboxId = await cp.getThreadSandboxId(auth.userId, c.req.param("id"));
+    if (!sandboxId) return c.json({ error: "This thread has no sandbox yet" }, 404);
+    const expMs = Date.now() + PREVIEW_TICKET_TTL_MS;
+    const ticket = await signPreviewTicket(
+      { userId: auth.userId, sandboxId, port: parsed.data.port, expMs },
+      cp.previewSigningSecret,
+    );
+    const host = new URL(cp.previewOrigin).host;
+    return c.json({
+      url: `${new URL(cp.previewOrigin).protocol}//${sandboxId}-${parsed.data.port}.${host}/?ticket=${ticket}`,
+      expiresAtMs: expMs,
+    });
+  });
+
+  // ---------- External automation ----------
+
+  app.get("/api/automation/credentials", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return c.json({ credentials: await cp.listAutomationCredentials(auth.userId) });
+  });
+  app.post("/api/automation/credentials", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    const parsed = z.object({ label: z.string().min(1).max(80) }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+    return c.json(await cp.createAutomationCredential(auth.userId, parsed.data.label));
+  });
+  app.delete("/api/automation/credentials/:id", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    await cp.revokeAutomationCredential(auth.userId, c.req.param("id"));
+    return c.json({ ok: true });
+  });
+  // Bearer-authenticated (no browser session): external systems start a thread with a prompt.
+  app.post("/api/automation/threads", async (c) => {
+    const secret = /^Bearer\s+(.+)$/i.exec(c.req.header("authorization") ?? "")?.[1]?.trim() ?? "";
+    const userId = parseAutomationSecretUserId(secret);
+    if (!userId || !(await cp.verifyAutomationSecret(userId, secret))) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const parsed = z
+      .object({
+        prompt: z.string().min(1).max(20_000),
+        title: z.string().min(1).max(120).optional(),
+        idempotencyKey: z.string().min(1).max(100).optional(),
+      })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
+    const opId = `auto_${parsed.data.idempotencyKey ?? crypto.randomUUID()}`;
+    return c.json(
+      await cp.createAutomatedThread(userId, {
+        opId,
+        title: parsed.data.title ?? parsed.data.prompt.slice(0, 80),
+        prompt: parsed.data.prompt,
+      }),
+      201,
+    );
   });
 
   // ---------- Standalone Resource Browser-Tab Destination ----------
@@ -259,29 +400,10 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     const threadId = c.req.param("threadId");
     const resourceId = decodeURIComponent(c.req.param("resourceId"));
     try {
-      if (cp.readStandaloneResource) {
-        const resolved = await cp.readStandaloneResource(auth.userId, threadId, resourceId);
-        if (!resolved) return c.text("Resource not found", 404);
-        if (resolved.kind === "redirect") return c.redirect(resolved.url, 302);
-        return c.html(
-          renderStandaloneResourceHtml({
-            title: resolved.title,
-            subtitle: resolved.subtitle,
-            content: resolved.content,
-          }),
-          200,
-          { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'" },
-        );
-      }
-
-      const snap = await cp.getThread(auth.userId, threadId);
-      if (!snap) return c.text("Thread not found", 404);
-      const resource = snap.resources.find((r) => r.id === resourceId);
+      const resource = await cp.getThreadResource(auth.userId, threadId, resourceId);
       if (!resource) return c.text("Resource not found", 404);
       const dest = resolveResourceDestinationUrl(resource, threadId, "");
-      if (!dest.startsWith("/resources/")) {
-        return c.redirect(dest, 302);
-      }
+      if (!dest.startsWith("/resources/")) return c.redirect(dest, 302);
       const details = [
         `Resource ID: ${resource.id}`,
         `Type: ${resource.type}`,
@@ -318,33 +440,6 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     const auth = await cp.authenticateRequest(c.req.raw);
     if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
     return c.json(await cp.listGitHubRepos(auth.userId));
-  });
-
-  app.post("/api/threads/:id/emulator", async (c) => {
-    const auth = await cp.authenticateRequest(c.req.raw);
-    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
-    const parsed = EmulatorControlSchema.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400);
-    try {
-      return c.json(await cp.controlEmulator(auth.userId, c.req.param("id"), parsed.data));
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
-  });
-
-  app.post("/api/sandboxes/:id/:action", async (c) => {
-    const auth = await cp.authenticateRequest(c.req.raw);
-    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
-    const action = c.req.param("action");
-    if (action !== "wake" && action !== "sleep" && action !== "checkpoint" && action !== "status") {
-      return c.json({ error: "Invalid sandbox action" }, 400);
-    }
-    try {
-      const sandbox = await cp.controlSandbox(auth.userId, c.req.param("id"), action);
-      return c.json({ sandbox });
-    } catch (err) {
-      return mapDomainError(c, err);
-    }
   });
 
   // ---------- Localhost Emulator Testing Endpoints ----------
@@ -429,29 +524,96 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     return c.json({ ok: true, ...result });
   });
 
-  // ---------- Isolated-Origin Preview Proxy ----------
-
-  app.all("/preview/:sandboxId/:port/*", async (c) => {
-    const sandboxId = c.req.param("sandboxId");
-    const port = Number(c.req.param("port"));
-    const ticket = c.req.query("ticket") ?? c.req.header("x-starling-preview-ticket") ?? "";
-    const verified = await verifyPreviewTicket(
-      ticket,
-      cp.previewSigningSecret,
-      sandboxId,
-      port,
-      Date.now(),
-    );
-    if (!verified.ok) {
-      return c.json({ error: verified.reason }, 401);
-    }
-    if (!cp.proxyPreviewRequest) {
-      return c.json({ error: "Preview proxy unavailable" }, 503);
-    }
-    return cp.proxyPreviewRequest(sandboxId, port, c.req.raw);
-  });
-
   return app;
+}
+
+const PREVIEW_TICKET_TTL_MS = 60 * 60 * 1_000;
+const PREVIEW_COOKIE = "starling_preview";
+
+/** `sbx-abc123-3000.preview.example.com` → sandbox `sbx-abc123`, port 3000. Null for anything else. */
+export function parsePreviewHost(hostname: string, previewDomain: string): { sandboxId: string; port: number } | null {
+  const host = hostname.toLowerCase();
+  const suffix = `.${previewDomain.toLowerCase()}`;
+  if (!host.endsWith(suffix)) return null;
+  const m = /^([a-z0-9][a-z0-9-]*)-(\d{4,5})$/.exec(host.slice(0, -suffix.length));
+  if (!m) return null;
+  const port = Number(m[2]);
+  return port >= 1024 && port <= 65_535 ? { sandboxId: m[1]!, port } : null;
+}
+
+/**
+ * Authenticated HTTP + WebSocket preview of a logical sandbox, on an isolated origin per
+ * sandbox/port. The URL names the LOGICAL sandbox; the current compute assignment is resolved on
+ * every request, so previews survive relocation between backends. A sleeping sandbox is never
+ * woken by a preview request (no unauthorized allocation).
+ */
+export async function handlePreviewRequest(
+  cp: Pick<StarlingControlPlane, "previewSigningSecret" | "resolvePreview">,
+  request: Request,
+  target: { sandboxId: string; port: number },
+): Promise<Response> {
+  const url = new URL(request.url);
+  const queryTicket = url.searchParams.get("ticket");
+  const cookieTicket = readCookie(request, PREVIEW_COOKIE);
+  const ticket = queryTicket ?? cookieTicket ?? request.headers.get("x-starling-preview-ticket") ?? "";
+  const verified = await verifyPreviewTicket(ticket, cp.previewSigningSecret, target.sandboxId, target.port, Date.now());
+  if (!verified.ok) return new Response(verified.reason, { status: 401 });
+
+  const isUpgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+  if (queryTicket && !isUpgrade) {
+    // Exchange the URL ticket for a host-only cookie and drop it from the address bar / referrers.
+    url.searchParams.delete("ticket");
+    const maxAge = Math.max(1, Math.floor((verified.payload.expMs - Date.now()) / 1000));
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: url.toString(),
+        "set-cookie": `${PREVIEW_COOKIE}=${queryTicket}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`,
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+      },
+    });
+  }
+
+  const sandbox = await cp.resolvePreview(verified.payload.userId, target.sandboxId);
+  if (!sandbox) {
+    return new Response("This sandbox is asleep. Open its thread to resume it.", {
+      status: 503,
+      headers: { "retry-after": "5", "cache-control": "no-store" },
+    });
+  }
+  // The ticket is ours, not the app's: never forward it into the sandbox.
+  const headers = new Headers(request.headers);
+  headers.delete("x-starling-preview-ticket");
+  const cookies = (headers.get("cookie") ?? "")
+    .split(";")
+    .map((p) => p.trim())
+    .filter((p) => p && !p.startsWith(`${PREVIEW_COOKIE}=`));
+  if (cookies.length > 0) headers.set("cookie", cookies.join("; "));
+  else headers.delete("cookie");
+  url.searchParams.delete("ticket");
+  return sandbox.fetch(target.port, new Request(url, new Request(request, { headers })));
+}
+
+function readCookie(request: Request, name: string): string | null {
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return rest.join("=") || null;
+  }
+  return null;
+}
+
+/** Automation secrets are `sta_<base64url(userId)>.<random>`; the prefix only routes to the owning User DO. */
+export function parseAutomationSecretUserId(secret: string): string | null {
+  const m = /^sta_([A-Za-z0-9_-]{1,700})\.[0-9a-f]{64}$/.exec(secret);
+  if (!m) return null;
+  try {
+    const padded = m[1]!.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(m[1]!.length / 4) * 4, "=");
+    const userId = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(padded), (ch) => ch.charCodeAt(0)));
+    return userId.length > 0 ? userId : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

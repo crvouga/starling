@@ -852,33 +852,46 @@ function StarlingWorkspace(props: {
     const text = (overrideText ?? draft).trim();
     if (!text) return;
 
-    if (!selectedThreadId) {
-      const threadId = newClientId("thr");
-      const messageId = newClientId("msg");
-      const runId = newClientId("run");
-      userClearedSelectionRef.current = false;
-      setSelectedThreadId(threadId);
-      if (!overrideText) setDrafts((prev) => ({ ...prev, __new__: "" }));
-      await createThreadMut.mutate({
-        threadId,
-        initialMessage: text,
-        messageId,
-        runId,
-        effort: profile.preferences.defaultEffort,
-      });
-    } else {
-      const messageId = newClientId("msg");
-      const runId = newClientId("run");
-      const queuedId = newClientId("qcmd");
-      if (!overrideText) setDrafts((prev) => ({ ...prev, [selectedThreadId]: "" }));
-      await sendMessageMut.mutate({
-        threadId: selectedThreadId,
-        messageId,
-        runId,
-        queuedId,
-        text,
-        mode,
-      });
+    try {
+      if (!selectedThreadId) {
+        // A new thread is two typed mutations: createThread (User DO), then sendMessage (that thread's DO).
+        // Both apply to local SQLite instantly; the replica submits them in order and we navigate right away.
+        const threadId = newClientId("thr");
+        const messageId = newClientId("msg");
+        const runId = newClientId("run");
+        userClearedSelectionRef.current = false;
+        setSelectedThreadId(threadId);
+        if (!overrideText) setDrafts((prev) => ({ ...prev, __new__: "" }));
+        const created = createThreadMut.mutate({
+          threadId,
+          effort: profile.preferences.defaultEffort,
+        });
+        const sent = sendMessageMut.mutate({
+          threadId,
+          messageId,
+          runId,
+          text,
+        });
+        await Promise.all([created, sent]);
+      } else {
+        const messageId = newClientId("msg");
+        const runId = newClientId("run");
+        const queuedId = newClientId("qcmd");
+        if (!overrideText) setDrafts((prev) => ({ ...prev, [selectedThreadId]: "" }));
+        await sendMessageMut.mutate({
+          threadId: selectedThreadId,
+          messageId,
+          runId,
+          queuedId,
+          text,
+          mode,
+        });
+      }
+    } catch (err) {
+      // The replica already rolled the optimistic rows back; hand the text back to the composer.
+      const key = selectedThreadId ?? "__new__";
+      if (!overrideText) setDrafts((prev) => ({ ...prev, [key]: prev[key] || text }));
+      console.error("Message was not accepted", err);
     }
   };
 
