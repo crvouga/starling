@@ -72,9 +72,13 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
 
     // Global top bar: brand left; command palette, theme toggle, settings right; no sidebar toggles.
     await expect(topBar.getByText("Starling", { exact: true })).toBeVisible();
-    await expect(topBar.getByRole("button", { name: "Open command palette" })).toBeVisible();
-    await expect(topBar.getByRole("button", { name: /Switch to (dark|light) mode/i })).toBeVisible();
-    await expect(topBar.getByRole("button", { name: "Settings and usage" })).toBeVisible();
+    const paletteBtn = topBar.getByRole("button", { name: "Open command palette" });
+    const themeBtn = topBar.getByRole("button", { name: /Switch to (dark|light) mode/i });
+    const settingsBtn = topBar.getByRole("button", { name: "Settings and usage" });
+    await expect(paletteBtn).toBeVisible();
+    await expect(paletteBtn).toContainText(/(⌘K|CtrlK)/);
+    await expect(themeBtn).toBeVisible();
+    await expect(settingsBtn).toBeVisible();
     await expect(topBar.getByRole("button", { name: /threads|resources/i })).toHaveCount(0);
 
     // Thread header: Threads toggle left, Resources toggle right; header, timeline, composer only.
@@ -176,8 +180,9 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     await expect(page.locator("iframe")).toHaveCount(0);
     if (isMobile) await resourcesAside.getByRole("button", { name: "Close resources pane" }).click();
 
-    // 3. Command palette `is:thread` filter.
-    await page.keyboard.press("Control+k");
+    // 3. Command palette (⌘K) + `is:thread ` filters threads cleanly
+    // The emulated iPhone user agent is a Mac-family platform, where the command modifier is ⌘ (Meta).
+    await page.keyboard.press(isMobile ? "Meta+k" : "Control+k");
     const paletteInput = page.getByRole("textbox", { name: "Command palette search" });
     await expect(paletteInput).toBeVisible();
     await paletteInput.fill("is:thread Check checkout");

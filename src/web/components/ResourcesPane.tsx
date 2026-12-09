@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Chip, Dropdown, ScrollShadow, Separator, Surface } from "@heroui/react";
+import { useMemo, useRef, useState } from "react";
+import { Chip, ScrollShadow, Separator, Surface } from "@heroui/react";
 import {
   ChevronDown,
   ChevronLeft,
@@ -7,6 +7,7 @@ import {
   ChevronUp,
   CircleAlert,
   CircleCheck,
+  Copy,
   ExternalLink,
   GitMerge,
   Moon,
@@ -34,6 +35,8 @@ import {
   ResourceTypeIcon,
   SectionIcon,
 } from "../ui/icons.tsx";
+import { usePaneKeyHandler, useRovingTabindex } from "../keyboard/list-navigation.ts";
+import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
 
 interface ResourcesPaneProps {
   readonly thread: ThreadSnapshot | null;
@@ -43,6 +46,8 @@ interface ResourcesPaneProps {
   readonly onSendIntent: (text: string) => void;
   readonly onAddMentionPrefix: (prefix: string) => void;
   readonly emulatorMode?: boolean;
+  /** Escape inside the list hands focus back to the composer. */
+  readonly onExit?: () => void;
 }
 
 const RESOURCE_SECTIONS: readonly {
@@ -94,6 +99,10 @@ export function ResourcesPane(props: ResourcesPaneProps) {
   });
 
   const grouped = useMemo(() => groupResourcesBySection(resources), [resources]);
+
+  const asideRef = useRef<HTMLElement | null>(null);
+  const menu = useMenu();
+  useRovingTabindex(asideRef);
 
   const toggleSection = (key: ResourceSection) => {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -151,6 +160,269 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     }
   };
 
+  const absoluteUrl = (href: string) => {
+    try {
+      return new URL(href, window.location.origin).toString();
+    } catch {
+      return href;
+    }
+  };
+
+  const simulate = (resource: ResourceAssociation, kind: SimulateWebhookParams["kind"], label: string) => {
+    const { owner, repo, number, sha } = resource.metadata;
+    if (!owner || !repo || !number) return;
+    void runSimulateWebhook({ kind, owner, repo, number, sha }, label);
+  };
+
+  const resourceMenu = (resource: ResourceAssociation): MenuEntry[] => {
+    const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
+    const entries: MenuEntry[] = [
+      {
+        id: "open",
+        label: "Open in new tab",
+        icon: <ExternalLink />,
+        shortcut: "enter",
+        hotkey: "o",
+        onSelect: () => {
+          if (resource.type === "preview" && !resource.url && resource.metadata.port) {
+            void openPreview(resource);
+          } else {
+            window.open(href, "_blank", "noopener,noreferrer");
+          }
+        },
+      },
+      {
+        id: "copy_link",
+        label: "Copy link",
+        icon: <Copy />,
+        hotkey: "c",
+        onSelect: () => {
+          void navigator.clipboard?.writeText(absoluteUrl(href)).then(
+            () => setNotice("Link copied"),
+            () => setNotice("Could not copy link"),
+          );
+        },
+      },
+      {
+        id: "toggle_role",
+        label: resource.role === "blocking" ? "Make informational" : "Require for settlement",
+        icon: <ShieldCheck />,
+        hotkey: "r",
+        onSelect: () =>
+          props.onToggleRole(resource.id, resource.role === "blocking" ? "informational" : "blocking"),
+      },
+    ];
+    if (resource.resolution === "failed") {
+      entries.push({
+        id: "fix_ci",
+        label: "Ask agent to fix",
+        icon: <Terminal />,
+        hotkey: "f",
+        onSelect: () =>
+          props.onSendIntent(composeIntentInstruction({ intentId: "fix_ci", resource }).text),
+      });
+    }
+    if (
+      resource.type === "sandbox" ||
+      resource.availableActions.some((a) => a.kind === "sleep_sandbox")
+    ) {
+      entries.push({
+        id: "sleep_sandbox",
+        label: "Checkpoint & sleep",
+        icon: <Moon />,
+        onSelect: () => void runSandboxSleep(),
+      });
+    }
+    if (
+      props.emulatorMode &&
+      resource.type === "github_pr" &&
+      resource.metadata.owner &&
+      resource.metadata.repo &&
+      resource.metadata.number
+    ) {
+      entries.push(
+        { id: "sep_sim", type: "separator" },
+        {
+          id: "sim_ci_fail",
+          label: "Simulate CI Fail",
+          icon: <CircleAlert />,
+          onSelect: () => simulate(resource, "ci_failed", "Simulated CI failure"),
+        },
+        {
+          id: "sim_ci_pass",
+          label: "Simulate CI Pass",
+          icon: <CircleCheck />,
+          onSelect: () => simulate(resource, "ci_passed", "Simulated CI pass"),
+        },
+        {
+          id: "sim_merge",
+          label: "Merge PR (webhook)",
+          icon: <GitMerge />,
+          onSelect: () => simulate(resource, "pr_merged", "Simulated PR merge"),
+        },
+      );
+    }
+    entries.push(
+      { id: "sep_remove", type: "separator" },
+      {
+        id: "remove",
+        label: "Remove from thread",
+        icon: <Trash2 />,
+        danger: true,
+        onSelect: () => props.onRemoveResource(resource.id),
+      },
+    );
+    return entries;
+  };
+
+  const addMenu = (): MenuEntry[] => [
+    {
+      id: "mention:@repo:",
+      label: "Repository",
+      detail: "@repo:",
+      hotkey: "r",
+      icon: <ResourceTypeIcon type="github_repo" />,
+      onSelect: () => props.onAddMentionPrefix("@repo:"),
+    },
+    {
+      id: "mention:@file:",
+      label: "File",
+      detail: "@file:",
+      hotkey: "f",
+      icon: <ResourceTypeIcon type="artifact" />,
+      onSelect: () => props.onAddMentionPrefix("@file:"),
+    },
+    {
+      id: "mention:@pr:",
+      label: "Pull Request",
+      detail: "@pr:",
+      hotkey: "p",
+      icon: <ResourceTypeIcon type="github_pr" />,
+      onSelect: () => props.onAddMentionPrefix("@pr:"),
+    },
+    {
+      id: "mention:@issue:",
+      label: "Issue",
+      detail: "@issue:",
+      hotkey: "i",
+      icon: <ResourceTypeIcon type="github_issue" />,
+      onSelect: () => props.onAddMentionPrefix("@issue:"),
+    },
+    {
+      id: "mention:@emulator:",
+      label: "Emulator",
+      detail: "@emulator:",
+      hotkey: "e",
+      icon: <ResourceTypeIcon type="mockingbird_fleet" />,
+      onSelect: () => props.onAddMentionPrefix("@emulator:"),
+    },
+    {
+      id: "mention:@url:",
+      label: "URL",
+      detail: "@url:",
+      hotkey: "u",
+      icon: <ResourceTypeIcon type="url" />,
+      onSelect: () => props.onAddMentionPrefix("@url:"),
+    },
+    { id: "sep_intents", type: "separator" },
+    {
+      id: "intent:start_preview",
+      label: "Start Preview",
+      hotkey: "v",
+      icon: <ResourceTypeIcon type="preview" />,
+      onSelect: () => props.onSendIntent(composeIntentInstruction({ intentId: "start_preview" }).text),
+    },
+    {
+      id: "intent:add_service",
+      label: "Configure Emulator",
+      hotkey: "c",
+      icon: <ResourceTypeIcon type="mockingbird_fleet" />,
+      onSelect: () => props.onSendIntent(composeIntentInstruction({ intentId: "add_service" }).text),
+    },
+    {
+      id: "intent:add_script",
+      label: "Add Script",
+      hotkey: "s",
+      icon: <Terminal />,
+      onSelect: () => props.onSendIntent(composeIntentInstruction({ intentId: "add_script" }).text),
+    },
+  ];
+
+  const sectionMenu = (key: ResourceSection): MenuEntry[] => [
+    {
+      id: "toggle",
+      label: collapsed[key] ? "Expand section" : "Collapse section",
+      onSelect: () => toggleSection(key),
+    },
+    { id: "sep", type: "separator" },
+    {
+      id: "expand-all",
+      label: "Expand all sections",
+      onSelect: () => setCollapsed({ attention: false, working: false, settled: false }),
+    },
+    {
+      id: "collapse-all",
+      label: "Collapse all sections",
+      onSelect: () => setCollapsed({ attention: true, working: true, settled: true }),
+    },
+  ];
+
+  const openAddMenu = (anchor?: HTMLElement | null) => {
+    const el = anchor ?? asideRef.current?.querySelector<HTMLElement>('[data-shortcut="resources.add"]');
+    if (el) menu.openAtElement(el, addMenu(), "Add resource options", "end");
+  };
+
+  const onPaneKeyDown = usePaneKeyHandler(asideRef, (e, item) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      props.onExit?.();
+      return;
+    }
+    if (e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      openAddMenu();
+      return;
+    }
+    if (!item) return;
+    const sectionKey = item.dataset.section as ResourceSection | undefined;
+    if (sectionKey) {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setCollapsed((prev) => ({ ...prev, [sectionKey]: false }));
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setCollapsed((prev) => ({ ...prev, [sectionKey]: true }));
+      } else if (e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        menu.openAtElement(item, sectionMenu(sectionKey), "Section actions");
+      }
+      return;
+    }
+    const resource = resources.find((r) => r.id === item.dataset.resourceId);
+    if (!resource) return;
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      const section = grouped.attention.includes(resource)
+        ? "attention"
+        : grouped.working.includes(resource)
+          ? "working"
+          : "settled";
+      asideRef.current?.querySelector<HTMLElement>(`[data-section="${section}"]`)?.focus();
+      return;
+    }
+    const items = resourceMenu(resource);
+    if (e.key.toLowerCase() === "m") {
+      e.preventDefault();
+      menu.openAtElement(item, items, `Context menu for ${resource.displayName}`);
+      return;
+    }
+    const hit = findHotkeyItem(items, e.key);
+    if (hit && hit.id !== "open") {
+      e.preventDefault();
+      hit.onSelect?.();
+    }
+  });
+
   const renderResourceList = (items: readonly ResourceAssociation[], colored: boolean) => (
     <ul aria-label="Associated resources" className="space-y-0.5">
       {items.map((resource) => {
@@ -165,12 +437,17 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         return (
           <li
             key={resource.id}
-            className="group flex items-center gap-1 rounded-xl pr-1 pl-3 transition-colors hover:bg-default/60"
+            onContextMenu={(e) =>
+              menu.openFromEvent(e, resourceMenu(resource), `Context menu for ${resource.displayName}`)
+            }
+            className="group flex items-center gap-1 rounded-xl pr-1 pl-3 transition-colors hover:bg-default/60 focus-within:bg-default/60"
           >
             <a
               href={href}
               target="_blank"
               rel="noopener noreferrer"
+              data-kb-item=""
+              data-resource-id={resource.id}
               onClick={
                 isSignedPreview
                   ? (event) => {
@@ -195,128 +472,24 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               <ResourceStateGlyph resource={resource} />
             </a>
 
-            <Dropdown>
-              <Dropdown.Trigger
-                aria-label={`Actions for ${resource.displayName}`}
-                isDisabled={busy}
-                className={ICON_BUTTON_CLASS}
-              >
-                <MoreHorizontal />
-              </Dropdown.Trigger>
-              <Dropdown.Popover>
-                <Dropdown.Menu
-                  aria-label={`Context menu for ${resource.displayName}`}
-                  onAction={(key) => {
-                    const k = String(key);
-                    if (k === "open") {
-                      if (isSignedPreview) void openPreview(resource);
-                      else window.open(href, "_blank", "noopener,noreferrer");
-                    } else if (k === "toggle_role") {
-                      props.onToggleRole(
-                        resource.id,
-                        resource.role === "blocking" ? "informational" : "blocking",
-                      );
-                    } else if (k === "fix_ci") {
-                      props.onSendIntent(
-                        composeIntentInstruction({ intentId: "fix_ci", resource }).text,
-                      );
-                    } else if (k === "sleep_sandbox") {
-                      void runSandboxSleep();
-                    } else if (
-                      k === "sim_ci_fail" &&
-                      resource.metadata.owner &&
-                      resource.metadata.repo &&
-                      resource.metadata.number
-                    ) {
-                      void runSimulateWebhook(
-                        {
-                          kind: "ci_failed",
-                          owner: resource.metadata.owner,
-                          repo: resource.metadata.repo,
-                          number: resource.metadata.number,
-                          sha: resource.metadata.sha,
-                        },
-                        "Simulated CI failure",
-                      );
-                    } else if (
-                      k === "sim_ci_pass" &&
-                      resource.metadata.owner &&
-                      resource.metadata.repo &&
-                      resource.metadata.number
-                    ) {
-                      void runSimulateWebhook(
-                        {
-                          kind: "ci_passed",
-                          owner: resource.metadata.owner,
-                          repo: resource.metadata.repo,
-                          number: resource.metadata.number,
-                          sha: resource.metadata.sha,
-                        },
-                        "Simulated CI pass",
-                      );
-                    } else if (
-                      k === "sim_merge" &&
-                      resource.metadata.owner &&
-                      resource.metadata.repo &&
-                      resource.metadata.number
-                    ) {
-                      void runSimulateWebhook(
-                        {
-                          kind: "pr_merged",
-                          owner: resource.metadata.owner,
-                          repo: resource.metadata.repo,
-                          number: resource.metadata.number,
-                          sha: resource.metadata.sha,
-                        },
-                        "Simulated PR merge",
-                      );
-                    } else if (k === "remove") {
-                      props.onRemoveResource(resource.id);
-                    }
-                  }}
-                >
-                  <Dropdown.Item id="open">
-                    <MenuLabel icon={<ExternalLink />}>Open in new tab</MenuLabel>
-                  </Dropdown.Item>
-                  <Dropdown.Item id="toggle_role">
-                    <MenuLabel icon={<ShieldCheck />}>
-                      {resource.role === "blocking" ? "Make informational" : "Require for settlement"}
-                    </MenuLabel>
-                  </Dropdown.Item>
-                  {resource.resolution === "failed" && (
-                    <Dropdown.Item id="fix_ci">
-                      <MenuLabel icon={<Terminal />}>Ask agent to fix</MenuLabel>
-                    </Dropdown.Item>
-                  )}
-                  {(resource.type === "sandbox" ||
-                    resource.availableActions.some((a) => a.kind === "sleep_sandbox")) && (
-                    <Dropdown.Item id="sleep_sandbox">
-                      <MenuLabel icon={<Moon />}>Checkpoint &amp; sleep</MenuLabel>
-                    </Dropdown.Item>
-                  )}
-                  {props.emulatorMode &&
-                    resource.type === "github_pr" &&
-                    resource.metadata.owner &&
-                    resource.metadata.repo &&
-                    resource.metadata.number && (
-                      <>
-                        <Dropdown.Item id="sim_ci_fail">
-                          <MenuLabel icon={<CircleAlert />}>Simulate CI Fail</MenuLabel>
-                        </Dropdown.Item>
-                        <Dropdown.Item id="sim_ci_pass">
-                          <MenuLabel icon={<CircleCheck />}>Simulate CI Pass</MenuLabel>
-                        </Dropdown.Item>
-                        <Dropdown.Item id="sim_merge">
-                          <MenuLabel icon={<GitMerge />}>Merge PR (webhook)</MenuLabel>
-                        </Dropdown.Item>
-                      </>
-                    )}
-                  <Dropdown.Item id="remove" variant="danger">
-                    <MenuLabel icon={<Trash2 />}>Remove from thread</MenuLabel>
-                  </Dropdown.Item>
-                </Dropdown.Menu>
-              </Dropdown.Popover>
-            </Dropdown>
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label={`Actions for ${resource.displayName}`}
+              aria-haspopup="menu"
+              disabled={busy}
+              onClick={(e) =>
+                menu.openAtElement(
+                  e.currentTarget,
+                  resourceMenu(resource),
+                  `Context menu for ${resource.displayName}`,
+                  "end",
+                )
+              }
+              className={ICON_BUTTON_CLASS}
+            >
+              <MoreHorizontal />
+            </button>
           </li>
         );
       })}
@@ -328,57 +501,34 @@ export function ResourcesPane(props: ResourcesPaneProps) {
 
   return (
     <aside
+      ref={asideRef}
       aria-label="Resources"
+      data-zone="resources"
+      onKeyDown={onPaneKeyDown}
       className="safe-top flex h-full w-full flex-col bg-surface text-foreground select-none"
     >
       <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 pr-2 pl-4 md:h-12">
         <div className="flex min-w-0 items-baseline gap-2">
-          <span className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
+          <span
+            data-shortcut="pane.focusResources"
+            className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]"
+          >
             Resources
           </span>
           <span className="text-sm tabular-nums text-muted md:text-xs">{resources.length}</span>
         </div>
 
         <div className="flex shrink-0 items-center">
-          <Dropdown>
-            <Dropdown.Trigger aria-label="Add resource" className={ICON_BUTTON_CLASS}>
-              <Plus />
-            </Dropdown.Trigger>
-            <Dropdown.Popover>
-              <Dropdown.Menu
-                aria-label="Add resource options"
-                onAction={(key) => {
-                  const k = String(key);
-                  if (k.startsWith("mention:")) {
-                    props.onAddMentionPrefix(k.slice("mention:".length));
-                  } else if (k.startsWith("intent:")) {
-                    const intentId = k.slice("intent:".length) as IntentShortcutId;
-                    const composed = composeIntentInstruction({ intentId });
-                    props.onSendIntent(composed.text);
-                  }
-                }}
-              >
-                {ADD_RESOURCE_MENTIONS.map((item) => (
-                  <Dropdown.Item key={item.prefix} id={`mention:${item.prefix}`}>
-                    <MenuLabel icon={<ResourceTypeIcon type={item.type} />} hint={item.prefix}>
-                      {item.label}
-                    </MenuLabel>
-                  </Dropdown.Item>
-                ))}
-                <Dropdown.Item id="intent:start_preview">
-                  <MenuLabel icon={<ResourceTypeIcon type="preview" />}>Start Preview</MenuLabel>
-                </Dropdown.Item>
-                <Dropdown.Item id="intent:add_service">
-                  <MenuLabel icon={<ResourceTypeIcon type="mockingbird_fleet" />}>
-                    Configure Emulator
-                  </MenuLabel>
-                </Dropdown.Item>
-                <Dropdown.Item id="intent:add_script">
-                  <MenuLabel icon={<Terminal />}>Add Script</MenuLabel>
-                </Dropdown.Item>
-              </Dropdown.Menu>
-            </Dropdown.Popover>
-          </Dropdown>
+          <button
+            type="button"
+            aria-label="Add resource"
+            aria-haspopup="menu"
+            data-shortcut="resources.add"
+            onClick={(e) => openAddMenu(e.currentTarget)}
+            className={ICON_BUTTON_CLASS}
+          >
+            <Plus />
+          </button>
 
           <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />
         </div>
@@ -395,12 +545,19 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       )}
 
       {/* Attention (colored, top) | Working & Settled (neutral, bottom dock) */}
-      <nav aria-label="Resource sections" className="flex min-h-0 flex-1 flex-col">
+      <nav
+        aria-label="Resource sections"
+        onContextMenu={(e) => menu.openFromEvent(e, addMenu(), "Add resource options")}
+        className="flex min-h-0 flex-1 flex-col"
+      >
         <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
           <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
             <button
               type="button"
+              data-kb-item=""
+              data-section="attention"
               onClick={() => toggleSection("attention")}
+              onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
               aria-expanded={!attentionCollapsed}
               className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
             >
@@ -454,7 +611,10 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               <section key={section.key} aria-label={section.label}>
                 <button
                   type="button"
+                  data-kb-item=""
+                  data-section={section.key}
                   onClick={() => toggleSection(section.key)}
+                  onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
                   aria-expanded={!isCollapsed}
                   className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
                 >
@@ -487,29 +647,5 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         </div>
       </nav>
     </aside>
-  );
-}
-
-const ADD_RESOURCE_MENTIONS: readonly {
-  readonly prefix: string;
-  readonly label: string;
-  readonly type: ResourceAssociation["type"];
-}[] = [
-  { prefix: "@repo:", label: "Repository", type: "github_repo" },
-  { prefix: "@file:", label: "File", type: "artifact" },
-  { prefix: "@pr:", label: "Pull Request", type: "github_pr" },
-  { prefix: "@issue:", label: "Issue", type: "github_issue" },
-  { prefix: "@emulator:", label: "Emulator", type: "mockingbird_fleet" },
-  { prefix: "@url:", label: "URL", type: "url" },
-];
-
-/** Menu row: neutral leading icon, label, optional mono hint. Sized for touch. */
-function MenuLabel(props: { icon: React.ReactNode; hint?: string; children: React.ReactNode }) {
-  return (
-    <span className="flex w-full items-center gap-3 py-1 text-base md:gap-2.5 md:py-0 md:text-sm [&>svg]:size-5 [&>svg]:shrink-0 [&>svg]:text-muted md:[&>svg]:size-4">
-      {props.icon}
-      <span className="min-w-0 flex-1 truncate">{props.children}</span>
-      {props.hint && <span className="font-mono text-xs text-muted">{props.hint}</span>}
-    </span>
   );
 }

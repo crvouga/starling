@@ -1,10 +1,13 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Chip, ScrollShadow, Separator } from "@heroui/react";
 import { ChevronDown, ChevronLeft, ChevronRight, SquarePen } from "lucide-react";
 import type { ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
+import { useActionShortcut } from "../keyboard/keyboard-context.ts";
+import { useRovingTabindex, usePaneKeyHandler } from "../keyboard/list-navigation.ts";
 import { IconButton, SectionIcon } from "../ui/icons.tsx";
+import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
 
 interface ThreadsPaneProps {
   readonly threads: ThreadsBySectionResult;
@@ -12,6 +15,14 @@ interface ThreadsPaneProps {
   readonly onSelectThread: (threadId: string) => void;
   readonly onCreateThread: () => void;
   readonly onClose: () => void;
+  /** Select the thread and move keyboard focus to the composer (Enter on a row). */
+  readonly onOpenThread: (threadId: string) => void;
+  /** Context-menu entries for a thread row (right-click, Menu key, or `M`). */
+  readonly getThreadMenu: (thread: ThreadSummary) => MenuEntry[];
+  /** Escape inside the list hands focus back to the composer. */
+  readonly onExit?: () => void;
+  /** Bumped when the selection changed via keyboard/palette so the selected row is revealed and scrolled into view. */
+  readonly revealSeq?: number;
 }
 
 const SECTIONS: readonly {
@@ -29,6 +40,8 @@ const SECTIONS: readonly {
 const ATTENTION_SECTION = SECTIONS[0]!;
 const NEUTRAL_DOCK_SECTIONS = SECTIONS.slice(1);
 
+const ALL_SECTION_KEYS: readonly ThreadSection[] = ["attention", "working", "snoozed", "settled"];
+
 export function ThreadsPane(props: ThreadsPaneProps) {
   // Only Attention is expanded by default; Working, Snoozed, and Settled are collapsed by default.
   const [collapsed, setCollapsed] = useState<Record<ThreadSection, boolean>>({
@@ -37,22 +50,128 @@ export function ThreadsPane(props: ThreadsPaneProps) {
     snoozed: true,
     settled: true,
   });
+  const asideRef = useRef<HTMLElement | null>(null);
+  const menu = useMenu();
+  const newThreadShortcut = useActionShortcut("thread.new");
+  useRovingTabindex(asideRef);
 
   const toggleSection = (key: ThreadSection) => {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
   };
+
+  const setSection = (key: ThreadSection, isCollapsed: boolean) => {
+    setCollapsed((prev) => (prev[key] === isCollapsed ? prev : { ...prev, [key]: isCollapsed }));
+  };
+
+  const setAllSections = (isCollapsed: boolean) => {
+    setCollapsed({
+      attention: isCollapsed,
+      working: isCollapsed,
+      snoozed: isCollapsed,
+      settled: isCollapsed,
+    });
+  };
+
+  const allThreads = ALL_SECTION_KEYS.flatMap((key) => props.threads[key]);
+
+  // Keyboard navigation can select a thread that lives in a collapsed section: reveal it and keep it in view.
+  const selectedSectionRef = useRef<ThreadSection | null>(null);
+  selectedSectionRef.current =
+    ALL_SECTION_KEYS.find((key) => props.threads[key].some((t) => t.id === props.selectedThreadId)) ?? null;
+  useEffect(() => {
+    const key = selectedSectionRef.current;
+    if (!props.revealSeq || !props.selectedThreadId || !key) return;
+    setCollapsed((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
+    requestAnimationFrame(() => {
+      asideRef.current
+        ?.querySelector<HTMLElement>('[aria-current="page"]')
+        ?.scrollIntoView({ block: "nearest" });
+    });
+  }, [props.revealSeq]);
+
+  const sectionMenu = (key: ThreadSection): MenuEntry[] => [
+    {
+      id: "toggle",
+      label: collapsed[key] ? "Expand section" : "Collapse section",
+      hotkey: "x",
+      onSelect: () => toggleSection(key),
+    },
+    { id: "sep", type: "separator" },
+    { id: "expand-all", label: "Expand all sections", onSelect: () => setAllSections(false) },
+    { id: "collapse-all", label: "Collapse all sections", onSelect: () => setAllSections(true) },
+  ];
+
+  // Pane-scoped keys (the list-navigation keys ↑↓ J K Home End are handled before this runs).
+  const onPaneKeyDown = usePaneKeyHandler(asideRef, (e, item) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      props.onExit?.();
+      return;
+    }
+    if (!item) return;
+    const sectionKey = item.dataset.section as ThreadSection | undefined;
+
+    if (sectionKey) {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setSection(sectionKey, false);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setSection(sectionKey, true);
+      } else if (e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        menu.openAtElement(item, sectionMenu(sectionKey), "Section actions");
+      }
+      return;
+    }
+
+    const thread = allThreads.find((t) => t.id === item.dataset.threadId);
+    if (!thread) return;
+
+    if (e.key === "Enter") {
+      e.preventDefault();
+      props.onOpenThread(thread.id);
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      // Jump back to the section header of this row.
+      e.preventDefault();
+      asideRef.current
+        ?.querySelector<HTMLElement>(`[data-section="${thread.section}"]`)
+        ?.focus();
+      return;
+    }
+    const items = props.getThreadMenu(thread);
+    if (e.key.toLowerCase() === "m") {
+      e.preventDefault();
+      menu.openAtElement(item, items, "Thread actions");
+      return;
+    }
+    const hit = findHotkeyItem(items, e.key);
+    if (hit) {
+      e.preventDefault();
+      if (hit.children) menu.openAtElement(item, hit.children, hit.label);
+      else hit.onSelect?.();
+    }
+  });
 
   const attentionItems = props.threads.attention;
   const attentionCollapsed = collapsed.attention;
 
   return (
     <aside
+      ref={asideRef}
       aria-label="Threads"
+      data-zone="threads"
+      onKeyDown={onPaneKeyDown}
       className="safe-top flex h-full w-full flex-col bg-surface text-foreground select-none"
     >
       <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 pr-2 pl-4 md:h-12">
         <div className="flex min-w-0 items-baseline gap-2">
-          <span className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
+          <span
+            data-shortcut="pane.focusThreads"
+            className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]"
+          >
             Threads
           </span>
           <span className="text-sm tabular-nums text-muted md:text-xs">{props.threads.total}</span>
@@ -62,7 +181,8 @@ export function ThreadsPane(props: ThreadsPaneProps) {
           <IconButton
             label="New thread"
             icon={SquarePen}
-            tooltip="New thread (⌘⇧N)"
+            shortcutId="thread.new"
+            tooltip={`New thread (${newThreadShortcut})`}
             onPress={props.onCreateThread}
           />
           <IconButton label="Close threads pane" icon={ChevronLeft} onPress={props.onClose} />
@@ -75,7 +195,10 @@ export function ThreadsPane(props: ThreadsPaneProps) {
           <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
             <button
               type="button"
+              data-kb-item=""
+              data-section="attention"
               onClick={() => toggleSection("attention")}
+              onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
               aria-expanded={!attentionCollapsed}
               className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
             >
@@ -118,6 +241,9 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                       selected={thread.id === props.selectedThreadId}
                       colored
                       onSelect={() => props.onSelectThread(thread.id)}
+                      onContextMenu={(e) =>
+                        menu.openFromEvent(e, props.getThreadMenu(thread), "Thread actions")
+                      }
                     />
                   ))
                 )}
@@ -137,7 +263,10 @@ export function ThreadsPane(props: ThreadsPaneProps) {
               <section key={section.key} aria-label={section.label}>
                 <button
                   type="button"
+                  data-kb-item=""
+                  data-section={section.key}
                   onClick={() => toggleSection(section.key)}
+                  onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
                   aria-expanded={!isCollapsed}
                   className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
                 >
@@ -167,6 +296,9 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                           selected={thread.id === props.selectedThreadId}
                           colored={false}
                           onSelect={() => props.onSelectThread(thread.id)}
+                          onContextMenu={(e) =>
+                            menu.openFromEvent(e, props.getThreadMenu(thread), "Thread actions")
+                          }
                         />
                       ))
                     )}
@@ -186,6 +318,7 @@ function ThreadRow(props: {
   selected: boolean;
   colored: boolean;
   onSelect: () => void;
+  onContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }) {
   const { thread, selected, colored } = props;
   const secondaryText =
@@ -196,7 +329,10 @@ function ThreadRow(props: {
   return (
     <button
       type="button"
+      data-kb-item=""
+      data-thread-id={thread.id}
       onClick={props.onSelect}
+      onContextMenu={props.onContextMenu}
       aria-current={selected ? "page" : undefined}
       className={`group w-full rounded-xl px-3 py-2.5 text-left transition-colors md:py-2 ${
         selected

@@ -108,6 +108,14 @@
   }
 }
 
+/* Keyboard-first IDE: every list row / section header that joins arrow-key navigation shows a clear focus ring */
+@layer base {
+  [data-kb-item]:focus-visible,
+  [data-menu-item]:focus-visible {
+    outline: 2px solid color-mix(in oklch, var(--accent) 70%, transparent);
+    outline-offset: -2px;
+  }
+}
 /*
  * Color discipline: accent / warning / danger are reserved for what needs the user's attention.
  * HeroUI's `secondary` button tints its label with the accent — keep it neutral.

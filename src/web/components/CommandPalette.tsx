@@ -2,19 +2,29 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Chip, Kbd, Modal, ScrollShadow } from "@heroui/react";
 import {
   AlarmClock,
-  AlarmClockOff,
+  ArrowDownUp,
+  Bell,
   ChevronDown,
   CircleCheck,
+  Eye,
+  Keyboard,
   Layers,
+  Maximize2,
+  MessageSquare,
   Moon,
   PanelLeft,
+  Pin,
+  Plus,
   RotateCcw,
   Search,
   Settings,
   Sparkles,
+  Square,
   SquarePen,
   Sun,
   Terminal,
+  ThumbsDown,
+  ThumbsUp,
 } from "lucide-react";
 import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
@@ -24,6 +34,9 @@ import {
 } from "../../domain/resources.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
+import { ACTIONS } from "../keyboard/catalog.ts";
+import { usePlatform, type ActionHandlers } from "../keyboard/keyboard-context.ts";
+import { formatShortcut } from "../keyboard/keymap.ts";
 import { IconButton, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
 
 interface CommandPaletteProps {
@@ -34,16 +47,10 @@ interface CommandPaletteProps {
   readonly threads: ThreadsBySectionResult;
   readonly activeThread: ThreadSnapshot | null;
   readonly resolvedTheme: "light" | "dark";
+  /** Live action handlers (shared with the global key dispatcher); enabled ones become palette actions. */
+  readonly handlers: ActionHandlers;
   readonly onSelectThread: (threadId: string) => void;
-  readonly onCreateThread: () => void;
-  readonly onToggleThreadsSidebar: () => void;
-  readonly onToggleResourcesPane: () => void;
-  readonly onToggleTheme: () => void;
-  readonly onOpenSettings: () => void;
   readonly onSnooze: (rule: SnoozeRuleInput) => void;
-  readonly onUnsnooze: () => void;
-  readonly onSettle: () => void;
-  readonly onReactivate: () => void;
   readonly onSendIntent: (text: string) => void;
 }
 
@@ -117,7 +124,47 @@ function matchesTerms(haystack: string, terms: string): boolean {
 
 const ICON = "size-5 shrink-0 text-muted md:size-4";
 
+const ACTION_ICONS: Readonly<Record<string, ReactNode>> = {
+  "threads.switcher": <ArrowDownUp className={ICON} />,
+  "pane.focusThreads": <PanelLeft className={ICON} />,
+  "pane.focusThread": <MessageSquare className={ICON} />,
+  "pane.focusResources": <Layers className={ICON} />,
+  "thread.prev": <ArrowDownUp className={ICON} />,
+  "thread.next": <ArrowDownUp className={ICON} />,
+  "thread.nextAttention": <Bell className="size-5 shrink-0 text-accent md:size-4" />,
+  "thread.new": <SquarePen className={ICON} />,
+  "thread.settle": <CircleCheck className={ICON} />,
+  "thread.reopen": <RotateCcw className={ICON} />,
+  "thread.snooze": <AlarmClock className={ICON} />,
+  "thread.wake": <AlarmClock className={ICON} />,
+  "run.stop": <Square className={ICON} />,
+  "approval.approve": <ThumbsUp className="size-5 shrink-0 text-success md:size-4" />,
+  "approval.deny": <ThumbsDown className="size-5 shrink-0 text-danger md:size-4" />,
+  "resources.add": <Plus className={ICON} />,
+  "view.toggleThreads": <PanelLeft className={ICON} />,
+  "view.toggleResources": <Layers className={ICON} />,
+  "view.zen": <Maximize2 className={ICON} />,
+  "view.hints": <Pin className={ICON} />,
+  "app.settings": <Settings className={ICON} />,
+  "app.shortcuts": <Keyboard className={ICON} />,
+};
+
+/** Extra search terms so renamed/merged commands stay findable by their old names. */
+const ACTION_KEYWORDS: Readonly<Record<string, string>> = {
+  "thread.settle": "settle done complete archive close thread",
+  "thread.reopen": "reopen reactivate resume settled thread",
+  "thread.wake": "wake unsnooze resume thread",
+  "thread.snooze": "snooze defer later hold",
+  "view.toggleThreads": "toggle sidebar threads left panel collapse expand",
+  "view.toggleResources": "toggle resources right pane panel",
+  "view.theme": "theme light dark appearance mode color",
+  "app.settings": "settings preferences usage limits workers ai github",
+  "app.shortcuts": "keyboard shortcuts keys help cheat sheet hotkeys",
+  "view.hints": "hints keys overlay reveal pin",
+};
+
 export function CommandPalette(props: CommandPaletteProps) {
+  const platform = usePlatform();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -200,31 +247,44 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
 
     if (includeActions) {
-      const actionItems: PaletteItem[] = [
-        {
-          id: "action:new-thread",
+      const catalogItems: PaletteItem[] = [];
+      for (const def of ACTIONS) {
+        if ("hiddenFromPalette" in def && def.hiddenFromPalette) continue;
+        const handler = props.handlers[def.id];
+        if (!handler || handler.enabled === false) continue;
+        const primary = def.shortcuts[0];
+        catalogItems.push({
+          id: `action:${def.id}`,
           group: "Actions",
-          title: "New thread",
-          subtitle: "Start a fresh conversation",
-          shortcut: "⌘⇧N",
-          keywords: "new create start thread",
-          icon: <SquarePen className={ICON} />,
-          onSelect: props.onCreateThread,
-        },
-        ...(props.activeThread && props.activeThread.lifecycle.section === "snoozed"
-          ? [
-              {
-                id: "action:wake-thread",
-                group: "Actions" as const,
-                title: "Wake thread",
-                subtitle: "Move thread back out of Snoozed",
-                keywords: "wake unsnooze resume thread",
-                icon: <AlarmClockOff className={ICON} />,
-                onSelect: props.onUnsnooze,
-              },
-            ]
-          : []),
-        ...(props.activeThread && props.activeThread.lifecycle.section !== "settled"
+          title: def.title,
+          subtitle:
+            def.id === "view.theme"
+              ? `Switch to ${props.resolvedTheme === "dark" ? "light" : "dark"} mode`
+              : def.description,
+          shortcut: primary ? formatShortcut(primary, platform) : undefined,
+          keywords: `${def.title} ${def.description} ${ACTION_KEYWORDS[def.id] ?? ""}`,
+          icon:
+            def.id === "view.theme" ? (
+              props.resolvedTheme === "dark" ? (
+                <Sun className={ICON} />
+              ) : (
+                <Moon className={ICON} />
+              )
+            ) : (
+              (ACTION_ICONS[def.id] ?? <Eye className={ICON} />)
+            ),
+          onSelect: handler.run,
+        });
+      }
+
+      const canQuickSnooze =
+        props.activeThread !== null &&
+        props.activeThread.lifecycle.section !== "settled" &&
+        props.activeThread.lifecycle.section !== "snoozed";
+
+      const actionItems: PaletteItem[] = [
+        ...catalogItems,
+        ...(canQuickSnooze
           ? [
               {
                 id: "action:snooze-1h",
@@ -254,74 +314,8 @@ export function CommandPalette(props: CommandPaletteProps) {
                     reason: "Snoozed until CI finishes",
                   }),
               },
-              {
-                id: "action:settle-thread",
-                group: "Actions" as const,
-                title: "Settle thread",
-                subtitle: "Mark active thread as settled",
-                keywords: "settle done complete archive close thread",
-                icon: <CircleCheck className={ICON} />,
-                onSelect: props.onSettle,
-              },
             ]
           : []),
-        ...(props.activeThread && props.activeThread.lifecycle.section === "settled"
-          ? [
-              {
-                id: "action:reopen-thread",
-                group: "Actions" as const,
-                title: "Reopen thread",
-                subtitle: "Reactivate this settled thread",
-                keywords: "reopen reactivate resume settled thread",
-                icon: <RotateCcw className={ICON} />,
-                onSelect: props.onReactivate,
-              },
-            ]
-          : []),
-        {
-          id: "action:toggle-threads",
-          group: "Actions",
-          title: "Toggle Threads sidebar",
-          subtitle: "Show or hide the left Threads sidebar",
-          shortcut: "⌘B",
-          keywords: "toggle sidebar threads left panel collapse expand",
-          icon: <PanelLeft className={ICON} />,
-          onSelect: props.onToggleThreadsSidebar,
-        },
-        {
-          id: "action:toggle-resources",
-          group: "Actions",
-          title: "Toggle Resources pane",
-          subtitle: "Show or hide the right Resources pane",
-          shortcut: "⌘.",
-          keywords: "toggle resources right pane panel",
-          icon: <Layers className={ICON} />,
-          onSelect: props.onToggleResourcesPane,
-        },
-        {
-          id: "action:toggle-theme",
-          group: "Actions",
-          title: "Toggle Light/Dark theme",
-          subtitle: `Switch to ${props.resolvedTheme === "dark" ? "light" : "dark"} mode`,
-          keywords: "theme light dark appearance mode color",
-          icon:
-            props.resolvedTheme === "dark" ? (
-              <Sun className={ICON} />
-            ) : (
-              <Moon className={ICON} />
-            ),
-          onSelect: props.onToggleTheme,
-        },
-        {
-          id: "action:open-settings",
-          group: "Actions",
-          title: "Open Settings",
-          subtitle: "Connections, preferences, and usage limits",
-          shortcut: "⌘,",
-          keywords: "settings preferences usage limits workers ai github compute machines connect machine automation credentials",
-          icon: <Settings className={ICON} />,
-          onSelect: props.onOpenSettings,
-        },
         ...INTENT_ACTIONS.map((intent) => ({
           id: `intent:${intent.id}`,
           group: "Actions" as const,
@@ -371,7 +365,18 @@ export function CommandPalette(props: CommandPaletteProps) {
   const runItem = (item: PaletteItem | undefined) => {
     if (!item) return;
     props.onOpenChange(false);
-    item.onSelect();
+    // Run once the dialog has fully unmounted: its focus scope restores focus to the previously focused element
+    // on close, which would otherwise undo commands that move focus (Focus Threads, Focus Thread composer, …).
+    let frames = 0;
+    const tick = () => {
+      frames += 1;
+      if (document.querySelector('[role="dialog"]') && frames < 90) {
+        requestAnimationFrame(tick);
+        return;
+      }
+      requestAnimationFrame(() => requestAnimationFrame(item.onSelect));
+    };
+    requestAnimationFrame(tick);
   };
 
   const applyFilterChip = (prefix: string) => {
@@ -576,7 +581,9 @@ export function CommandPalette(props: CommandPaletteProps) {
                 </Kbd>
                 <span>Select</span>
               </span>
-              <span className="ml-auto">⌘P threads · ⌘K palette</span>
+              <span className="ml-auto">
+                {platform === "mac" ? "⌘" : "Ctrl+"}P threads · {platform === "mac" ? "⌘" : "Ctrl+"}K palette · ? shortcuts
+              </span>
             </div>
           </Modal.Dialog>
         </Modal.Container>

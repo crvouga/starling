@@ -4,7 +4,6 @@ import {
   Button,
   Card,
   Checkbox,
-  Dropdown,
   EmptyState,
   Modal,
   ScrollShadow,
@@ -17,6 +16,7 @@ import {
   AlarmClock,
   AlarmClockOff,
   ArrowUp,
+  Copy,
   ArrowUpRight,
   AtSign,
   CircleAlert,
@@ -25,6 +25,7 @@ import {
   Gauge,
   ListPlus,
   PanelLeft,
+  Quote,
   Layers,
   RotateCcw,
   Send,
@@ -44,6 +45,8 @@ import type { ThreadSnapshot } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { useThreadSubscription } from "../../sync/react.tsx";
 import { ApprovalPromptCard, MessageCard, ToolStepCard } from "#ui-kit";
+import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
+import { snoozeEntries } from "./thread-menu.tsx";
 import {
   ICON_BUTTON_CLASS,
   IconButton,
@@ -71,6 +74,8 @@ interface ThreadPaneProps {
   readonly onToggleResourcesPane: () => void;
   readonly settleRequestSeq?: number;
   readonly composerFocusSeq?: number;
+  /** Context-menu entries for the thread as a whole (right-click on the conversation background). */
+  readonly contextMenuItems?: readonly MenuEntry[];
 }
 
 interface MentionSuggestion {
@@ -115,6 +120,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   const [cursorPos, setCursorPos] = useState<number>(0);
   const [mentionIndex, setMentionIndex] = useState<number>(0);
   const [mentionDismissed, setMentionDismissed] = useState<boolean>(false);
+  const menu = useMenu();
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -259,10 +265,11 @@ export function ThreadPane(props: ThreadPaneProps) {
   }, [props.composerFocusSeq]);
 
   return (
-    <main aria-label="Thread" className="flex h-full min-w-0 flex-1 flex-col bg-background">
+    <main aria-label="Thread" data-zone="thread" className="flex h-full min-w-0 flex-1 flex-col bg-background">
       <header className="flex h-14 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 md:h-12">
         <IconButton
           label="Toggle threads sidebar"
+          shortcutId="view.toggleThreads"
           icon={PanelLeft}
           tooltip="Threads (⌘B)"
           active={props.threadsPaneOpen}
@@ -278,71 +285,44 @@ export function ThreadPane(props: ThreadPaneProps) {
 
         <div className="flex shrink-0 items-center">
           {thread && threadSection === "snoozed" && (
-            <IconButton label="Wake" icon={AlarmClockOff} onPress={props.onUnsnooze} />
+            <IconButton label="Wake" shortcutId="thread.wake" icon={AlarmClockOff} onPress={props.onUnsnooze} />
           )}
 
           {thread && threadSection !== "settled" && (
-            <Dropdown>
-              <Dropdown.Trigger aria-label="Snooze thread" className={ICON_BUTTON_CLASS}>
-                <AlarmClock />
-              </Dropdown.Trigger>
-              <Dropdown.Popover>
-                <Dropdown.Menu
-                  aria-label="Snooze options"
-                  onAction={(key) => {
-                    const now = Date.now();
-                    if (key === "1h") {
-                      props.onSnooze({
-                        kind: "until_time",
-                        wakeAtMs: now + 3_600_000,
-                        reason: "Snoozed for 1 hour",
-                      });
-                    } else if (key === "tomorrow") {
-                      props.onSnooze({
-                        kind: "until_time",
-                        wakeAtMs: now + 24 * 3_600_000,
-                        reason: "Snoozed until tomorrow",
-                      });
-                    } else if (key === "ci") {
-                      props.onSnooze({
-                        kind: "until_event",
-                        eventTypes: ["ci_completed", "ci_failed"],
-                        reason: "Snoozed until CI finishes",
-                      });
-                    } else if (key === "review") {
-                      props.onSnooze({
-                        kind: "until_event",
-                        eventTypes: ["pr_reviewed", "pr_merged"],
-                        reason: "Snoozed until PR review",
-                      });
-                    }
-                  }}
-                >
-                  <Dropdown.Item id="1h" className="min-h-11 text-base md:min-h-0 md:text-sm">
-                    For 1 hour
-                  </Dropdown.Item>
-                  <Dropdown.Item id="tomorrow" className="min-h-11 text-base md:min-h-0 md:text-sm">
-                    Until tomorrow
-                  </Dropdown.Item>
-                  <Dropdown.Item id="ci" className="min-h-11 text-base md:min-h-0 md:text-sm">
-                    Until CI finishes
-                  </Dropdown.Item>
-                  <Dropdown.Item id="review" className="min-h-11 text-base md:min-h-0 md:text-sm">
-                    Until PR is reviewed
-                  </Dropdown.Item>
-                </Dropdown.Menu>
-              </Dropdown.Popover>
-            </Dropdown>
+            <button
+              type="button"
+              aria-label="Snooze thread"
+              aria-haspopup="menu"
+              data-shortcut="thread.snooze"
+              onClick={(e) =>
+                menu.openAtElement(
+                  e.currentTarget,
+                  snoozeEntries(props.onSnooze),
+                  "Snooze options",
+                  "end",
+                )
+              }
+              className={ICON_BUTTON_CLASS}
+            >
+              <AlarmClock />
+            </button>
           )}
 
           {thread && threadSection === "settled" ? (
-            <IconButton label="Reopen" icon={RotateCcw} onPress={props.onReactivate} />
+            <IconButton label="Reopen" shortcutId="thread.reopen" icon={RotateCcw} onPress={props.onReactivate} />
           ) : thread ? (
-            <IconButton label="Settle thread" icon={CircleCheck} tooltip="Settle" onPress={handleOpenSettle} />
+            <IconButton
+              label="Settle thread"
+              shortcutId="thread.settle"
+              icon={CircleCheck}
+              tooltip="Settle"
+              onPress={handleOpenSettle}
+            />
           ) : null}
 
           <IconButton
             label="Toggle resources pane"
+            shortcutId="view.toggleResources"
             icon={Layers}
             tooltip="Resources (⌘.)"
             active={props.resourcesPaneOpen}
@@ -353,7 +333,32 @@ export function ThreadPane(props: ThreadPaneProps) {
       </header>
 
       {/* Conversation Timeline */}
-      <ScrollShadow ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-6 md:px-6">
+      <ScrollShadow
+        ref={scrollRef}
+        role="region"
+        aria-label="Conversation"
+        tabIndex={0}
+        onContextMenu={(e) => {
+          if (props.contextMenuItems && props.contextMenuItems.length > 0) {
+            menu.openFromEvent(e, props.contextMenuItems, "Thread actions");
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.metaKey || e.ctrlKey || e.altKey || e.target !== e.currentTarget) return;
+          const el = e.currentTarget;
+          if (e.key === "j") {
+            e.preventDefault();
+            el.scrollBy({ top: 72 });
+          } else if (e.key === "k") {
+            e.preventDefault();
+            el.scrollBy({ top: -72 });
+          } else if (e.key === "G") {
+            e.preventDefault();
+            el.scrollTo({ top: el.scrollHeight });
+          }
+        }}
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50 md:px-6"
+      >
         <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-5">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
@@ -407,8 +412,47 @@ export function ThreadPane(props: ThreadPaneProps) {
                   .filter((r): r is ResourceAssociation => r !== undefined);
 
                 return (
-                  <MessageCard
+                  <div
                     key={msg.id}
+                    data-message-id={msg.id}
+                    onContextMenu={(e) =>
+                      menu.openFromEvent(
+                        e,
+                        [
+                          {
+                            id: "copy-message",
+                            label: "Copy message",
+                            icon: <Copy className="size-3.5" />,
+                            hotkey: "c",
+                            onSelect: () => {
+                              void navigator.clipboard?.writeText(msg.text).catch(() => {});
+                            },
+                          },
+                          {
+                            id: "quote-message",
+                            label: "Quote in composer",
+                            icon: <Quote className="size-3.5" />,
+                            hotkey: "q",
+                            onSelect: () => {
+                              const quoted = msg.text
+                                .split("\n")
+                                .map((line) => `> ${line}`)
+                                .join("\n");
+                              const current = props.draft;
+                              const spacer = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
+                              props.onDraftChange(`${current}${spacer}${quoted}\n\n`);
+                              focusComposerAtEnd();
+                            },
+                          },
+                          ...(props.contextMenuItems && props.contextMenuItems.length > 0
+                            ? ([{ id: "sep-thread", type: "separator" }, ...props.contextMenuItems] as MenuEntry[])
+                            : []),
+                        ],
+                        "Message actions",
+                      )
+                    }
+                  >
+                  <MessageCard
                     role={msg.role}
                     text={msg.text}
                     streaming={msg.streaming}
@@ -437,6 +481,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       ) : undefined
                     }
                   />
+                  </div>
                 );
               })}
 
@@ -509,7 +554,11 @@ export function ThreadPane(props: ThreadPaneProps) {
 
       {/* Composer — type @ for @model:, @effort:, @repo:, @file:, @emulator: */}
       <div className="shrink-0 bg-background px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6">
-        <div className="relative mx-auto w-full max-w-3xl">
+        <div
+          data-shortcut="pane.focusThread"
+          data-shortcut-placement="top-right"
+          className="relative mx-auto w-full max-w-3xl"
+        >
           {mentionSuggestions.length > 0 && (
             <Surface
               variant="default"
@@ -596,11 +645,25 @@ export function ThreadPane(props: ThreadPaneProps) {
                     return;
                   }
                 }
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  // ⌘↵ / Ctrl+↵ steers an active run, otherwise sends.
+                  e.preventDefault();
+                  if (props.draft.trim()) {
+                    props.onSendMessage(activeRun ? "steer" : "send");
+                  }
+                  return;
+                }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   if (props.draft.trim()) {
                     props.onSendMessage(activeRun ? "queue" : "send");
                   }
+                  return;
+                }
+                if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                  // Leave the composer so bare-key navigation (J/K, [ ], G T …) becomes available.
+                  e.preventDefault();
+                  scrollRef.current?.focus();
                 }
               }}
               rows={1}
@@ -656,6 +719,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                       variant="secondary"
                       isIconOnly
                       aria-label="Stop active run"
+                      data-shortcut="run.stop"
                       onPress={props.onInterrupt}
                       className="rounded-full"
                     >

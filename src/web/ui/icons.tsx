@@ -60,6 +60,8 @@ export function IconButton(props: {
   readonly isDisabled?: boolean;
   readonly badge?: number;
   readonly className?: string;
+  /** Keyboard action id (see keyboard/catalog.ts): shown as a badge while the modifier key is held. */
+  readonly shortcutId?: string;
 }) {
   const Icon = props.icon;
   const canHover = useCanHover();
@@ -70,6 +72,7 @@ export function IconButton(props: {
         variant={props.active ? "secondary" : "ghost"}
         isIconOnly
         aria-label={props.label}
+        data-shortcut={props.shortcutId}
         isDisabled={props.isDisabled}
         onPress={props.onPress}
         className={`relative rounded-xl ${props.active ? "text-foreground" : "text-muted"} hover:text-foreground ${props.className ?? ""}`}

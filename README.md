@@ -31,6 +31,32 @@ Open `http://127.0.0.1:8787` and sign in via **Localhost Dev Mode** (or pull Cle
 
 ---
 
+## Keyboard-First IDE
+
+Every workspace action is reachable without a mouse, and every shortcut is discoverable on screen:
+
+- **Hold `⌘` (macOS) / `Ctrl` (Windows, Linux) or `Alt` for ~⅓ s** — shortcut badges appear on top of every control; release (or press any key) to hide them. Right-click the status-bar hint to pin them on permanently, or run *Always show shortcut hints* from `⌘K`.
+- **`?` or `⌘/`** — full cheat sheet, generated from the same catalog ([`src/web/keyboard/catalog.ts`](src/web/keyboard/catalog.ts)) that drives the key dispatcher, so it cannot drift.
+- **Status bar** — contextual keys for whichever pane has focus (Threads, Conversation, Composer, Resources).
+- **Right-click / `M` / Menu key / `Shift+F10`** — context menus on threads, resources, sections, messages, the conversation background and the top bar; menus support arrow keys, `→`/`←` for submenus, single-key hotkeys, and `Esc`.
+
+| Keys | Action |
+| --- | --- |
+| `⌘K` · `⌘P` / `/` | Command palette · go to thread |
+| `⌥1` / `⌥2` / `⌥3` (or `G T` / `G C` / `G R`) | Focus Threads / composer / Resources |
+| `⌥↑` `⌥↓` (or `[` `]`) | Previous / next thread, from anywhere (even while typing) |
+| `G A` | Next thread needing Attention |
+| `⌘⇧N` / `C` | New thread |
+| `⌘⇧E` / `E` | Settle or reopen · `⌘⇧H` / `S` snooze or wake |
+| `⌘⇧X` · `⌥Y` / `⌥N` | Stop run · approve / deny the pending request |
+| `⌘B` · `⌘.` · `⌘\` | Toggle Threads · Resources · Zen mode (hide both) |
+| `Enter` / `⌘Enter` / `Esc` (composer) | Send or queue · steer · leave composer for the conversation |
+| `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists |
+
+On macOS `mod` is `⌘` and `alt` is `⌥`; elsewhere they are `Ctrl` and `Alt`. Bare-key shortcuts (`C`, `E`, `G T`, `[`, …) only fire when you are not typing in a text field and no dialog or menu is open. Only one row per list is in the Tab order, so `Tab` hops between panes instead of walking every thread.
+
+---
+
 ## Architecture Summary
 
 - **Two app-owned Durable Objects** (`src/worker/`): `UserDO` is the per-user relational database (threads, hierarchy, status, resources, sandboxes, machines, leases, checkpoint refs, preferences, usage and spend limits, automation credentials). `ThreadDO` is one conversation (messages, tool calls, agent context, streaming, queues, run history, recovery) and runs the agent loop. They talk through narrow, idempotent, durably delivered ops and commands. No D1, KV, Queues or other databases. `ComputeHost` is only the container host for managed sandboxes.
