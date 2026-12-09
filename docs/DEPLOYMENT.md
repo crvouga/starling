@@ -34,7 +34,7 @@ Starling delegates authentication and GitHub OAuth token storage to Clerk (`app_
 1. Create a GitHub OAuth App (Settings -> Developer settings -> OAuth Apps). Homepage `https://starling.codes` (or the staging origin); callback URL = the **Authorized Redirect URI** Clerk shows for its GitHub connection.
 2. Clerk Dashboard -> Configure -> SSO Connections -> GitHub -> **Use custom credentials** ON (Clerk's shared dev credentials cannot request custom scopes). Paste the OAuth App's client id/secret.
 3. Enable the scopes in `REQUIRED_GITHUB_OAUTH_SCOPES` ([`src/integrations/clerk/auth.ts`](../src/integrations/clerk/auth.ts)): `repo`, `workflow`, `read:org`, `read:user`, `user:email`.
-4. Clerk -> Domains: add `starling.codes` (and the staging origin).
+4. Clerk -> Domains: add `starling.codes` (and the staging origin). `npm run setup:github-auth` ([`scripts/setup-github-auth.ts`](../scripts/setup-github-auth.ts)) walks through the GitHub connection setup, and when `CLERK_SECRET_KEY` is a live key `ensure-dns.ts` also creates the Clerk production CNAME records.
 
 ### 1.3 GitHub repository
 

@@ -8,9 +8,10 @@ import {
   useClerk,
 } from "@clerk/react";
 import { Button, Drawer, Kbd, Modal, Spinner, Tooltip } from "@heroui/react";
-import { Bird, CircleAlert, GitBranch, Lock, Moon, Search, Settings, Sun } from "lucide-react";
+import { Bird, CircleAlert, GitBranch, Moon, Search, Settings, Sun } from "lucide-react";
 import type { SnoozeRuleInput } from "../domain/lifecycle.ts";
 import type { ResourceRole } from "../domain/resources.ts";
+import { DEFAULT_USER_PREFERENCES } from "../domain/types.ts";
 import type { ThemeMode, UserPreferences } from "../domain/types.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import {
@@ -51,6 +52,17 @@ const EMPTY_THREADS: ThreadsBySectionResult = {
   snoozed: [],
   settled: [],
   total: 0,
+};
+
+/** Placeholder profile for the inert, empty workspace rendered behind the sign-in dialog. */
+const SIGNED_OUT_PROFILE: UserProfile = {
+  userId: "signed-out",
+  login: "",
+  name: null,
+  avatarUrl: null,
+  githubConnected: false,
+  githubLogin: null,
+  preferences: DEFAULT_USER_PREFERENCES,
 };
 
 const EMPTY_PROFILE_PARAMS = {} as Record<string, never>;
@@ -249,9 +261,10 @@ function GitHubSignInButton() {
 }
 
 /**
- * Mandatory blocking sign-in modal rendered over the gated Starling shell whenever
- * a user is not signed in. Users must log in with GitHub (or Localhost Dev Mode
- * when explicitly enabled on localhost without Clerk keys) to use the app.
+ * Mandatory blocking sign-in dialog. It is rendered over the real Starling workspace
+ * (empty and inert, with no user) so signed-out visitors see the actual UI underneath.
+ * Users must log in with GitHub (or Localhost Dev Mode when explicitly enabled on
+ * localhost without Clerk keys) to use the app.
  */
 function LoginRequiredModal(props: {
   readonly mode: "clerk" | "local_dev" | "unconfigured";
@@ -260,25 +273,17 @@ function LoginRequiredModal(props: {
   readonly signingIn?: boolean;
 }) {
   return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Muted non-interactive IDE shell behind the mandatory login modal */}
-      <header
-        aria-hidden="true"
-        className="safe-top flex h-14 shrink-0 items-center justify-between border-b border-border bg-surface px-4 opacity-45 select-none pointer-events-none md:h-12"
-      >
-        <div className="flex items-center gap-2">
-          <Bird className="size-5 text-foreground" />
-          <span className="text-base font-semibold tracking-tight text-foreground">Starling</span>
-        </div>
-        <Lock className="size-4 text-muted" />
-      </header>
-      <div
-        aria-hidden="true"
-        className="flex min-h-0 flex-1 opacity-35 blur-[2px] pointer-events-none select-none"
-      >
-        <div className="hidden w-64 border-r border-border bg-surface md:block" />
-        <div className="flex-1 bg-background" />
-        <div className="hidden w-80 border-l border-border bg-surface lg:block" />
+    <div className="relative h-full w-full overflow-hidden bg-background text-foreground">
+      {/* Real, empty, non-interactive workspace behind the mandatory sign-in dialog */}
+      <div aria-hidden="true" inert className="h-full w-full select-none">
+        <SyncProvider userId={null}>
+          <StarlingWorkspace
+            initialProfile={null}
+            authMode={props.mode}
+            emulatorMode={false}
+            onSignOut={async () => {}}
+          />
+        </SyncProvider>
       </div>
 
       <Modal isOpen>
@@ -565,7 +570,8 @@ function LocalDevAuthShell(props: {
 }
 
 function StarlingWorkspace(props: {
-  readonly initialProfile: UserProfile;
+  /** `null` renders the empty signed-out workspace (no sync, no network) behind the sign-in dialog. */
+  readonly initialProfile: UserProfile | null;
   readonly authMode: "clerk" | "local_dev" | "unconfigured";
   readonly workersAiModel?: string;
   readonly missingGitHubScopes?: readonly string[];
@@ -578,8 +584,9 @@ function StarlingWorkspace(props: {
   const isDesktopSidebars = useMediaQuery("(min-width: 768px)");
 
   // ---- Pure Local-First Reactive SQLite Queries (Zero REST Domain Fetching!) ----
-  const profile =
-    useQuery(getProfile, EMPTY_PROFILE_PARAMS, props.initialProfile) ?? props.initialProfile;
+  const signedOut = props.initialProfile === null;
+  const fallbackProfile = props.initialProfile ?? SIGNED_OUT_PROFILE;
+  const profile = useQuery(getProfile, EMPTY_PROFILE_PARAMS, fallbackProfile) ?? fallbackProfile;
   const threads = useQuery(getThreads, EMPTY_THREADS_PARAMS, EMPTY_THREADS);
 
   // ---- Pure Presentation UI State ----
@@ -587,7 +594,7 @@ function StarlingWorkspace(props: {
   const userClearedSelectionRef = useRef(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">(() =>
-    resolveThemeMode(props.initialProfile.preferences.theme),
+    resolveThemeMode(fallbackProfile.preferences.theme),
   );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
@@ -657,6 +664,7 @@ function StarlingWorkspace(props: {
   }, [profile.preferences.theme]);
 
   const refreshRepos = useCallback(async () => {
+    if (signedOut) return;
     try {
       const r = await api.listGitHubRepos();
       setRepos(r.repos);
@@ -664,7 +672,7 @@ function StarlingWorkspace(props: {
         setRepoAuthError(r.authError);
       }
     } catch {}
-  }, []);
+  }, [signedOut]);
 
   useEffect(() => {
     void refreshRepos();
@@ -783,6 +791,7 @@ function StarlingWorkspace(props: {
 
   // Global keyboard-shortcut-first workspace bindings
   useEffect(() => {
+    if (signedOut) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod || e.altKey) return;
@@ -815,7 +824,7 @@ function StarlingWorkspace(props: {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleToggleThreadsSidebar, handleToggleResourcesSidebar, handleNewThread]);
+  }, [signedOut, handleToggleThreadsSidebar, handleToggleResourcesSidebar, handleNewThread]);
 
   const handleAddMentionPrefix = useCallback(
     (prefix: string) => {

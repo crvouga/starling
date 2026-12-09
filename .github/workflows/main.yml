@@ -182,6 +182,8 @@ jobs:
           npx wrangler deploy "${ARGS[@]}"
 
       - name: Ensure Cloudflare zone, DNS records and registrar delegation
+        env:
+          CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
         run: node scripts/ensure-dns.ts
 
       - name: Smoke test

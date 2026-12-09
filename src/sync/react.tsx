@@ -470,7 +470,8 @@ class StarlingSyncClient {
 const SyncContext = createContext<StarlingSyncClient | null>(null);
 
 export function SyncProvider(props: {
-  readonly userId: string;
+  /** `null` mounts an idle client (no worker init, no network) for the signed-out UI. */
+  readonly userId: string | null;
   readonly workersAiModel?: string;
   readonly getAuthToken?: () => Promise<string | null>;
   readonly children: ReactNode;
@@ -482,9 +483,11 @@ export function SyncProvider(props: {
   const client = clientRef.current;
 
   useEffect(() => {
-    void client
-      .startForUser(props.userId, props.workersAiModel, props.getAuthToken)
-      .catch(() => {});
+    if (props.userId !== null) {
+      void client
+        .startForUser(props.userId, props.workersAiModel, props.getAuthToken)
+        .catch(() => {});
+    }
     return () => {
       client.dispose();
     };
