@@ -212,8 +212,8 @@ curl -fsS -D - "${BASE_URL}/healthz"
 # 2. Control-plane Clerk JWT gate
 test "$(curl -s -o /dev/null -w '%{http_code}' "${BASE_URL}/api/sync/snapshot")" = "401"
 
-# 3. Local dev login disabled in production
-test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "${BASE_URL}/auth/local")" = "403"
+# 3. Local dev login unreachable in production (403/404/405)
+case "$(curl -s -o /dev/null -w "%{http_code}" -X POST "${BASE_URL}/auth/local")" in 403|404|405) ;; *) false;; esac
 
 # 4. Isolated preview origin rejects missing/invalid preview tickets
 test "$(curl -s -o /dev/null -w '%{http_code}' "https://${PREVIEW_HOST}/")" = "401"
