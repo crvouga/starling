@@ -34,6 +34,13 @@ export interface EnvironmentSpec {
   readonly diskMiB?: number;
   /** Auto-expiry: bounds how long an orphaned environment can keep running if never destroyed. */
   readonly ttlMs: number;
+  /**
+   * The user this environment works for. Managed sandboxes pass it to the egress policy so the control
+   * plane can inject that user's GitHub credential on the way out; it is never written into the sandbox.
+   */
+  readonly ownerUserId?: string;
+  /** The thread that leased this environment (scopes repository write access to the thread's resources). */
+  readonly threadId?: string;
 }
 
 export interface RawExecutionPort {

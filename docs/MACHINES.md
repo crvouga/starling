@@ -27,7 +27,7 @@ All images are pinned by digest. Sandboxes run as sibling containers on your Doc
 
 ## What is never on the machine
 
-- GitHub tokens (they stay with the control plane; repository access is brokered server-side)
+- GitHub tokens (they stay with the control plane; repository access is brokered server-side through the `github_*` tools. Managed Cloudflare sandboxes additionally get the user's credential injected on outbound GitHub HTTPS so plain `git` and `gh` work; own machines have no such egress proxy, so `git`/`gh` cannot authenticate there and the `github_*` tools remain the way to reach GitHub)
 - Cloudflare account credentials (the tunnel token can only run that one tunnel)
 - Storage (R2) credentials; checkpoints are moved through the control plane
 - Other users' data or workloads

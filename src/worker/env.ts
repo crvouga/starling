@@ -27,6 +27,8 @@ export interface StarlingWorkerEnv {
   CLERK_JWT_KEY?: string;
   GITHUB_API_URL?: string;
   GITHUB_WEBHOOK_SECRET?: string;
+  /** Comma-separated address spellings to register for HTTPS egress interception (`host`, `host:443`); default both. */
+  HTTPS_INTERCEPT_ADDRESS_FORMATS?: string;
   PREVIEW_SIGNING_SECRET?: string;
   ALLOW_LOCAL_DEV_LOGIN?: string;
 

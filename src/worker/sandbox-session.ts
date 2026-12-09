@@ -107,7 +107,7 @@ export class SandboxSession {
       return port;
     }
 
-    await port.create({ ttlMs: LEASE_TTL_MS * 2 });
+    await port.create({ ttlMs: LEASE_TTL_MS * 2, ownerUserId: this.#d.userId, threadId: this.#d.threadId });
     if (grant.checkpoint) {
       const manifestKey = grant.checkpoint.manifestKey;
       const report = await port.restoreState({ userId: this.#d.userId, store: this.#d.objects }, manifestKey);

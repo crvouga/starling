@@ -331,6 +331,28 @@ export interface GitHubClientOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+function toRepoSummary(r: {
+  id: number;
+  owner: { login: string };
+  name: string;
+  full_name: string;
+  private?: boolean | null;
+  default_branch?: string | null;
+  html_url: string;
+  description?: string | null;
+}): GitHubRepoSummary {
+  return {
+    id: r.id,
+    owner: r.owner.login,
+    name: r.name,
+    fullName: r.full_name,
+    private: Boolean(r.private),
+    defaultBranch: r.default_branch ?? "main",
+    htmlUrl: r.html_url,
+    description: r.description ?? null,
+  };
+}
+
 export class GitHubClient {
   readonly #octokit: Octokit;
   readonly #token: string;
@@ -377,16 +399,29 @@ export class GitHubClient {
         per_page: perPage,
         affiliation: "owner,collaborator,organization_member",
       });
-      return data.map((r) => ({
-        id: r.id,
-        owner: r.owner.login,
-        name: r.name,
-        fullName: r.full_name,
-        private: Boolean(r.private),
-        defaultBranch: r.default_branch ?? "main",
-        htmlUrl: r.html_url,
-        description: r.description ?? null,
-      }));
+      return data.map(toRepoSummary);
+    });
+  }
+
+  /**
+   * Every repository the user can reach, following pagination (100 per page) up to `maxRepos`.
+   * Used to scope what a sandbox may write to; `listRepositories` stays a single bounded page for the agent.
+   */
+  async listAllRepositories(maxRepos = 2000): Promise<readonly GitHubRepoSummary[]> {
+    return this.#run(async () => {
+      const out: GitHubRepoSummary[] = [];
+      const pages = this.#octokit.paginate.iterator(this.#octokit.repos.listForAuthenticatedUser, {
+        sort: "updated",
+        per_page: 100,
+        affiliation: "owner,collaborator,organization_member",
+      });
+      for await (const page of pages) {
+        for (const r of page.data) {
+          out.push(toRepoSummary(r));
+          if (out.length >= maxRepos) return out;
+        }
+      }
+      return out;
     });
   }
 
