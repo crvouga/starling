@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ClerkProvider, Show, SignIn, UserButton, useAuth, useClerk } from "@clerk/react";
-import { Button, Drawer, Kbd, Modal, Spinner, Tooltip } from "@heroui/react";
+import { Button, Drawer, Modal, Spinner, Tooltip } from "@heroui/react";
 import { Bird, GitBranch, Lock, Moon, Search, Settings, ShieldAlert, Sun } from "lucide-react";
-import type { SnoozeRuleInput } from "../domain/lifecycle.ts";
+import type { SnoozeRuleInput, ThreadSection } from "../domain/lifecycle.ts";
 import type { ResourceRole } from "../domain/resources.ts";
 import type { ThemeMode, UserPreferences } from "../domain/types.ts";
+import type { ThreadSummary } from "../domain/thread.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import {
   createThreadMutation,
@@ -29,10 +30,22 @@ import { SyncProvider, useMutation, useQuery, useSyncClient } from "../sync/reac
 import type { UserProfile } from "../worker/user-store.ts";
 import { api, setAuthTokenProvider, type MeResponse } from "./api.ts";
 import { CommandPalette } from "./components/CommandPalette.tsx";
+import { MenuProvider, useMenu, type MenuEntry } from "./components/ContextMenu.tsx";
 import { ResourcesPane } from "./components/ResourcesPane.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
+import { StatusBar, type FocusZone } from "./components/StatusBar.tsx";
 import { ThreadPane } from "./components/ThreadPane.tsx";
 import { ThreadsPane } from "./components/ThreadsPane.tsx";
+import { buildThreadMenu } from "./components/thread-menu.tsx";
+import {
+  useActionHandlers,
+  useActionShortcut,
+  useKeyboard,
+  type ActionHandlers,
+} from "./keyboard/keyboard-context.ts";
+import { KeyboardProvider } from "./keyboard/KeyboardProvider.tsx";
+import { ShortcutKeycaps } from "./keyboard/Keycaps.tsx";
+import { focusPaneItem } from "./keyboard/list-navigation.ts";
 
 const ENV_CLERK_PUBLISHABLE_KEY =
   (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined)?.trim() || null;
@@ -507,7 +520,7 @@ function LocalDevAuthShell(props: {
   );
 }
 
-function StarlingWorkspace(props: {
+type WorkspaceProps = {
   readonly initialProfile: UserProfile;
   readonly authMode: "clerk" | "local_dev" | "unconfigured";
   readonly workersAiModel?: string;
@@ -516,8 +529,33 @@ function StarlingWorkspace(props: {
   readonly emulatorMode: boolean;
   readonly renderAccountControl?: () => React.ReactNode;
   readonly onSignOut: () => Promise<void>;
-}) {
+};
+
+/** Keyboard-first IDE shell: global shortcuts, hold-to-reveal hints, and context menus wrap the workspace. */
+function StarlingWorkspace(props: WorkspaceProps) {
+  return (
+    <KeyboardProvider>
+      <MenuProvider>
+        <WorkspaceShell {...props} />
+      </MenuProvider>
+    </KeyboardProvider>
+  );
+}
+
+function afterPaint(fn: () => void): void {
+  requestAnimationFrame(() => requestAnimationFrame(fn));
+}
+
+/** Focuses a pane's best row right away when the pane is already mounted, otherwise once it has rendered. */
+function focusPane(label: "Threads" | "Resources"): void {
+  const find = () => document.querySelector<HTMLElement>(`aside[aria-label="${label}"]`);
+  if (!focusPaneItem(find())) afterPaint(() => focusPaneItem(find()));
+}
+
+function WorkspaceShell(props: WorkspaceProps) {
   const syncClient = useSyncClient();
+  const keyboard = useKeyboard();
+  const menu = useMenu();
   const isDesktopSidebars = useMediaQuery("(min-width: 768px)");
 
   // ---- Pure Local-First Reactive SQLite Queries (Zero REST Domain Fetching!) ----
@@ -539,6 +577,10 @@ function StarlingWorkspace(props: {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
   const [repoAuthError, setRepoAuthError] = useState<string | null>(props.githubAuthError ?? null);
+  const [focusZone, setFocusZone] = useState<FocusZone>(null);
+  const [pendingSettleId, setPendingSettleId] = useState<string | null>(null);
+  const [revealSeq, setRevealSeq] = useState(0);
+  const zenRestoreRef = useRef<{ left: boolean; right: boolean } | null>(null);
 
   // Symmetric resizable left (Threads) & right (Resources) sidebars — both open by default on desktop, closed by default on mobile
   const [leftSidebarOpen, setLeftSidebarOpen] = useState<boolean>(() =>
@@ -688,11 +730,18 @@ function StarlingWorkspace(props: {
     handleThemeChange(resolvedTheme === "dark" ? "light" : "dark");
   }, [resolvedTheme, handleThemeChange]);
 
+  const focusComposer = useCallback(() => {
+    setMobileResourcesOpen(false);
+    setMobileThreadsOpen(false);
+    setComposerFocusSeq((n) => n + 1);
+  }, []);
+
   const handleNewThread = useCallback(() => {
     userClearedSelectionRef.current = true;
     setSelectedThreadId(null);
     setMobileResourcesOpen(false);
     setMobileThreadsOpen(false);
+    setComposerFocusSeq((n) => n + 1);
   }, []);
 
   const handleToggleThreadsSidebar = useCallback(() => {
@@ -718,41 +767,321 @@ function StarlingWorkspace(props: {
     setPaletteOpen(true);
   }, []);
 
-  // Global keyboard-shortcut-first workspace bindings
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod || e.altKey) return;
-      const key = e.key.toLowerCase();
+  // ---- Keyboard-first navigation helpers ----
+  const orderedThreads = useMemo<readonly ThreadSummary[]>(
+    () => [...threads.attention, ...threads.working, ...threads.snoozed, ...threads.settled],
+    [threads],
+  );
 
-      if (key === "k" && !e.shiftKey) {
-        e.preventDefault();
+  const handleSelectThread = useCallback((threadId: string) => {
+    userClearedSelectionRef.current = false;
+    setSelectedThreadId(threadId);
+    setMobileThreadsOpen(false);
+  }, []);
+
+  /** Selection driven by keyboard/palette: also reveals the row in the Threads list. */
+  const navigateToThread = useCallback(
+    (threadId: string) => {
+      handleSelectThread(threadId);
+      setRevealSeq((n) => n + 1);
+    },
+    [handleSelectThread],
+  );
+
+  const openThreadAndCompose = useCallback(
+    (threadId: string) => {
+      handleSelectThread(threadId);
+      focusComposer();
+    },
+    [handleSelectThread, focusComposer],
+  );
+
+  const selectAdjacentThread = useCallback(
+    (delta: 1 | -1) => {
+      if (orderedThreads.length === 0) return;
+      const index = orderedThreads.findIndex((t) => t.id === selectedThreadId);
+      const next =
+        index < 0
+          ? delta > 0
+            ? 0
+            : orderedThreads.length - 1
+          : Math.min(Math.max(index + delta, 0), orderedThreads.length - 1);
+      const target = orderedThreads[next];
+      if (target) navigateToThread(target.id);
+    },
+    [orderedThreads, selectedThreadId, navigateToThread],
+  );
+
+  const selectNextAttentionThread = useCallback(() => {
+    const list = threads.attention;
+    if (list.length === 0) return;
+    const index = list.findIndex((t) => t.id === selectedThreadId);
+    const target = list[(index + 1) % list.length];
+    if (target) navigateToThread(target.id);
+  }, [threads.attention, selectedThreadId, navigateToThread]);
+
+  const focusThreadsPane = useCallback(() => {
+    if (isDesktopSidebars) setLeftSidebarOpen(true);
+    else {
+      setMobileResourcesOpen(false);
+      setMobileThreadsOpen(true);
+    }
+    focusPane("Threads");
+  }, [isDesktopSidebars]);
+
+  const focusResourcesPane = useCallback(() => {
+    if (isDesktopSidebars) setRightSidebarOpen(true);
+    else {
+      setMobileThreadsOpen(false);
+      setMobileResourcesOpen(true);
+    }
+    focusPane("Resources");
+  }, [isDesktopSidebars]);
+
+  const openAddResourceMenu = useCallback(() => {
+    if (isDesktopSidebars) setRightSidebarOpen(true);
+    else {
+      setMobileThreadsOpen(false);
+      setMobileResourcesOpen(true);
+    }
+    afterPaint(() =>
+      document.querySelector<HTMLElement>('[data-shortcut="resources.add"]')?.click(),
+    );
+  }, [isDesktopSidebars]);
+
+  const toggleZenMode = useCallback(() => {
+    if (!isDesktopSidebars) return;
+    if (leftSidebarOpen || rightSidebarOpen) {
+      zenRestoreRef.current = { left: leftSidebarOpen, right: rightSidebarOpen };
+      setLeftSidebarOpen(false);
+      setRightSidebarOpen(false);
+    } else {
+      const restore = zenRestoreRef.current ?? { left: true, right: true };
+      setLeftSidebarOpen(restore.left);
+      setRightSidebarOpen(restore.right);
+      zenRestoreRef.current = null;
+    }
+  }, [isDesktopSidebars, leftSidebarOpen, rightSidebarOpen]);
+
+  const snoozeThread = useCallback(
+    (threadId: string, rule: SnoozeRuleInput) => {
+      void snoozeMut.mutate({
+        threadId,
+        rule:
+          rule.kind === "until_time"
+            ? { kind: "until_time", wakeAtMs: rule.wakeAtMs, reason: rule.reason }
+            : {
+                kind: "until_event",
+                eventTypes: [...rule.eventTypes],
+                resourceId: rule.resourceId,
+                reason: rule.reason,
+              },
+      });
+    },
+    [snoozeMut],
+  );
+
+  // Settling opens the obligations dialog in the Thread pane, so make sure the target thread is the open one.
+  const requestSettleFor = useCallback(
+    (threadId: string) => {
+      if (threadId === selectedThreadId) {
+        setSettleRequestSeq((n) => n + 1);
+        return;
+      }
+      setPendingSettleId(threadId);
+      handleSelectThread(threadId);
+    },
+    [selectedThreadId, handleSelectThread],
+  );
+
+  useEffect(() => {
+    if (pendingSettleId && activeThread?.id === pendingSettleId) {
+      setPendingSettleId(null);
+      setSettleRequestSeq((n) => n + 1);
+    }
+  }, [pendingSettleId, activeThread?.id]);
+
+  const getThreadMenu = useCallback(
+    (thread: ThreadSummary): MenuEntry[] =>
+      buildThreadMenu({
+        title: thread.title,
+        section: thread.section,
+        onOpen: () => openThreadAndCompose(thread.id),
+        onSettle: () => requestSettleFor(thread.id),
+        onReopen: () => void reactivateMut.mutate({ threadId: thread.id }),
+        onSnooze: (rule) => snoozeThread(thread.id, rule),
+        onWake: () => void unsnoozeMut.mutate({ threadId: thread.id }),
+      }),
+    [openThreadAndCompose, requestSettleFor, reactivateMut, snoozeThread, unsnoozeMut],
+  );
+
+  const viewMenuEntries = useCallback(
+    (): MenuEntry[] => [
+      {
+        id: "toggle-threads",
+        label: "Toggle Threads sidebar",
+        shortcut: "mod+b",
+        onSelect: handleToggleThreadsSidebar,
+      },
+      {
+        id: "toggle-resources",
+        label: "Toggle Resources pane",
+        shortcut: "mod+.",
+        onSelect: handleToggleResourcesSidebar,
+      },
+      { id: "zen", label: "Toggle Zen mode", shortcut: "mod+\\", onSelect: toggleZenMode },
+      { id: "sep-view", type: "separator" },
+      { id: "theme", label: "Toggle Light/Dark theme", shortcut: "mod+shift+l", onSelect: handleToggleTheme },
+      { id: "shortcuts", label: "Keyboard shortcuts", shortcut: "?", onSelect: () => keyboard.setSheetOpen(true) },
+      { id: "settings", label: "Open Settings", shortcut: "mod+,", onSelect: () => setSettingsOpen(true) },
+    ],
+    [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleZenMode, handleToggleTheme, keyboard],
+  );
+
+  const activeSection: ThreadSection | null = activeThread
+    ? ((activeThread.lifecycle.section as string) === "ready"
+        ? "attention"
+        : activeThread.lifecycle.section)
+    : null;
+
+  const threadContextMenu = useMemo<MenuEntry[]>(() => {
+    if (!activeThread || !activeSection) return viewMenuEntries();
+    return [
+      ...buildThreadMenu({
+        title: activeThread.title,
+        section: activeSection,
+        onSettle: () => setSettleRequestSeq((n) => n + 1),
+        onReopen: () => void reactivateMut.mutate({ threadId: activeThread.id }),
+        onSnooze: (rule) => snoozeThread(activeThread.id, rule),
+        onWake: () => void unsnoozeMut.mutate({ threadId: activeThread.id }),
+        onNewThread: handleNewThread,
+      }),
+      { id: "sep-view", type: "separator" },
+      ...viewMenuEntries(),
+    ];
+  }, [activeThread, activeSection, viewMenuEntries, reactivateMut, snoozeThread, unsnoozeMut, handleNewThread]);
+
+  const hasActiveRun = Boolean(
+    activeThread?.runs.some(
+      (r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval",
+    ),
+  );
+  const pendingApproval = activeThread?.approvals.find((a) => a.status === "pending") ?? null;
+  const canSettle = activeSection !== null && activeSection !== "settled";
+
+  const actionHandlers: ActionHandlers = {
+    "palette.open": {
+      run: () =>
         setPaletteOpen((prev) => {
           if (!prev) setPaletteQuery("");
           return !prev;
-        });
-      } else if (key === "p" && !e.shiftKey) {
-        e.preventDefault();
-        setPaletteQuery("is:thread ");
-        setPaletteOpen(true);
-      } else if (key === "b" && !e.shiftKey) {
-        e.preventDefault();
-        handleToggleThreadsSidebar();
-      } else if (e.key === "." && !e.shiftKey) {
-        e.preventDefault();
-        handleToggleResourcesSidebar();
-      } else if (key === "n" && e.shiftKey) {
-        e.preventDefault();
-        handleNewThread();
-      } else if (e.key === "," && !e.shiftKey) {
-        e.preventDefault();
+        }),
+    },
+    "threads.switcher": { run: () => openCommandPalette("is:thread ") },
+    "pane.focusThreads": { run: focusThreadsPane },
+    "pane.focusThread": { run: focusComposer },
+    "pane.focusResources": { run: focusResourcesPane },
+    "thread.prev": { run: () => selectAdjacentThread(-1) },
+    "thread.next": { run: () => selectAdjacentThread(1) },
+    "thread.nextAttention": {
+      run: selectNextAttentionThread,
+      enabled: threads.attention.length > 0,
+    },
+    "thread.new": { run: handleNewThread },
+    "thread.settle": {
+      run: () => {
+        if (selectedThreadId) requestSettleFor(selectedThreadId);
+      },
+      enabled: Boolean(selectedThreadId) && canSettle,
+    },
+    "thread.reopen": {
+      run: () => {
+        if (selectedThreadId) void reactivateMut.mutate({ threadId: selectedThreadId });
+      },
+      enabled: Boolean(selectedThreadId) && activeSection === "settled",
+    },
+    "thread.snooze": {
+      run: () =>
+        document.querySelector<HTMLElement>('[data-shortcut="thread.snooze"]')?.click(),
+      enabled: Boolean(selectedThreadId) && canSettle && activeSection !== "snoozed",
+    },
+    "thread.wake": {
+      run: () => {
+        if (selectedThreadId) void unsnoozeMut.mutate({ threadId: selectedThreadId });
+      },
+      enabled: Boolean(selectedThreadId) && activeSection === "snoozed",
+    },
+    "run.stop": {
+      run: () => {
+        if (selectedThreadId) void interruptMut.mutate({ threadId: selectedThreadId });
+      },
+      enabled: hasActiveRun,
+    },
+    "approval.approve": {
+      run: () => {
+        if (selectedThreadId && pendingApproval) {
+          void resolveApprovalMut.mutate({
+            threadId: selectedThreadId,
+            approvalId: pendingApproval.id,
+            decision: "approved",
+          });
+        }
+      },
+      enabled: Boolean(pendingApproval),
+    },
+    "approval.deny": {
+      run: () => {
+        if (selectedThreadId && pendingApproval) {
+          void resolveApprovalMut.mutate({
+            threadId: selectedThreadId,
+            approvalId: pendingApproval.id,
+            decision: "denied",
+          });
+        }
+      },
+      enabled: Boolean(pendingApproval),
+    },
+    "resources.add": { run: openAddResourceMenu },
+    "view.toggleThreads": { run: handleToggleThreadsSidebar },
+    "view.toggleResources": { run: handleToggleResourcesSidebar },
+    "view.zen": { run: toggleZenMode, enabled: isDesktopSidebars },
+    "view.theme": { run: handleToggleTheme },
+    "view.hints": { run: () => keyboard.setHintsPinned(!keyboard.hintsPinned) },
+    "app.settings": {
+      run: () => {
         setPaletteOpen(false);
         setSettingsOpen(true);
+      },
+    },
+    "app.shortcuts": { run: () => keyboard.setSheetOpen(!keyboard.sheetOpen) },
+  };
+  useActionHandlers(actionHandlers);
+
+  // Track which pane owns keyboard focus so the status bar can show contextual shortcuts.
+  useEffect(() => {
+    const compute = () => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el || el === document.body) {
+        setFocusZone(null);
+        return;
       }
+      if (el.tagName === "TEXTAREA" && el.getAttribute("aria-label") === "Message composer") {
+        setFocusZone("composer");
+        return;
+      }
+      const zone = el.closest<HTMLElement>("[data-zone]")?.dataset.zone;
+      setFocusZone(
+        zone === "threads" ? "threads" : zone === "resources" ? "resources" : zone === "thread" ? "conversation" : null,
+      );
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleToggleThreadsSidebar, handleToggleResourcesSidebar, handleNewThread]);
+    const onFocusOut = () => window.setTimeout(compute, 0);
+    document.addEventListener("focusin", compute);
+    document.addEventListener("focusout", onFocusOut);
+    return () => {
+      document.removeEventListener("focusin", compute);
+      document.removeEventListener("focusout", onFocusOut);
+    };
+  }, []);
 
   const handleAddMentionPrefix = useCallback(
     (prefix: string) => {
@@ -766,12 +1095,6 @@ function StarlingWorkspace(props: {
     },
     [activeDraftKey],
   );
-
-  const handleSelectThread = (threadId: string) => {
-    userClearedSelectionRef.current = false;
-    setSelectedThreadId(threadId);
-    setMobileThreadsOpen(false);
-  };
 
   const handleSendMessage = async (
     mode: "send" | "queue" | "steer" = "send",
@@ -826,6 +1149,7 @@ function StarlingWorkspace(props: {
       {/* Minimal Global Top Bar (h-11): Bird logo left; Command Palette + Theme + Settings + UserButton right */}
       <header
         aria-label="Workspace"
+        onContextMenu={(e) => menu.openFromEvent(e, viewMenuEntries(), "Workspace actions")}
         className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3 select-none"
       >
         <div className="flex min-w-0 items-center gap-1.5">
@@ -840,14 +1164,13 @@ function StarlingWorkspace(props: {
             size="sm"
             variant="secondary"
             aria-label="Open command palette"
+            data-shortcut="palette.open"
             onPress={() => openCommandPalette("")}
             className="inline-flex h-7 items-center gap-2 rounded-lg px-2.5 text-xs font-normal text-muted hover:text-foreground"
           >
             <Search className="size-3.5 shrink-0" />
             <span className="hidden sm:inline">Search or run command…</span>
-            <Kbd className="text-[10px]">
-              <Kbd.Content>⌘K</Kbd.Content>
-            </Kbd>
+            <ShortcutKeycaps shortcut="mod+k" />
           </Button>
 
           <Tooltip>
@@ -858,6 +1181,7 @@ function StarlingWorkspace(props: {
               aria-label={
                 resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"
               }
+              data-shortcut="view.theme"
               onPress={handleToggleTheme}
               className="size-7 rounded-md text-muted hover:text-foreground"
             >
@@ -878,12 +1202,17 @@ function StarlingWorkspace(props: {
               variant="ghost"
               isIconOnly
               aria-label="Settings and usage"
+              data-shortcut="app.settings"
               onPress={() => setSettingsOpen(true)}
               className="size-7 rounded-md text-muted hover:text-foreground"
             >
               <Settings className="size-3.5" />
             </Button>
-            <Tooltip.Content>Settings (⌘,)</Tooltip.Content>
+            <Tooltip.Content>
+              <span className="inline-flex items-center gap-1.5">
+                Settings <ShortcutKeycaps shortcut="mod+," />
+              </span>
+            </Tooltip.Content>
           </Tooltip>
 
           {props.renderAccountControl && (
@@ -930,6 +1259,10 @@ function StarlingWorkspace(props: {
                 onSelectThread={handleSelectThread}
                 onCreateThread={handleNewThread}
                 onClose={() => setLeftSidebarOpen(false)}
+                onOpenThread={openThreadAndCompose}
+                getThreadMenu={getThreadMenu}
+                onExit={focusComposer}
+                revealSeq={revealSeq}
               />
             </div>
             <ResizeHandle
@@ -960,6 +1293,10 @@ function StarlingWorkspace(props: {
                     onSelectThread={handleSelectThread}
                     onCreateThread={handleNewThread}
                     onClose={() => setMobileThreadsOpen(false)}
+                    onOpenThread={openThreadAndCompose}
+                    getThreadMenu={getThreadMenu}
+                    onExit={focusComposer}
+                    revealSeq={revealSeq}
                   />
                 </Drawer.Dialog>
               </Drawer.Content>
@@ -1019,6 +1356,7 @@ function StarlingWorkspace(props: {
           onToggleResourcesPane={handleToggleResourcesSidebar}
           settleRequestSeq={settleRequestSeq}
           composerFocusSeq={composerFocusSeq}
+          contextMenuItems={threadContextMenu}
         />
 
         {/* Pane 3: Resources (Desktop resizable column — exact right-hand mirror of Threads sidebar) */}
@@ -1057,6 +1395,7 @@ function StarlingWorkspace(props: {
                 }}
                 onAddMentionPrefix={handleAddMentionPrefix}
                 emulatorMode={props.emulatorMode}
+                onExit={focusComposer}
               />
             </div>
           </>
@@ -1085,6 +1424,7 @@ function StarlingWorkspace(props: {
                     }}
                     onAddMentionPrefix={handleAddMentionPrefix}
                     emulatorMode={props.emulatorMode}
+                    onExit={focusComposer}
                   />
                 </Drawer.Dialog>
               </Drawer.Content>
@@ -1092,6 +1432,8 @@ function StarlingWorkspace(props: {
           </Drawer>
         )}
       </div>
+
+      <StatusBar zone={focusZone} threadSection={activeSection} model={props.workersAiModel} />
 
       {/* Command Palette (⌘K / ⌘P) */}
       <CommandPalette
@@ -1102,38 +1444,10 @@ function StarlingWorkspace(props: {
         threads={threads}
         activeThread={activeThread}
         resolvedTheme={resolvedTheme}
-        onSelectThread={handleSelectThread}
-        onCreateThread={handleNewThread}
-        onToggleThreadsSidebar={handleToggleThreadsSidebar}
-        onToggleResourcesPane={handleToggleResourcesSidebar}
-        onToggleTheme={handleToggleTheme}
-        onOpenSettings={() => setSettingsOpen(true)}
+        handlers={actionHandlers}
+        onSelectThread={navigateToThread}
         onSnooze={(rule) => {
-          if (!selectedThreadId) return;
-          void snoozeMut.mutate({
-            threadId: selectedThreadId,
-            rule:
-              rule.kind === "until_time"
-                ? { kind: "until_time", wakeAtMs: rule.wakeAtMs, reason: rule.reason }
-                : {
-                    kind: "until_event",
-                    eventTypes: [...rule.eventTypes],
-                    resourceId: rule.resourceId,
-                    reason: rule.reason,
-                  },
-          });
-        }}
-        onUnsnooze={() => {
-          if (!selectedThreadId) return;
-          void unsnoozeMut.mutate({ threadId: selectedThreadId });
-        }}
-        onSettle={() => {
-          if (!selectedThreadId) return;
-          setSettleRequestSeq((n) => n + 1);
-        }}
-        onReactivate={() => {
-          if (!selectedThreadId) return;
-          void reactivateMut.mutate({ threadId: selectedThreadId });
+          if (selectedThreadId) snoozeThread(selectedThreadId, rule);
         }}
         onSendIntent={(text) => {
           void handleSendMessage("send", text);

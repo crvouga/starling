@@ -14,9 +14,13 @@ Starling has exactly three primary panes (displayed as resizable side-by-side co
 
 | Pane | Canonical Name | Responsibility |
 | --- | --- | --- |
-| **Pane 1 (Left)** | **Threads** | Minimal, flat, four-section list of all user threads (`Attention` highlighted in blue on top; `Working`, `Snoozed`, `Settled` neutral and collapsed at the bottom) plus the New Thread action (`⌘⇧N`). Search and workspace actions live in the `⌘K` Command Palette (`is:thread`, `is:attention`, etc.). |
+| **Pane 1 (Left)** | **Threads** | Minimal, flat, four-section list of all user threads (`Attention` highlighted in blue on top; `Working`, `Snoozed`, `Settled` neutral and collapsed at the bottom) plus the New Thread action (`⌘⇧N`). Search and workspace actions live in the `⌘K` Command Palette (`is:thread`, `is:attention`, etc.). The whole list is keyboard-navigable (`↑↓`/`J K`, `Enter`, `E`, `S`, `M`) with a right-click context menu per thread. |
 | **Pane 2 (Center)** | **Thread** | Primary conversation timeline, inline resource chips, tool execution steps, approval cards, and a minimal `@`-mention composer (`@repo:`, `@pr:`, `@issue:`, `@file:`, `@emulator:`, `@url:` plus execution directives `@model:` and `@effort:`) with `Send`, `Steer`, `Queue`, and `Stop`. |
 | **Pane 3 (Right, toggleable)** | **Resources** | Compact list of every stateful **Resource** associated with the active thread, showing live state badges and contextual actions. **Zero integrated viewers**: clicking any resource opens its native destination directly in a new browser tab. |
+
+### Keyboard-First Navigation
+
+The entire IDE is operable from the keyboard (see the **Keyboard-First IDE** section of the README). Holding the command modifier (`⌘` / `Ctrl`) or `Alt` reveals each control's shortcut on screen; `?` opens the full cheat sheet. Focus moves between the **Threads**, **Thread**, and **Resources** panes with `⌥1`/`⌥2`/`⌥3`, and every thread and resource row exposes a context menu (right-click, `M`, or the Menu key). Shortcut definitions live in one catalog (`src/web/keyboard/catalog.ts`) shared by the dispatcher, hint overlay, cheat sheet, and Command Palette.
 
 ### Browser-Tab Resource Model (Zero Integrated Viewers)
 

@@ -54,7 +54,7 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     const themeBtn = topBar.getByRole("button", { name: /Switch to (dark|light) mode/i });
     const settingsBtn = topBar.getByRole("button", { name: "Settings and usage" });
     await expect(paletteBtn).toBeVisible();
-    await expect(paletteBtn).toContainText("⌘K");
+    await expect(paletteBtn).toContainText(/(⌘K|CtrlK)/);
     await expect(themeBtn).toBeVisible();
     await expect(settingsBtn).toBeVisible();
     await expect(topBar.getByRole("button", { name: /threads|resources/i })).toHaveCount(0);
@@ -359,7 +359,8 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     }
 
     // 2. Command Palette (⌘K) + `is:thread ` filters threads cleanly
-    await page.keyboard.press("Control+k");
+    // The emulated iPhone user agent is a Mac-family platform, where the command modifier is ⌘ (Meta).
+    await page.keyboard.press(isMobile ? "Meta+k" : "Control+k");
     const paletteInput = page.getByRole("textbox", { name: "Command palette search" });
     await expect(paletteInput).toBeVisible();
     await paletteInput.fill("is:thread Check checkout");

@@ -1,6 +1,6 @@
-import { createContext, useContext } from "react";
-import type { ActionId } from "./catalog.ts";
-import { detectPlatform, formatShortcut, primaryShortcut, shortcutKeycaps, type Platform } from "./keymap.ts";
+import { createContext, useContext, useLayoutEffect } from "react";
+import { primaryShortcut, type ActionId } from "./catalog.ts";
+import { detectPlatform, formatShortcut, shortcutKeycaps, type Platform } from "./keymap.ts";
 
 export interface ActionHandler {
   readonly run: () => void;
@@ -61,4 +61,12 @@ export function useActionKeycaps(id: ActionId): string[] {
   const platform = usePlatform();
   const shortcut = primaryShortcut(id);
   return shortcut ? shortcutKeycaps(shortcut, platform) : [];
+}
+
+/** Registers the workspace's live action handlers with the global key dispatcher (call on every render). */
+export function useActionHandlers(handlers: ActionHandlers): void {
+  const { registerHandlers } = useKeyboard();
+  useLayoutEffect(() => {
+    registerHandlers(handlers);
+  });
 }

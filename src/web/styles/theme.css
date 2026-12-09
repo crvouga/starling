@@ -79,3 +79,12 @@
     background-color: color-mix(in oklch, var(--foreground) 28%, transparent);
   }
 }
+
+/* Keyboard-first IDE: every list row / section header that joins arrow-key navigation shows a clear focus ring */
+@layer base {
+  [data-kb-item]:focus-visible,
+  [data-menu-item]:focus-visible {
+    outline: 2px solid color-mix(in oklch, var(--accent) 70%, transparent);
+    outline-offset: -2px;
+  }
+}
