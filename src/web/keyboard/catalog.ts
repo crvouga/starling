@@ -211,6 +211,13 @@ export const ACTIONS = [
     shortcuts: [],
   },
   {
+    id: "app.usage",
+    title: "Open Usage & Limits",
+    description: "Live Cloudflare, sandbox, agent, and model spend against your monthly budget",
+    group: "View",
+    shortcuts: ["mod+shift+u", "g u"],
+  },
+  {
     id: "app.settings",
     title: "Open Settings",
     description: "Connections, preferences, and usage limits",

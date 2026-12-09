@@ -66,7 +66,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   defaultEffort: "medium",
   inactivityTimeoutMs: 10 * 60 * 1_000,
   maxConcurrentSandboxes: 2,
-  monthlyBudgetUsd: 25,
+  monthlyBudgetUsd: 10,
   issueAutomationRepos: [],
   issueAutomationTrustedActors: [],
   computePreference: "automatic",

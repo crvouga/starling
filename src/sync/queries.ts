@@ -1,3 +1,20 @@
+import { WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
+import {
+  clampMonthlyBudgetUsd,
+  CONTAINER_PROFILES,
+  createEmptyUsageCounters,
+  deriveBudgetStatus,
+  estimateMonthlyCost,
+  estimateR2UsageUsd,
+  estimateSandboxSecondsUsd,
+  estimateThreadCostBreakdown,
+  MAX_MONTHLY_BUDGET_USD,
+  roundUsd,
+  type BudgetStatus,
+  type CostBreakdown,
+  type ModelUsageCounters,
+  type UsageCounters,
+} from "../domain/cost.ts";
 import {
   deriveThreadLifecycle,
   type AgentRunSummary,
@@ -17,6 +34,7 @@ import type {
   ThreadMessage,
   ThreadSnapshot,
   ThreadSummary,
+  ThreadUsageMetrics,
   TimelineItem,
 } from "../domain/thread.ts";
 import {
@@ -75,9 +93,16 @@ interface ThreadRow {
   queued_count: number;
   pending_approvals: number;
   sandbox_id: string | null;
+  agent_runs: number;
+  agent_steps: number;
   input_tokens: number;
   cached_input_tokens: number;
   output_tokens: number;
+  sandbox_active_seconds: number;
+  own_machine_sandbox_seconds: number;
+  r2_storage_bytes: number;
+  r2_ops: number;
+  estimated_ai_usd: number;
   created_at_ms: number;
   updated_at_ms: number;
   resource_badges_joined?: string | null;
@@ -321,7 +346,10 @@ export const getProfile = defineQuery<Record<string, never>, UserProfile | null>
           row.inactivity_timeout_ms ?? DEFAULT_USER_PREFERENCES.inactivityTimeoutMs,
         maxConcurrentSandboxes:
           row.max_concurrent_sandboxes ?? DEFAULT_USER_PREFERENCES.maxConcurrentSandboxes,
-        monthlyBudgetUsd: row.monthly_budget_usd ?? DEFAULT_USER_PREFERENCES.monthlyBudgetUsd,
+        monthlyBudgetUsd: clampMonthlyBudgetUsd(
+          row.monthly_budget_usd ?? DEFAULT_USER_PREFERENCES.monthlyBudgetUsd,
+          MAX_MONTHLY_BUDGET_USD,
+        ),
         issueAutomationRepos: safeJsonParse<string[]>(row.issue_automation_repos_json, []),
         issueAutomationTrustedActors: safeJsonParse<string[]>(
           row.issue_automation_trusted_actors_json,
@@ -332,6 +360,38 @@ export const getProfile = defineQuery<Record<string, never>, UserProfile | null>
     };
   },
 });
+
+function threadUsageFromRow(row: ThreadRow): ThreadUsageMetrics {
+  const inputTokens = row.input_tokens ?? 0;
+  const cachedInputTokens = row.cached_input_tokens ?? 0;
+  const outputTokens = row.output_tokens ?? 0;
+  const sandboxActiveSeconds = row.sandbox_active_seconds ?? 0;
+  const ownMachineSandboxSeconds = row.own_machine_sandbox_seconds ?? 0;
+  const r2StorageBytes = row.r2_storage_bytes ?? 0;
+  const r2Ops = row.r2_ops ?? 0;
+  const breakdown = estimateThreadCostBreakdown({
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    model: row.model,
+    estimatedAiUsd: row.estimated_ai_usd ?? 0,
+    sandboxActiveSeconds,
+    r2StorageBytes,
+    r2Ops,
+  });
+  return {
+    agentRuns: row.agent_runs ?? 0,
+    agentSteps: row.agent_steps ?? 0,
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    sandboxActiveSeconds,
+    ownMachineSandboxSeconds,
+    r2StorageBytes,
+    r2Ops,
+    ...breakdown,
+  };
+}
 
 export interface ThreadsBySectionResult {
   readonly attention: ThreadSummary[];
@@ -418,6 +478,9 @@ export const getThreads = defineQuery<
         hasPendingApproval: row.has_pending_approval === 1,
         hasActiveAgent: row.has_active_agent === 1,
         snoozedUntilMs: row.snoozed_until_ms,
+        model: row.model,
+        sandboxId: row.sandbox_id,
+        usage: threadUsageFromRow(row),
       });
     }
 
@@ -627,6 +690,7 @@ export const getThreadSnapshot = defineQuery<
         cachedInputTokens: row.cached_input_tokens,
         outputTokens: row.output_tokens,
       },
+      usage: threadUsageFromRow(row),
     };
   },
 });
@@ -675,23 +739,254 @@ export const getMachines = defineQuery<Record<string, never>, MachineView[]>({
   },
 });
 
+export interface ThreadSandboxView {
+  readonly id: string;
+  readonly threadId: string;
+  readonly status: string;
+  readonly computeKind: "cloud" | "own_machine";
+  readonly cloudActiveSeconds: number;
+  readonly machineActiveSeconds: number;
+  readonly checkpointBytes: number;
+  readonly r2Ops: number;
+  readonly activeSinceMs: number | null;
+  readonly lastCheckpointAtMs: number | null;
+  readonly estimatedUsd: number;
+}
+
 /** Whether a thread has a logical sandbox yet (never allocates one). */
 export const getThreadSandbox = defineQuery<
   { threadId: string | null },
-  { id: string; status: string; lastCheckpointAtMs: number | null } | null
+  ThreadSandboxView | null
 >({
   name: "getThreadSandbox",
   tables: ["sandboxes"],
   run(sql, params) {
     if (!params.threadId) return null;
     const row = sql
-      .exec<{ id: string; status: string; last_checkpoint_at_ms: number | null }>(
-        "SELECT id, status, last_checkpoint_at_ms FROM sandboxes WHERE thread_id = ?",
-        params.threadId,
-      )
+      .exec<{
+        id: string;
+        thread_id: string;
+        status: string;
+        compute_kind: string;
+        cloud_active_seconds: number;
+        machine_active_seconds: number;
+        checkpoint_bytes: number;
+        r2_ops: number;
+        active_since_ms: number | null;
+        last_checkpoint_at_ms: number | null;
+      }>("SELECT * FROM sandboxes WHERE thread_id = ?", params.threadId)
       .toArray()[0];
-    return row
-      ? { id: row.id, status: row.status, lastCheckpointAtMs: row.last_checkpoint_at_ms }
-      : null;
+    if (!row) return null;
+    const cloudSec = row.cloud_active_seconds ?? 0;
+    const r2Bytes = row.checkpoint_bytes ?? 0;
+    const r2Ops = row.r2_ops ?? 0;
+    return {
+      id: row.id,
+      threadId: row.thread_id,
+      status: row.status,
+      computeKind: row.compute_kind === "own_machine" ? "own_machine" : "cloud",
+      cloudActiveSeconds: cloudSec,
+      machineActiveSeconds: row.machine_active_seconds ?? 0,
+      checkpointBytes: r2Bytes,
+      r2Ops,
+      activeSinceMs: row.active_since_ms,
+      lastCheckpointAtMs: row.last_checkpoint_at_ms,
+      estimatedUsd: roundUsd(estimateSandboxSecondsUsd(cloudSec) + estimateR2UsageUsd(r2Bytes, r2Ops, 0)),
+    };
+  },
+});
+
+export interface SandboxUsageView extends ThreadSandboxView {
+  readonly threadTitle: string;
+  readonly updatedAtMs: number;
+}
+
+/** All sandboxes with metered compute duration, R2 checkpoints, and estimated USD cost. */
+export const getAllSandboxes = defineQuery<Record<string, never>, SandboxUsageView[]>({
+  name: "getAllSandboxes",
+  tables: ["sandboxes", "threads"],
+  run(sql) {
+    return sql
+      .exec<{
+        id: string;
+        thread_id: string;
+        thread_title: string | null;
+        status: string;
+        compute_kind: string;
+        cloud_active_seconds: number;
+        machine_active_seconds: number;
+        checkpoint_bytes: number;
+        r2_ops: number;
+        active_since_ms: number | null;
+        last_checkpoint_at_ms: number | null;
+        updated_at_ms: number;
+      }>(
+        `SELECT s.*, t.title AS thread_title
+         FROM sandboxes s
+         LEFT JOIN threads t ON t.id = s.thread_id
+         ORDER BY s.updated_at_ms DESC`,
+      )
+      .toArray()
+      .map((row) => {
+        const cloudSec = row.cloud_active_seconds ?? 0;
+        const r2Bytes = row.checkpoint_bytes ?? 0;
+        const r2Ops = row.r2_ops ?? 0;
+        return {
+          id: row.id,
+          threadId: row.thread_id,
+          threadTitle: row.thread_title ?? "Thread",
+          status: row.status,
+          computeKind: row.compute_kind === "own_machine" ? "own_machine" : "cloud",
+          cloudActiveSeconds: cloudSec,
+          machineActiveSeconds: row.machine_active_seconds ?? 0,
+          checkpointBytes: r2Bytes,
+          r2Ops,
+          activeSinceMs: row.active_since_ms,
+          lastCheckpointAtMs: row.last_checkpoint_at_ms,
+          updatedAtMs: row.updated_at_ms,
+          estimatedUsd: roundUsd(
+            estimateSandboxSecondsUsd(cloudSec) + estimateR2UsageUsd(r2Bytes, r2Ops, 0),
+          ),
+        };
+      });
+  },
+});
+
+interface UsageSummaryRow {
+  period_key: string;
+  worker_requests: number;
+  do_requests: number;
+  do_duration_gb_sec: number;
+  do_sqlite_rows_written: number;
+  do_sqlite_rows_read: number;
+  sandbox_active_seconds: number;
+  sandbox_active_vcpu_seconds: number;
+  sandbox_memory_gib_seconds: number;
+  sandbox_disk_gb_seconds: number;
+  own_machine_sandbox_seconds: number;
+  r2_storage_bytes: number;
+  r2_class_a_ops: number;
+  r2_class_b_ops: number;
+  agent_runs: number;
+  agent_steps: number;
+  agent_input_tokens: number;
+  agent_cached_input_tokens: number;
+  agent_output_tokens: number;
+  by_model_json: string;
+  reserved_usd: number;
+  active_cloud_sandboxes: number;
+  active_own_machine_sandboxes: number;
+  max_monthly_budget_usd: number;
+  updated_at_ms: number;
+}
+
+export interface ClientUsageSummary {
+  readonly periodKey: string;
+  readonly counters: UsageCounters;
+  readonly cost: CostBreakdown;
+  readonly models: readonly ModelUsageCounters[];
+  readonly reservedUsd: number;
+  readonly committedUsd: number;
+  readonly remainingBudgetUsd: number;
+  readonly budgetUtilizationPct: number;
+  readonly budgetStatus: BudgetStatus;
+  readonly monthlyBudgetUsd: number;
+  readonly maxMonthlyBudgetUsd: number;
+  readonly activeCloudSandboxes: number;
+  readonly activeOwnMachineSandboxes: number;
+  readonly maxConcurrentSandboxes: number;
+  readonly inactivityTimeoutMs: number;
+  readonly limits: {
+    readonly maxStepsPerRun: number;
+    readonly maxTotalTokensPerRun: number;
+    readonly maxOutputTokensPerStep: number;
+  };
+  readonly updatedAtMs: number;
+}
+
+/** Reactive monthly Cloudflare & agent cost/usage summary replicated straight to the browser SQLite DB. */
+export const getUsageSummary = defineQuery<
+  { periodKey?: string },
+  ClientUsageSummary
+>({
+  name: "getUsageSummary",
+  tables: ["usage_summary", "user_profile"],
+  run(sql, params) {
+    const periodKey = params.periodKey ?? new Date().toISOString().slice(0, 7);
+    const row = sql
+      .exec<UsageSummaryRow>("SELECT * FROM usage_summary WHERE period_key = ?", periodKey)
+      .toArray()[0];
+    const profileRow = sql
+      .exec<{
+        monthly_budget_usd: number;
+        max_concurrent_sandboxes: number;
+        inactivity_timeout_ms: number;
+      }>("SELECT monthly_budget_usd, max_concurrent_sandboxes, inactivity_timeout_ms FROM user_profile LIMIT 1")
+      .toArray()[0];
+
+    const byModel = row
+      ? safeJsonParse<Record<string, ModelUsageCounters>>(row.by_model_json, {})
+      : {};
+    const counters: UsageCounters = row
+      ? {
+          periodKey: row.period_key,
+          workerRequests: row.worker_requests ?? 0,
+          doRequests: row.do_requests ?? 0,
+          doDurationGbSec: row.do_duration_gb_sec ?? 0,
+          doSqliteRowsWritten: row.do_sqlite_rows_written ?? 0,
+          doSqliteRowsRead: row.do_sqlite_rows_read ?? 0,
+          sandboxActiveSeconds: row.sandbox_active_seconds ?? 0,
+          sandboxActiveVCpuSeconds: row.sandbox_active_vcpu_seconds ?? 0,
+          sandboxMemoryGiBSeconds: row.sandbox_memory_gib_seconds ?? 0,
+          sandboxDiskGbSeconds: row.sandbox_disk_gb_seconds ?? 0,
+          ownMachineSandboxSeconds: row.own_machine_sandbox_seconds ?? 0,
+          r2StorageBytes: row.r2_storage_bytes ?? 0,
+          r2ClassAOps: row.r2_class_a_ops ?? 0,
+          r2ClassBOps: row.r2_class_b_ops ?? 0,
+          agentRuns: row.agent_runs ?? 0,
+          agentSteps: row.agent_steps ?? 0,
+          agentInputTokens: row.agent_input_tokens ?? 0,
+          agentCachedInputTokens: row.agent_cached_input_tokens ?? 0,
+          agentOutputTokens: row.agent_output_tokens ?? 0,
+          byModel,
+        }
+      : createEmptyUsageCounters(periodKey);
+
+    const cost = estimateMonthlyCost(counters, CONTAINER_PROFILES.basic, false);
+    const maxMonthlyBudgetUsd = row?.max_monthly_budget_usd ?? MAX_MONTHLY_BUDGET_USD;
+    const monthlyBudgetUsd = clampMonthlyBudgetUsd(
+      profileRow?.monthly_budget_usd ?? DEFAULT_USER_PREFERENCES.monthlyBudgetUsd,
+      maxMonthlyBudgetUsd,
+    );
+    const reservedUsd = roundUsd(row?.reserved_usd ?? 0);
+    const committedUsd = roundUsd(cost.totalVariableUsd + reservedUsd);
+    const budget = deriveBudgetStatus(committedUsd, monthlyBudgetUsd);
+    const models = Object.values(byModel).sort((a, b) => b.estimatedUsd - a.estimatedUsd);
+
+    return {
+      periodKey,
+      counters,
+      cost,
+      models,
+      reservedUsd,
+      committedUsd,
+      remainingBudgetUsd: budget.remainingUsd,
+      budgetUtilizationPct: budget.utilizationPct,
+      budgetStatus: budget.status,
+      monthlyBudgetUsd,
+      maxMonthlyBudgetUsd,
+      activeCloudSandboxes: row?.active_cloud_sandboxes ?? 0,
+      activeOwnMachineSandboxes: row?.active_own_machine_sandboxes ?? 0,
+      maxConcurrentSandboxes:
+        profileRow?.max_concurrent_sandboxes ?? DEFAULT_USER_PREFERENCES.maxConcurrentSandboxes,
+      inactivityTimeoutMs:
+        profileRow?.inactivity_timeout_ms ?? DEFAULT_USER_PREFERENCES.inactivityTimeoutMs,
+      limits: {
+        maxStepsPerRun: WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
+        maxTotalTokensPerRun: WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun,
+        maxOutputTokensPerStep: WORKERS_AI_RUN_LIMITS.maxOutputTokensPerStep,
+      },
+      updatedAtMs: row?.updated_at_ms ?? 0,
+    };
   },
 });

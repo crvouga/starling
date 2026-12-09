@@ -89,6 +89,15 @@ export const WORKERS_AI_EVALUATED_CANDIDATES: readonly WorkersAiModelSpec[] = [
   },
 ];
 
+/** Resolves published pricing and context capabilities for a Workers AI model id, defaulting to the primary spec. */
+export function resolveWorkersAiModelSpec(modelId?: string | null): WorkersAiModelSpec {
+  if (!modelId) return WORKERS_AI_DEFAULT_MODEL_SPEC;
+  return (
+    WORKERS_AI_EVALUATED_CANDIDATES.find((candidate) => candidate.id === modelId) ??
+    WORKERS_AI_DEFAULT_MODEL_SPEC
+  );
+}
+
 /**
  * Hard server-side execution and inference bounds enforced outside the agent loop.
  */

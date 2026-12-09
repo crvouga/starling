@@ -1,6 +1,6 @@
 import type { SqlStoragePort } from "../worker/storage.ts";
 
-export const SYNC_SCHEMA_VERSION = 3;
+export const SYNC_SCHEMA_VERSION = 4;
 
 export function resourceRowId(threadId: string, resourceId: string): string {
   return `${threadId}\x1f${resourceId}`;
@@ -33,6 +33,7 @@ export const USER_SOURCE_TABLES = [
   "deliverables",
   "sandboxes",
   "machines",
+  "usage_summary",
 ] as const;
 
 export const THREAD_SOURCE_TABLES = [
@@ -153,9 +154,16 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
       "queued_count",
       "pending_approvals",
       "sandbox_id",
+      "agent_runs",
+      "agent_steps",
       "input_tokens",
       "cached_input_tokens",
       "output_tokens",
+      "sandbox_active_seconds",
+      "own_machine_sandbox_seconds",
+      "r2_storage_bytes",
+      "r2_ops",
+      "estimated_ai_usd",
       "created_at_ms",
       "updated_at_ms",
     ],
@@ -274,7 +282,20 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
   },
   sandboxes: {
     pkColumn: "id",
-    columns: ["id", "thread_id", "status", "last_checkpoint_at_ms", "created_at_ms", "updated_at_ms"],
+    columns: [
+      "id",
+      "thread_id",
+      "status",
+      "compute_kind",
+      "cloud_active_seconds",
+      "machine_active_seconds",
+      "checkpoint_bytes",
+      "r2_ops",
+      "active_since_ms",
+      "last_checkpoint_at_ms",
+      "created_at_ms",
+      "updated_at_ms",
+    ],
   },
   machines: {
     pkColumn: "id",
@@ -288,6 +309,36 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
       "runtime_version",
       "created_at_ms",
       "last_verified_at_ms",
+    ],
+  },
+  usage_summary: {
+    pkColumn: "period_key",
+    columns: [
+      "period_key",
+      "worker_requests",
+      "do_requests",
+      "do_duration_gb_sec",
+      "do_sqlite_rows_written",
+      "do_sqlite_rows_read",
+      "sandbox_active_seconds",
+      "sandbox_active_vcpu_seconds",
+      "sandbox_memory_gib_seconds",
+      "sandbox_disk_gb_seconds",
+      "own_machine_sandbox_seconds",
+      "r2_storage_bytes",
+      "r2_class_a_ops",
+      "r2_class_b_ops",
+      "agent_runs",
+      "agent_steps",
+      "agent_input_tokens",
+      "agent_cached_input_tokens",
+      "agent_output_tokens",
+      "by_model_json",
+      "reserved_usd",
+      "active_cloud_sandboxes",
+      "active_own_machine_sandboxes",
+      "max_monthly_budget_usd",
+      "updated_at_ms",
     ],
   },
 };
@@ -308,7 +359,7 @@ const REPLICATED_DDL_ALL = `
     default_effort TEXT NOT NULL DEFAULT 'medium',
     inactivity_timeout_ms INTEGER NOT NULL DEFAULT 600000,
     max_concurrent_sandboxes INTEGER NOT NULL DEFAULT 2,
-    monthly_budget_usd REAL NOT NULL DEFAULT 25,
+    monthly_budget_usd REAL NOT NULL DEFAULT 10,
     issue_automation_repos_json TEXT NOT NULL DEFAULT '[]',
     issue_automation_trusted_actors_json TEXT NOT NULL DEFAULT '[]',
     compute_preference TEXT NOT NULL DEFAULT 'automatic',
@@ -344,9 +395,16 @@ const REPLICATED_DDL_ALL = `
     queued_count INTEGER NOT NULL DEFAULT 0,
     pending_approvals INTEGER NOT NULL DEFAULT 0,
     sandbox_id TEXT,
+    agent_runs INTEGER NOT NULL DEFAULT 0,
+    agent_steps INTEGER NOT NULL DEFAULT 0,
     input_tokens INTEGER NOT NULL DEFAULT 0,
     cached_input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
+    sandbox_active_seconds REAL NOT NULL DEFAULT 0,
+    own_machine_sandbox_seconds REAL NOT NULL DEFAULT 0,
+    r2_storage_bytes INTEGER NOT NULL DEFAULT 0,
+    r2_ops INTEGER NOT NULL DEFAULT 0,
+    estimated_ai_usd REAL NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
   );
@@ -462,6 +520,12 @@ const REPLICATED_DDL_ALL = `
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL,
     status TEXT NOT NULL,
+    compute_kind TEXT NOT NULL DEFAULT 'cloud',
+    cloud_active_seconds REAL NOT NULL DEFAULT 0,
+    machine_active_seconds REAL NOT NULL DEFAULT 0,
+    checkpoint_bytes INTEGER NOT NULL DEFAULT 0,
+    r2_ops INTEGER NOT NULL DEFAULT 0,
+    active_since_ms INTEGER,
     last_checkpoint_at_ms INTEGER,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
@@ -478,6 +542,34 @@ const REPLICATED_DDL_ALL = `
     runtime_version TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     last_verified_at_ms INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS usage_summary (
+    period_key TEXT PRIMARY KEY,
+    worker_requests INTEGER NOT NULL DEFAULT 0,
+    do_requests INTEGER NOT NULL DEFAULT 0,
+    do_duration_gb_sec REAL NOT NULL DEFAULT 0,
+    do_sqlite_rows_written INTEGER NOT NULL DEFAULT 0,
+    do_sqlite_rows_read INTEGER NOT NULL DEFAULT 0,
+    sandbox_active_seconds REAL NOT NULL DEFAULT 0,
+    sandbox_active_vcpu_seconds REAL NOT NULL DEFAULT 0,
+    sandbox_memory_gib_seconds REAL NOT NULL DEFAULT 0,
+    sandbox_disk_gb_seconds REAL NOT NULL DEFAULT 0,
+    own_machine_sandbox_seconds REAL NOT NULL DEFAULT 0,
+    r2_storage_bytes INTEGER NOT NULL DEFAULT 0,
+    r2_class_a_ops INTEGER NOT NULL DEFAULT 0,
+    r2_class_b_ops INTEGER NOT NULL DEFAULT 0,
+    agent_runs INTEGER NOT NULL DEFAULT 0,
+    agent_steps INTEGER NOT NULL DEFAULT 0,
+    agent_input_tokens INTEGER NOT NULL DEFAULT 0,
+    agent_cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    agent_output_tokens INTEGER NOT NULL DEFAULT 0,
+    by_model_json TEXT NOT NULL DEFAULT '{}',
+    reserved_usd REAL NOT NULL DEFAULT 0,
+    active_cloud_sandboxes INTEGER NOT NULL DEFAULT 0,
+    active_own_machine_sandboxes INTEGER NOT NULL DEFAULT 0,
+    max_monthly_budget_usd REAL NOT NULL DEFAULT 10,
+    updated_at_ms INTEGER NOT NULL
   );
 `;
 

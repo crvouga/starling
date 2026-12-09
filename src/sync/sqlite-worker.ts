@@ -4,6 +4,7 @@ import type { SqlCursor, SqlStoragePort } from "../worker/storage.ts";
 import { LocalReplicaEngine, type StreamDeltaOverlay } from "./client-engine.ts";
 import type { SyncMutationName } from "./mutations.ts";
 import {
+  getAllSandboxes,
   getMachines,
   getMessages,
   getProfile,
@@ -11,6 +12,7 @@ import {
   getThreadSandbox,
   getThreadSnapshot,
   getThreads,
+  getUsageSummary,
 } from "./queries.ts";
 import type { SyncPatch, SyncSnapshot, SyncSource } from "./schema.ts";
 
@@ -21,7 +23,9 @@ export type WorkerQueryName =
   | "getResources"
   | "getThreadSnapshot"
   | "getMachines"
-  | "getThreadSandbox";
+  | "getThreadSandbox"
+  | "getAllSandboxes"
+  | "getUsageSummary";
 
 const QUERY_MAP = {
   getProfile,
@@ -31,6 +35,8 @@ const QUERY_MAP = {
   getThreadSnapshot,
   getMachines,
   getThreadSandbox,
+  getAllSandboxes,
+  getUsageSummary,
 } as const;
 
 export type SqliteWorkerRequest =

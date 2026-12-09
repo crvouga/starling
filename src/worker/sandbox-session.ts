@@ -112,6 +112,15 @@ export class SandboxSession {
       const manifestKey = grant.checkpoint.manifestKey;
       const report = await port.restoreState({ userId: this.#d.userId, store: this.#d.objects }, manifestKey);
       this.#latestManifest = await this.#loadManifest(manifestKey);
+      await this.#d
+        .callUser({
+          kind: "report_infra_usage",
+          opId: `restore:${grant.sandboxId}:${grant.generation}`,
+          threadId: this.#d.threadId,
+          sandboxId: grant.sandboxId,
+          r2ClassBOps: (report.r2Reads ?? 1) + 1,
+        })
+        .catch(() => undefined);
       this.#d.onEvent?.({
         kind: "restored",
         detail: `Restored ${report.filesRestored} files${report.mockingbirdRestored ? " and emulator state" : ""}; restarted ${report.processesRestarted} process(es).`,
@@ -161,14 +170,25 @@ export class SandboxSession {
       this.#grant = { ...g, expiresAtMs: expires };
       return;
     }
-    if (res.status === "denied" && res.code === "PREFERENCE_CHANGED" && this.#port) {
-      // The user no longer allows this backend: save the workspace, give the compute back, move on.
+    if (
+      res.status === "denied" &&
+      (res.code === "PREFERENCE_CHANGED" || res.code === "MONTHLY_BUDGET_EXCEEDED") &&
+      this.#port
+    ) {
+      // The user no longer allows this backend (or budget is exhausted): save the workspace and give compute back.
       const port = this.#port;
       await this.#checkpointWith(port, g).catch(() => undefined);
       await port.destroy().catch(() => undefined);
       await this.#d
         .callUser({ kind: "release_lease", opId: `release:${g.sandboxId}:${g.generation}:moved`, sandboxId: g.sandboxId, generation: g.generation, reason: "completed" })
         .catch(() => undefined);
+      this.#port = null;
+      this.#grant = null;
+      this.#d.store.clearSandboxSession();
+      if (res.code === "MONTHLY_BUDGET_EXCEEDED") {
+        throw new ComputeDeniedError(res.code, res.message);
+      }
+      return;
     }
     // Fenced out (stale generation / lease no longer active): drop everything and re-acquire.
     this.#port = null;
@@ -269,9 +289,12 @@ export class SandboxSession {
 
   async #gc(pruneKeys: readonly string[], retainedKey: string): Promise<void> {
     if (pruneKeys.length === 0) return;
+    let reads = 0;
     const retained = await this.#loadManifest(retainedKey);
+    if (retained) reads += 1;
     const candidates: CheckpointManifest[] = [];
     for (const k of pruneKeys) {
+      reads += 1;
       const m = await this.#loadManifest(k).catch(() => null);
       if (m) candidates.push(m.manifest);
     }
@@ -279,13 +302,39 @@ export class SandboxSession {
     // Layers referenced by older-but-retained checkpoints are protected by walking the parent chain.
     let cursor = retained?.manifest.parentKey ?? null;
     for (let i = 0; cursor && i < 8; i++) {
+      reads += 1;
       const parent = await this.#loadManifest(cursor).catch(() => null);
       if (!parent) break;
       retainedManifests.push(parent.manifest);
       cursor = parent.manifest.parentKey;
     }
     const dead = unreferencedLayers(retainedManifests, candidates);
+    const deadSet = new Set(dead);
+    let deletedBytes = 0;
+    const seenDeleted = new Set<string>();
+    for (const c of candidates) {
+      for (const layer of c.layers) {
+        if (deadSet.has(layer.sha256) && !seenDeleted.has(layer.sha256)) {
+          seenDeleted.add(layer.sha256);
+          deletedBytes += layer.size;
+        }
+      }
+      if (c.mockingbird && deadSet.has(c.mockingbird.sha256) && !seenDeleted.has(c.mockingbird.sha256)) {
+        seenDeleted.add(c.mockingbird.sha256);
+        deletedBytes += c.mockingbird.size;
+      }
+    }
     await this.#d.objects.delete([...pruneKeys, ...dead.map((sha) => checkpointBlobKey(this.#d.userId, sha))]);
+    await this.#d
+      .callUser({
+        kind: "report_infra_usage",
+        opId: `gc:${this.sandboxId ?? "sbx"}:${retainedKey}`,
+        threadId: this.#d.threadId,
+        sandboxId: this.sandboxId ?? undefined,
+        r2ClassBOps: reads,
+        r2StorageBytesDelta: deletedBytes > 0 ? -deletedBytes : undefined,
+      })
+      .catch(() => undefined);
   }
 
   /**
