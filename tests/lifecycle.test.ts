@@ -21,6 +21,8 @@ import {
   deriveCheckResolution,
   deriveIssueResolution,
   derivePullRequestResolution,
+  deriveResourceSection,
+  groupResourcesBySection,
   isResourceStale,
   upsertResourceAssociation,
   type ResourceAssociation,
@@ -1374,6 +1376,62 @@ describe("Thread lifecycle derivation", () => {
         ),
         { numRuns: 1_000 },
       );
+    });
+  });
+
+  describe("Resource section derivation (Attention | Working | Settled)", () => {
+    it("maps every resource resolution deterministically to Attention, Working, or Settled", () => {
+      const cases: readonly { resolution: ResourceResolution; expected: "attention" | "working" | "settled" }[] = [
+        { resolution: "unresolved", expected: "attention" },
+        { resolution: "failed", expected: "attention" },
+        { resolution: "stale", expected: "attention" },
+        { resolution: "unknown", expected: "attention" },
+        { resolution: "in_progress", expected: "working" },
+        { resolution: "resolved", expected: "settled" },
+      ];
+
+      for (const { resolution, expected } of cases) {
+        const resource = makeResource({
+          id: `res:${resolution}`,
+          resolution,
+          lastSyncedAtMs: BASE_TIME,
+        });
+        expect(deriveResourceSection(resource, BASE_TIME)).toBe(expected);
+      }
+    });
+
+    it("promotes a stale blocking in_progress resource to Attention", () => {
+      const staleCheck = makeResource({
+        id: "github:check:acme/app@abc:ci",
+        type: "github_check",
+        resolution: "in_progress",
+        role: "blocking",
+        lastSyncedAtMs: BASE_TIME - 60 * 60 * 1_000,
+        staleAfterMs: 30 * 60 * 1_000,
+      });
+
+      expect(deriveResourceSection(staleCheck, BASE_TIME)).toBe("attention");
+    });
+
+    it("groups resources cleanly across Attention, Working, and Settled preserving order", () => {
+      const prAttention = makeResource({ id: "pr:1", resolution: "unresolved" });
+      const ciWorking = makeResource({ id: "ci:1", type: "github_check", resolution: "in_progress" });
+      const emulatorSettled = makeResource({
+        id: "emulator:1",
+        type: "mockingbird_fleet",
+        resolution: "resolved",
+        role: "informational",
+      });
+      const failedCi = makeResource({ id: "ci:2", type: "github_check", resolution: "failed" });
+
+      const grouped = groupResourcesBySection(
+        [prAttention, ciWorking, emulatorSettled, failedCi],
+        BASE_TIME,
+      );
+
+      expect(grouped.attention.map((r) => r.id)).toEqual(["pr:1", "ci:2"]);
+      expect(grouped.working.map((r) => r.id)).toEqual(["ci:1"]);
+      expect(grouped.settled.map((r) => r.id)).toEqual(["emulator:1"]);
     });
   });
 });

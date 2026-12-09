@@ -247,11 +247,60 @@ export function deriveCheckResolution(params: {
   }
 }
 
+export type ResourceSection = "attention" | "working" | "settled";
+
+export interface ResourcesBySection {
+  readonly attention: ResourceAssociation[];
+  readonly working: ResourceAssociation[];
+  readonly settled: ResourceAssociation[];
+}
+
 export function isResourceStale(resource: ResourceAssociation, nowMs: number): boolean {
   if (resource.role !== "blocking") return false;
   if (resource.resolution === "resolved") return false;
   if (resource.staleAfterMs === null) return false;
   return nowMs - resource.lastSyncedAtMs > resource.staleAfterMs;
+}
+
+/**
+ * Pure, deterministic lifecycle section derivation for a resource — mirrors
+ * Thread lifecycle sections (`Attention` | `Working` | `Settled`).
+ *
+ * - `attention`: failed, stale, unknown, or unresolved (needs human review/action)
+ * - `working`: ongoing autonomous execution or active check (`in_progress`)
+ * - `settled`: resolved, healthy, or static reference
+ */
+export function deriveResourceSection(
+  resource: ResourceAssociation,
+  nowMs: number = Date.now(),
+): ResourceSection {
+  if (isResourceStale(resource, nowMs)) return "attention";
+  switch (resource.resolution) {
+    case "failed":
+    case "stale":
+    case "unknown":
+    case "unresolved":
+      return "attention";
+    case "in_progress":
+      return "working";
+    case "resolved":
+      return "settled";
+  }
+}
+
+export function groupResourcesBySection(
+  resources: readonly ResourceAssociation[],
+  nowMs: number = Date.now(),
+): ResourcesBySection {
+  const grouped: ResourcesBySection = {
+    attention: [],
+    working: [],
+    settled: [],
+  };
+  for (const resource of resources) {
+    grouped[deriveResourceSection(resource, nowMs)].push(resource);
+  }
+  return grouped;
 }
 
 /**
