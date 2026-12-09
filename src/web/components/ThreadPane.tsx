@@ -1,31 +1,27 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
   Checkbox,
-  Chip,
   Dropdown,
   EmptyState,
   Modal,
-  Popover,
   Separator,
-  Spinner,
-  Tabs,
 } from "@heroui/react";
 import {
   AlertTriangle,
   ArrowUp,
+  Bot,
   CheckCheck,
-  ChevronDown,
   CircleDot,
   Clock,
+  FileText,
   FolderGit2,
   GitPullRequest,
   Globe,
   Layers,
   ListPlus,
   Loader2,
-  Paperclip,
   RotateCcw,
   Send,
   Server,
@@ -33,30 +29,22 @@ import {
   Terminal,
   Zap,
 } from "lucide-react";
-import type { SnoozeRuleInput } from "../../domain/lifecycle.ts";
+import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
+import {
+  findActiveMentionAtCursor,
+  parseMessageMentions,
+  type MentionKind,
+} from "../../domain/mentions.ts";
 import type { ResourceAssociation } from "../../domain/resources.ts";
-import type { MessageAttachment, ThreadSnapshot } from "../../domain/thread.ts";
-import type { ReasoningEffort } from "../../domain/types.ts";
+import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { CODEX_DEFAULT_MODELS } from "../../integrations/codex/client.ts";
-import type {
-  GitHubIssueSummary,
-  GitHubPullRequestSummary,
-  GitHubRepoSummary,
-} from "../../integrations/github/client.ts";
+import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { ApprovalPromptCard, MessageCard, ToolStepCard } from "#ui-kit";
-import { api } from "../api.ts";
 
 interface ThreadPaneProps {
   readonly thread: ThreadSnapshot | null;
   readonly draft: string;
   readonly onDraftChange: (value: string) => void;
-  readonly model: string;
-  readonly effort: ReasoningEffort;
-  readonly onModelChange: (model: string) => void;
-  readonly onEffortChange: (effort: ReasoningEffort) => void;
-  readonly attachments: readonly MessageAttachment[];
-  readonly onAddAttachment: (attachment: MessageAttachment) => void;
-  readonly onRemoveAttachment: (index: number) => void;
   readonly availableRepos: readonly GitHubRepoSummary[];
   readonly sending: boolean;
   readonly onSendMessage: (mode?: "send" | "queue" | "steer") => void;
@@ -71,7 +59,33 @@ interface ThreadPaneProps {
   readonly settleRequestSeq?: number;
 }
 
-const EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
+interface MentionSuggestion {
+  readonly token: string;
+  readonly kind: MentionKind;
+  readonly label: string;
+  readonly detail: string;
+}
+
+const STATIC_FILE_SUGGESTIONS: readonly string[] = [
+  "examples/commerce-demo/src/app.ts",
+  "examples/commerce-demo/mockingbird.json",
+  "package.json",
+  "README.md",
+];
+
+const STATIC_SERVICE_SUGGESTIONS: readonly string[] = [
+  "postgres",
+  "aws",
+  "stripe",
+  "resend",
+  "redis",
+];
+
+function normalizeSection(section: string): ThreadSection {
+  if (section === "ready" || section === "attention") return "attention";
+  if (section === "working" || section === "snoozed" || section === "settled") return section;
+  return "attention";
+}
 
 export function ThreadPane(props: ThreadPaneProps) {
   const { thread } = props;
@@ -79,12 +93,9 @@ export function ThreadPane(props: ThreadPaneProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [settleModalOpen, setSettleModalOpen] = useState(false);
   const [acknowledged, setAcknowledged] = useState<string[]>([]);
-
-  // Attach popover GitHub browser state
-  const [selectedRepoFullName, setSelectedRepoFullName] = useState<string>("");
-  const [repoIssues, setRepoIssues] = useState<GitHubIssueSummary[]>([]);
-  const [repoPulls, setRepoPulls] = useState<GitHubPullRequestSummary[]>([]);
-  const [loadingRepoItems, setLoadingRepoItems] = useState(false);
+  const [cursorPos, setCursorPos] = useState<number>(0);
+  const [mentionIndex, setMentionIndex] = useState<number>(0);
+  const [mentionDismissed, setMentionDismissed] = useState<boolean>(false);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -100,44 +111,88 @@ export function ThreadPane(props: ThreadPaneProps) {
     ta.style.height = `${clamped}px`;
   }, [props.draft]);
 
-  useEffect(() => {
-    if (!selectedRepoFullName && props.availableRepos.length > 0) {
-      setSelectedRepoFullName(props.availableRepos[0]!.fullName);
-    }
-  }, [props.availableRepos, selectedRepoFullName]);
-
-  useEffect(() => {
-    const repo = props.availableRepos.find((r) => r.fullName === selectedRepoFullName);
-    if (!repo) {
-      setRepoIssues([]);
-      setRepoPulls([]);
-      return;
-    }
-    let active = true;
-    setLoadingRepoItems(true);
-    Promise.all([
-      api.listGitHubIssues(repo.owner, repo.name).catch(() => ({ issues: [] })),
-      api.listGitHubPulls(repo.owner, repo.name).catch(() => ({ pulls: [] })),
-    ])
-      .then(([issuesRes, pullsRes]) => {
-        if (!active) return;
-        setRepoIssues(issuesRes.issues);
-        setRepoPulls(pullsRes.pulls);
-      })
-      .finally(() => {
-        if (active) setLoadingRepoItems(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [selectedRepoFullName, props.availableRepos]);
-
   const activeRun = thread?.runs.find(
     (r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval",
   );
   const unresolved = thread?.lifecycle.unresolvedObligations ?? [];
-  const activeModelLabel =
-    CODEX_DEFAULT_MODELS.find((m) => m.id === props.model)?.label ?? props.model;
+  const threadSection = thread ? normalizeSection(thread.lifecycle.section) : "attention";
+
+  const parsedMentions = useMemo(() => parseMessageMentions(props.draft), [props.draft]);
+
+  const activeMention = useMemo(() => {
+    if (mentionDismissed) return null;
+    return findActiveMentionAtCursor(props.draft, cursorPos);
+  }, [props.draft, cursorPos, mentionDismissed]);
+
+  const mentionSuggestions = useMemo<MentionSuggestion[]>(() => {
+    if (!activeMention) return [];
+    const all: MentionSuggestion[] = [
+      { token: "@agent:codex", kind: "agent", label: "@agent:codex", detail: "Default Codex agent" },
+      ...CODEX_DEFAULT_MODELS.map((m) => ({
+        token: `@agent:${m.id}`,
+        kind: "agent" as const,
+        label: `@agent:${m.id}`,
+        detail: m.label,
+      })),
+      { token: "@effort:low", kind: "effort", label: "@effort:low", detail: "Fast reasoning" },
+      { token: "@effort:medium", kind: "effort", label: "@effort:medium", detail: "Balanced reasoning" },
+      { token: "@effort:high", kind: "effort", label: "@effort:high", detail: "Deep reasoning" },
+      { token: "@effort:xhigh", kind: "effort", label: "@effort:xhigh", detail: "Maximum reasoning" },
+      ...props.availableRepos.map((repo) => ({
+        token: `@repo:${repo.fullName}`,
+        kind: "repo" as const,
+        label: `@repo:${repo.fullName}`,
+        detail: "GitHub repository",
+      })),
+      ...STATIC_FILE_SUGGESTIONS.map((filePath) => ({
+        token: `@file:${filePath}`,
+        kind: "file" as const,
+        label: `@file:${filePath}`,
+        detail: "File resource",
+      })),
+      ...STATIC_SERVICE_SUGGESTIONS.map((svc) => ({
+        token: `@service:${svc}`,
+        kind: "service" as const,
+        label: `@service:${svc}`,
+        detail: "Mockingbird service",
+      })),
+    ];
+
+    const q = activeMention.query;
+    if (!q) return all.slice(0, 8);
+    return all
+      .filter(
+        (item) =>
+          item.token.toLowerCase().includes(q) ||
+          item.detail.toLowerCase().includes(q) ||
+          item.kind.startsWith(q),
+      )
+      .slice(0, 8);
+  }, [activeMention, props.availableRepos]);
+
+  useEffect(() => {
+    setMentionIndex(0);
+  }, [activeMention?.query]);
+
+  const applyMentionSuggestion = (suggestion: MentionSuggestion) => {
+    if (!activeMention) return;
+    const before = props.draft.slice(0, activeMention.startIndex);
+    const after = props.draft.slice(activeMention.endIndex);
+    const needsSpace = after.length === 0 || !/^\s/.test(after);
+    const insertion = needsSpace ? `${suggestion.token} ` : suggestion.token;
+    const nextDraft = `${before}${insertion}${after}`;
+    const nextPos = before.length + insertion.length;
+    props.onDraftChange(nextDraft);
+    setCursorPos(nextPos);
+    setMentionDismissed(false);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  };
 
   const handleOpenSettle = () => {
     if (!thread) return;
@@ -162,11 +217,11 @@ export function ThreadPane(props: ThreadPaneProps) {
           <h1 className="truncate text-[13px] font-semibold tracking-tight text-foreground">
             {thread ? thread.title : "New thread"}
           </h1>
-          {thread && <LifecycleStatusPill section={thread.lifecycle.section} />}
+          {thread && <LifecycleStatusPill section={threadSection} />}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {thread && thread.lifecycle.section === "snoozed" && (
+          {thread && threadSection === "snoozed" && (
             <Button
               size="sm"
               variant="secondary"
@@ -178,7 +233,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             </Button>
           )}
 
-          {thread && thread.lifecycle.section !== "settled" && (
+          {thread && threadSection !== "settled" && (
             <Dropdown>
               <Dropdown.Trigger
                 aria-label="Snooze thread"
@@ -228,7 +283,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             </Dropdown>
           )}
 
-          {thread && thread.lifecycle.section === "settled" ? (
+          {thread && threadSection === "settled" ? (
             <Button
               size="sm"
               variant="secondary"
@@ -297,14 +352,27 @@ export function ThreadPane(props: ThreadPaneProps) {
                   Start a thread with a message
                 </p>
                 <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-muted">
-                  Describe the task. The agent discovers repositories, boots a sandbox and Mockingbird
-                  services when needed, tests changes in an isolated preview, and opens pull requests.
+                  Reference agents, effort, repos, or files inline with{" "}
+                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
+                    @agent:codex
+                  </code>{" "}
+                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
+                    @effort:high
+                  </code>{" "}
+                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
+                    @repo:
+                  </code>{" "}
+                  or{" "}
+                  <code className="rounded bg-default/70 px-1 py-0.5 font-mono text-[11px] text-foreground">
+                    @file:
+                  </code>
+                  .
                 </p>
                 <div className="mt-5 flex flex-wrap justify-center gap-2">
                   {[
-                    "Run the Lark Goods demo and verify checkout with Postgres, S3, Stripe, and email",
-                    "Review open PRs and check CI failures",
-                    "Fix checkout tax calculation and open a PR",
+                    "@agent:codex @effort:high Run the Lark Goods demo and verify checkout with Postgres, S3, Stripe, and email",
+                    "@agent:codex Review open PRs and check CI failures",
+                    "@agent:gpt-5.3-codex-spark @file:examples/commerce-demo/src/app.ts Fix checkout tax calculation and open a PR",
                   ].map((prompt) => (
                     <button
                       key={prompt}
@@ -447,39 +515,94 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </div>
 
-      {/* Floating Rounded Composer Container */}
+      {/* Ultra-Minimal Floating Composer (no agent selector, no effort picker, no file picker — use @mentions) */}
       <div className="shrink-0 bg-background px-4 pt-2 pb-[max(0.875rem,env(safe-area-inset-bottom))]">
-        <div className="mx-auto w-full max-w-3xl">
-          <div className="rounded-2xl border border-border bg-surface px-3.5 py-2.5 shadow-xs transition-colors focus-within:border-accent/50">
-            {props.attachments.length > 0 && (
-              <div className="mb-2 flex flex-wrap gap-1.5">
-                {props.attachments.map((att, idx) => (
-                  <Chip key={`${att.label}-${idx}`} size="sm" variant="soft">
-                    <span className="text-[11px]">{att.label}</span>
-                    <button
-                      type="button"
-                      className="ml-1 text-muted hover:text-foreground"
-                      aria-label={`Remove ${att.label}`}
-                      onClick={() => props.onRemoveAttachment(idx)}
-                    >
-                      ×
-                    </button>
-                  </Chip>
-                ))}
-              </div>
-            )}
+        <div className="relative mx-auto w-full max-w-3xl">
+          {/* Lightweight inline @mention autocomplete */}
+          {mentionSuggestions.length > 0 && (
+            <div
+              role="listbox"
+              aria-label="Resource mention suggestions"
+              className="absolute right-0 bottom-full left-0 z-30 mb-1.5 overflow-hidden rounded-xl border border-border bg-surface p-1 shadow-lg"
+            >
+              {mentionSuggestions.map((item, idx) => {
+                const selected = idx === mentionIndex;
+                return (
+                  <button
+                    key={item.token}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyMentionSuggestion(item);
+                    }}
+                    onMouseEnter={() => setMentionIndex(idx)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                      selected
+                        ? "bg-default/90 text-foreground"
+                        : "text-foreground/85 hover:bg-default/50"
+                    }`}
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <MentionKindIcon kind={item.kind} />
+                      <span className="truncate font-mono text-[11px] font-medium">
+                        {item.label}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-muted">{item.detail}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
+          <div className="rounded-2xl border border-border bg-surface px-3.5 py-2.5 shadow-xs transition-colors focus-within:border-accent/50">
             <textarea
               ref={textareaRef}
               aria-label="Message composer"
               placeholder={
                 activeRun
-                  ? "Steer the active run or queue a follow-up message…"
-                  : "Ask anything, describe a task, or attach GitHub context…"
+                  ? "Steer or queue — type @agent:codex, @effort:high, @file:, @repo:…"
+                  : "Message — type @agent:codex, @effort:high, @repo:, or @file:…"
               }
               value={props.draft}
-              onChange={(e) => props.onDraftChange(e.target.value)}
+              onChange={(e) => {
+                props.onDraftChange(e.target.value);
+                setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                setMentionDismissed(false);
+              }}
+              onSelect={(e) => {
+                setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+              }}
               onKeyDown={(e) => {
+                if (mentionSuggestions.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setMentionIndex((prev) => (prev + 1) % mentionSuggestions.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setMentionIndex(
+                      (prev) => (prev - 1 + mentionSuggestions.length) % mentionSuggestions.length,
+                    );
+                    return;
+                  }
+                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                    const picked = mentionSuggestions[mentionIndex];
+                    if (picked) {
+                      e.preventDefault();
+                      applyMentionSuggestion(picked);
+                      return;
+                    }
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setMentionDismissed(true);
+                    return;
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   if (props.draft.trim()) {
@@ -491,227 +614,24 @@ export function ThreadPane(props: ThreadPaneProps) {
               className="w-full resize-none border-0 bg-transparent p-0 text-sm leading-relaxed text-foreground placeholder:text-muted/80 outline-none focus:outline-none"
             />
 
-            {/* Integrated Single-Row Bottom Controls */}
+            {/* Minimal Bottom Row: Detected @resource pills (or subtle hint) + Send/Steer/Queue/Stop */}
             <div className="mt-2 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-0.5">
-                {/* Attach Context Popover (Repositories, Issues, PRs) */}
-                <Popover>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    isIconOnly
-                    aria-label="Attach resource"
-                    className="size-7 rounded-lg text-muted hover:text-foreground"
-                  >
-                    <Paperclip className="size-3.5" />
-                  </Button>
-                  <Popover.Content placement="top start" className="w-80 p-2.5">
-                    <Popover.Dialog className="space-y-2">
-                      {props.availableRepos.length === 0 ? (
-                        <div className="space-y-1 px-1 py-1">
-                          <p className="text-xs font-medium text-foreground">
-                            Attach GitHub context
-                          </p>
-                          <p className="text-[11px] leading-relaxed text-muted">
-                            Connect GitHub in Settings to browse repositories, issues, and pull
-                            requests, or reference any <code>owner/repo</code> directly in your
-                            message.
-                          </p>
-                        </div>
-                      ) : (
-                        <Tabs defaultSelectedKey="repos">
-                          <Tabs.ListContainer>
-                            <Tabs.List aria-label="Attach context tabs">
-                              <Tabs.Tab id="repos">
-                                Repositories
-                                <Tabs.Indicator />
-                              </Tabs.Tab>
-                              <Tabs.Tab id="issues">
-                                Issues
-                                <Tabs.Indicator />
-                              </Tabs.Tab>
-                              <Tabs.Tab id="prs">
-                                PRs
-                                <Tabs.Indicator />
-                              </Tabs.Tab>
-                            </Tabs.List>
-                          </Tabs.ListContainer>
-
-                          <Tabs.Panel id="repos" className="pt-2">
-                            <div className="max-h-48 overflow-y-auto space-y-0.5">
-                              {props.availableRepos.map((repo) => (
-                                <button
-                                  key={repo.fullName}
-                                  type="button"
-                                  onClick={() => {
-                                    setSelectedRepoFullName(repo.fullName);
-                                    props.onAddAttachment({
-                                      kind: "github_repo",
-                                      label: repo.fullName,
-                                      url: repo.htmlUrl,
-                                      resourceId: `github:repo:${repo.fullName.toLowerCase()}`,
-                                    });
-                                  }}
-                                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-default/60"
-                                >
-                                  <FolderGit2 className="size-3.5 shrink-0 text-muted" />
-                                  <span className="truncate">{repo.fullName}</span>
-                                </button>
-                              ))}
-                            </div>
-                          </Tabs.Panel>
-
-                          <Tabs.Panel id="issues" className="pt-2 space-y-1.5">
-                            {props.availableRepos.length > 1 && (
-                              <select
-                                aria-label="Select repository for issues"
-                                value={selectedRepoFullName}
-                                onChange={(e) => setSelectedRepoFullName(e.target.value)}
-                                className="w-full rounded-md border border-border bg-surface-secondary px-2 py-1 text-xs text-foreground outline-none"
-                              >
-                                {props.availableRepos.map((r) => (
-                                  <option key={r.fullName} value={r.fullName}>
-                                    {r.fullName}
-                                  </option>
-                                ))}
-                              </select>
-                            )}
-                            {loadingRepoItems ? (
-                              <div className="flex justify-center py-4">
-                                <Spinner size="sm" />
-                              </div>
-                            ) : repoIssues.length === 0 ? (
-                              <p className="px-2 py-2 text-xs text-muted">
-                                No open issues found in {selectedRepoFullName}.
-                              </p>
-                            ) : (
-                              <div className="max-h-44 overflow-y-auto space-y-0.5">
-                                {repoIssues.map((issue) => (
-                                  <button
-                                    key={issue.number}
-                                    type="button"
-                                    onClick={() =>
-                                      props.onAddAttachment({
-                                        kind: "github_issue",
-                                        label: `${selectedRepoFullName}#${issue.number}`,
-                                        url: issue.htmlUrl,
-                                        resourceId: `github:issue:${selectedRepoFullName.toLowerCase()}#${issue.number}`,
-                                      })
-                                    }
-                                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-default/60"
-                                  >
-                                    <CircleDot className="size-3.5 shrink-0 text-success" />
-                                    <span className="shrink-0 font-mono text-[11px] text-muted">
-                                      #{issue.number}
-                                    </span>
-                                    <span className="truncate">{issue.title}</span>
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </Tabs.Panel>
-
-                          <Tabs.Panel id="prs" className="pt-2 space-y-1.5">
-                            {props.availableRepos.length > 1 && (
-                              <select
-                                aria-label="Select repository for pull requests"
-                                value={selectedRepoFullName}
-                                onChange={(e) => setSelectedRepoFullName(e.target.value)}
-                                className="w-full rounded-md border border-border bg-surface-secondary px-2 py-1 text-xs text-foreground outline-none"
-                              >
-                                {props.availableRepos.map((r) => (
-                                  <option key={r.fullName} value={r.fullName}>
-                                    {r.fullName}
-                                  </option>
-                                ))}
-                              </select>
-                            )}
-                            {loadingRepoItems ? (
-                              <div className="flex justify-center py-4">
-                                <Spinner size="sm" />
-                              </div>
-                            ) : repoPulls.length === 0 ? (
-                              <p className="px-2 py-2 text-xs text-muted">
-                                No open pull requests in {selectedRepoFullName}.
-                              </p>
-                            ) : (
-                              <div className="max-h-44 overflow-y-auto space-y-0.5">
-                                {repoPulls.map((pr) => (
-                                  <button
-                                    key={pr.number}
-                                    type="button"
-                                    onClick={() =>
-                                      props.onAddAttachment({
-                                        kind: "github_pr",
-                                        label: `${selectedRepoFullName}#${pr.number}`,
-                                        url: pr.htmlUrl,
-                                        resourceId: `github:pr:${selectedRepoFullName.toLowerCase()}#${pr.number}`,
-                                      })
-                                    }
-                                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-default/60"
-                                  >
-                                    <GitPullRequest className="size-3.5 shrink-0 text-accent" />
-                                    <span className="shrink-0 font-mono text-[11px] text-muted">
-                                      #{pr.number}
-                                    </span>
-                                    <span className="truncate">{pr.title}</span>
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </Tabs.Panel>
-                        </Tabs>
-                      )}
-                    </Popover.Dialog>
-                  </Popover.Content>
-                </Popover>
-
-                {/* Model Selector */}
-                <Dropdown>
-                  <Dropdown.Trigger
-                    aria-label="Select model"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-medium text-muted transition-colors hover:bg-default/70 hover:text-foreground"
-                  >
-                    <span className="max-w-36 truncate">{activeModelLabel}</span>
-                    <ChevronDown className="size-3 shrink-0 opacity-70" />
-                  </Dropdown.Trigger>
-                  <Dropdown.Popover>
-                    <Dropdown.Menu
-                      aria-label="Model options"
-                      onAction={(key) => props.onModelChange(String(key))}
+              <div className="flex min-w-0 flex-wrap items-center gap-1">
+                {parsedMentions.mentions.length > 0 ? (
+                  parsedMentions.mentions.map((m, idx) => (
+                    <span
+                      key={`${m.raw}-${idx}`}
+                      className="inline-flex items-center gap-1 rounded-md bg-default/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground/90"
                     >
-                      {CODEX_DEFAULT_MODELS.map((m) => (
-                        <Dropdown.Item key={m.id} id={m.id}>
-                          {m.label}
-                        </Dropdown.Item>
-                      ))}
-                    </Dropdown.Menu>
-                  </Dropdown.Popover>
-                </Dropdown>
-
-                {/* Reasoning Effort Selector */}
-                <Dropdown>
-                  <Dropdown.Trigger
-                    aria-label="Select reasoning effort"
-                    className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-xs font-medium text-muted transition-colors hover:bg-default/70 hover:text-foreground"
-                  >
-                    <Zap className="size-3 shrink-0 text-muted" />
-                    <span className="capitalize">{props.effort}</span>
-                    <ChevronDown className="size-3 shrink-0 opacity-70" />
-                  </Dropdown.Trigger>
-                  <Dropdown.Popover>
-                    <Dropdown.Menu
-                      aria-label="Reasoning effort"
-                      onAction={(key) => props.onEffortChange(key as ReasoningEffort)}
-                    >
-                      {EFFORTS.map((e) => (
-                        <Dropdown.Item key={e} id={e}>
-                          Effort: {e}
-                        </Dropdown.Item>
-                      ))}
-                    </Dropdown.Menu>
-                  </Dropdown.Popover>
-                </Dropdown>
+                      <MentionKindIcon kind={m.kind} />
+                      <span>{m.raw}</span>
+                    </span>
+                  ))
+                ) : (
+                  <span className="truncate font-mono text-[10px] text-muted/75">
+                    @agent:codex · @effort:high · @repo: · @file:
+                  </span>
+                )}
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
@@ -830,10 +750,29 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 }
 
-function LifecycleStatusPill({ section }: { section: ThreadSnapshot["lifecycle"]["section"] }) {
-  const isReady = section === "ready";
+function MentionKindIcon({ kind }: { kind: MentionKind }) {
+  switch (kind) {
+    case "agent":
+      return <Bot className="size-3 shrink-0 text-accent" />;
+    case "effort":
+      return <Zap className="size-3 shrink-0 text-muted" />;
+    case "repo":
+      return <FolderGit2 className="size-3 shrink-0 text-muted" />;
+    case "pr":
+      return <GitPullRequest className="size-3 shrink-0 text-accent" />;
+    case "issue":
+      return <CircleDot className="size-3 shrink-0 text-success" />;
+    case "file":
+      return <FileText className="size-3 shrink-0 text-muted" />;
+    case "service":
+      return <Server className="size-3 shrink-0 text-success" />;
+  }
+}
+
+function LifecycleStatusPill({ section }: { section: ThreadSection }) {
+  const needsAttention = section === "attention";
   const label = {
-    ready: "Ready",
+    attention: "Attention",
     working: "Working",
     snoozed: "Snoozed",
     settled: "Settled",
@@ -842,15 +781,15 @@ function LifecycleStatusPill({ section }: { section: ThreadSnapshot["lifecycle"]
   return (
     <span
       className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-        isReady
-          ? "bg-warning-soft text-warning-soft-foreground"
+        needsAttention
+          ? "bg-accent-soft text-accent-soft-foreground"
           : "bg-default/60 text-muted"
       }`}
     >
       {section === "working" ? (
         <Loader2 className="size-2.5 animate-spin text-muted" />
       ) : (
-        <span className={`size-1.5 rounded-full ${isReady ? "bg-warning" : "bg-muted/70"}`} />
+        <span className={`size-1.5 rounded-full ${needsAttention ? "bg-accent" : "bg-muted/70"}`} />
       )}
       <span>{label}</span>
     </span>
@@ -870,8 +809,11 @@ export function ResourceTypeIcon({ type }: { type: ResourceAssociation["type"] }
     case "github_repo":
     case "github_branch":
       return <FolderGit2 className="size-3.5 text-muted" />;
-    case "sandbox":
     case "agent_session":
+      return <Bot className="size-3.5 text-accent" />;
+    case "artifact":
+      return <FileText className="size-3.5 text-muted" />;
+    case "sandbox":
       return <Terminal className="size-3.5 text-muted" />;
     default:
       return <Layers className="size-3.5 text-muted" />;

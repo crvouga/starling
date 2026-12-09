@@ -55,7 +55,7 @@ Starling intentionally avoids external databases (no D1, Redis, Postgres, or Pri
 - **`UserDO` (`src/worker/user-core.ts`)**:
   - Per-user profile, preferences, spend caps, and provider credentials (GitHub token, OpenAI API key, SIWC OAuth tokens).
   - Short-lived OAuth PKCE transactions (`saveOAuthTransaction` / `consumeOAuthTransaction`).
-  - Materialized `ThreadSummary` index grouped into `ready`, `working`, `snoozed`, `settled`, plus a resource-to-thread reverse index for instant webhook fan-out.
+  - Materialized `ThreadSummary` index grouped into `attention`, `working`, `snoozed`, `settled`, plus a resource-to-thread reverse index for instant webhook fan-out.
   - Durable webhook delivery deduplication (`recordWebhookDeliveryIfNew`) and active sandbox concurrency accounting.
 - **`ThreadDO` (`src/worker/thread-core.ts`)**:
   - Authoritative message log, idempotent command ledger (`commandId`), runs, timeline items, approvals, resource associations, and snooze / manual settlement state.

@@ -9,7 +9,7 @@
  *  3. Zero raw hex (#xxx) or rgb()/rgba()/hsl()/hsla() colors in `src/web/` outside `src/web/styles/theme.css`
  *  4. Zero competing DB/infra dependencies in `package.json` or `wrangler.jsonc`
  *  5. Zero fabricated Claude/Gemini/Grok coding-agent provider stubs in `src/`
- *  6. Canonical product vocabulary (sidebar sections Ready/Working/Snoozed/Settled + `docs/GLOSSARY.md`)
+ *  6. Canonical product vocabulary (sidebar sections Attention/Working/Snoozed/Settled + `docs/GLOSSARY.md`)
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -429,7 +429,7 @@ function checkCanonicalVocabulary(): CheckResult {
       "URL",
       "Preview",
       // Thread statuses
-      "Ready",
+      "Attention",
       "Working",
       "Snoozed",
       "Settled",
@@ -445,7 +445,7 @@ function checkCanonicalVocabulary(): CheckResult {
     }
   }
 
-  // 6b. Domain ThreadSection must be strictly ready | working | snoozed | settled.
+  // 6b. Domain ThreadSection must be strictly attention | working | snoozed | settled.
   const lifecyclePath = path.join(SRC_DIR, "domain", "lifecycle.ts");
   if (!existsSync(lifecyclePath)) {
     violations.push("src/domain/lifecycle.ts is missing");
@@ -456,7 +456,7 @@ function checkCanonicalVocabulary(): CheckResult {
       violations.push("src/domain/lifecycle.ts: missing exported ThreadSection union");
     } else {
       const members = Array.from(sectionMatch[1].matchAll(/["']([^"']+)["']/g)).map((m) => m[1]);
-      const expected = ["ready", "working", "snoozed", "settled"];
+      const expected = ["attention", "working", "snoozed", "settled"];
       if (
         members.length !== expected.length ||
         expected.some((item, idx) => members[idx] !== item)
@@ -468,7 +468,7 @@ function checkCanonicalVocabulary(): CheckResult {
     }
   }
 
-  // 6c. UI sidebar sections in ThreadsPane.tsx must be strictly Ready, Working, Snoozed, Settled.
+  // 6c. UI sidebar sections in ThreadsPane.tsx must be strictly Attention, Working, Snoozed, Settled.
   const threadsPanePath = path.join(SRC_DIR, "web", "components", "ThreadsPane.tsx");
   if (!existsSync(threadsPanePath)) {
     violations.push("src/web/components/ThreadsPane.tsx is missing");
@@ -481,7 +481,7 @@ function checkCanonicalVocabulary(): CheckResult {
       const labels = Array.from(sectionsBlock[1].matchAll(/label:\s*["']([^"']+)["']/g)).map(
         (m) => m[1],
       );
-      const expectedLabels = ["Ready", "Working", "Snoozed", "Settled"];
+      const expectedLabels = ["Attention", "Working", "Snoozed", "Settled"];
       if (
         labels.length !== expectedLabels.length ||
         expectedLabels.some((lbl, idx) => labels[idx] !== lbl)

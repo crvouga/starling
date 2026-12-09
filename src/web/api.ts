@@ -80,10 +80,21 @@ export const api = {
     requestJson<{ profile: UserProfile }>("/api/providers/openai", { method: "DELETE" }),
   getUsage: () => requestJson<UserUsageReport>("/api/usage"),
 
-  listThreads: (search?: string) =>
-    requestJson<ThreadListResponse>(
-      search ? `/api/threads?q=${encodeURIComponent(search)}` : "/api/threads",
-    ),
+  listThreads: async (search?: string): Promise<ThreadListResponse> => {
+    const raw = await requestJson<
+      Partial<ThreadListResponse> & { ready?: ThreadSummary[] }
+    >(search ? `/api/threads?q=${encodeURIComponent(search)}` : "/api/threads");
+    const attention = (raw.attention ?? raw.ready ?? []).map((t) =>
+      (t.section as string) === "ready" ? { ...t, section: "attention" as const } : t,
+    );
+    return {
+      attention,
+      working: raw.working ?? [],
+      snoozed: raw.snoozed ?? [],
+      settled: raw.settled ?? [],
+      total: raw.total ?? attention.length + (raw.working?.length ?? 0) + (raw.snoozed?.length ?? 0) + (raw.settled?.length ?? 0),
+    };
+  },
   createThread: (params: {
     title?: string;
     initialMessage?: string;

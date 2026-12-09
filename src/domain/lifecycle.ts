@@ -623,7 +623,7 @@ export function deriveThreadLifecycle(
     }
   }
 
-  // 11. Derive Ready vs Working strictly from obligations.
+  // 11. Derive Attention vs Working strictly from obligations.
   const reactivated =
     input.previousSection === "settled" || manualSettlementInvalidated;
 
@@ -715,7 +715,7 @@ export function deriveThreadLifecycle(
     };
   }
 
-  // Execution or CI failures with no active agent -> Ready.
+  // Execution or CI failures with no active agent -> Attention.
   if (
     (input.executionFailure !== null && !input.executionFailure.recovered) ||
     (latestRun !== null && latestRun.status === "failed")

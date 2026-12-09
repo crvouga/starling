@@ -353,7 +353,7 @@ describe("ChatGPT subscription exhaustion hard invariant (no silent paid API fal
       recoverable: true,
     });
 
-    expect(pausedSnap.lifecycle.section).toBe("ready");
+    expect(pausedSnap.lifecycle.section).toBe("attention");
     expect(pausedSnap.lifecycle.reasonCode).toBe("provider_failure");
     expect(pausedSnap.providerFailure?.kind).toBe("quota");
     expect(pausedSnap.providerFailure?.message).toMatch(/paid OpenAI API billing/i);

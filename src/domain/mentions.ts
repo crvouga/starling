@@ -47,6 +47,17 @@ const MENTION_REGEX =
   /(?:^|[\s(])@(agent|effort|repo|pr|issue|file|service):([A-Za-z0-9._/#-]+)/g;
 
 /**
+ * Strips typed `@kind:value` directives to derive clean, readable titles from messages
+ * without losing the original message text.
+ */
+export function stripMessageMentions(text: string): string {
+  return text
+    .replace(/(?:^|[\s(])@(?:agent|effort|repo|pr|issue|file|service):[A-Za-z0-9._/#-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
  * Pure deterministic parser for typed `@` resource references in chat messages:
  * - `@agent:codex`, `@agent:gpt-5.3-codex-spark`
  * - `@effort:low|medium|high|xhigh`

@@ -109,7 +109,7 @@ describe("Thread lifecycle derivation", () => {
         }),
       );
 
-      expect(decision.section).toBe("ready");
+      expect(decision.section).toBe("attention");
       expect(decision.reasonCode).toBe("resource_needs_review");
       expect(decision.canAutoSettle).toBe(false);
       expect(decision.blockingResourceCount).toBe(2);
@@ -195,7 +195,7 @@ describe("Thread lifecycle derivation", () => {
         }),
       );
 
-      expect(decision.section).toBe("ready");
+      expect(decision.section).toBe("attention");
       expect(decision.reasonCode).toBe("ci_failed");
       expect(decision.unresolvedObligations[0]?.attentionRequired).toBe(true);
     });
@@ -246,7 +246,7 @@ describe("Thread lifecycle derivation", () => {
           }),
         );
 
-        expect(decision.section).toBe("ready");
+        expect(decision.section).toBe("attention");
         expect(decision.reasonCode).toBe("ci_failed");
         expect(decision.canAutoSettle).toBe(false);
       }
@@ -366,7 +366,7 @@ describe("Thread lifecycle derivation", () => {
           hasCompletedWork: true,
         }),
       );
-      expect(withLatestFailed.section).toBe("ready");
+      expect(withLatestFailed.section).toBe("attention");
       expect(withLatestFailed.reasonCode).toBe("execution_failure");
       expect(withLatestFailed.reason).toBe("OOM");
     });
@@ -390,7 +390,7 @@ describe("Thread lifecycle derivation", () => {
         }),
       );
 
-      expect(decision.section).toBe("ready");
+      expect(decision.section).toBe("attention");
       expect(decision.reasonCode).toBe("approval_pending");
       expect(decision.inProgressCount).toBe(3); // agent_run + queued_message + check
     });
@@ -405,7 +405,7 @@ describe("Thread lifecycle derivation", () => {
         }),
       );
 
-      expect(decision.section).toBe("ready");
+      expect(decision.section).toBe("attention");
       expect(decision.reasonCode).toBe("approval_pending");
     });
 
@@ -416,7 +416,7 @@ describe("Thread lifecycle derivation", () => {
           pendingClarification: true,
         }),
       );
-      expect(decisionFromFlag.section).toBe("ready");
+      expect(decisionFromFlag.section).toBe("attention");
       expect(decisionFromFlag.reasonCode).toBe("clarification_needed");
 
       const decisionFromRun = deriveThreadLifecycle(
@@ -425,7 +425,7 @@ describe("Thread lifecycle derivation", () => {
           queuedMessagesCount: 1,
         }),
       );
-      expect(decisionFromRun.section).toBe("ready");
+      expect(decisionFromRun.section).toBe("attention");
       expect(decisionFromRun.reasonCode).toBe("clarification_needed");
     });
 
@@ -442,7 +442,7 @@ describe("Thread lifecycle derivation", () => {
           },
         }),
       );
-      expect(decision.section).toBe("ready");
+      expect(decision.section).toBe("attention");
       expect(decision.reasonCode).toBe("provider_failure");
     });
   });
@@ -491,7 +491,7 @@ describe("Thread lifecycle derivation", () => {
         }),
       );
 
-      expect(decision.section).toBe("ready");
+      expect(decision.section).toBe("attention");
       expect(decision.snoozeExpired).toBe(true);
       expect(decision.reasonCode).toBe("resource_needs_review");
     });
@@ -531,7 +531,7 @@ describe("Thread lifecycle derivation", () => {
           snooze: { ...snooze, matchedAtMs: BASE_TIME + 10_000 },
         }),
       );
-      expect(woke.section).toBe("ready");
+      expect(woke.section).toBe("attention");
       expect(woke.reasonCode).toBe("ci_failed");
       expect(woke.snoozeExpired).toBe(true);
     });
@@ -648,7 +648,7 @@ describe("Thread lifecycle derivation", () => {
         }),
       );
 
-      expect(decision.section).toBe("ready");
+      expect(decision.section).toBe("attention");
       expect(decision.reactivated).toBe(true);
       expect(decision.reasonCode).toBe("resource_needs_review");
       expect(decision.canAutoSettle).toBe(false);
@@ -679,7 +679,7 @@ describe("Thread lifecycle derivation", () => {
           ],
         }),
       );
-      expect(openDecision.section).toBe("ready");
+      expect(openDecision.section).toBe("attention");
       expect(openDecision.canAutoSettle).toBe(false);
 
       // Case 2: superseding PR has checks running -> Working
@@ -742,7 +742,7 @@ describe("Thread lifecycle derivation", () => {
           ],
         }),
       );
-      expect(twoCycle.section).toBe("ready");
+      expect(twoCycle.section).toBe("attention");
       expect(twoCycle.canAutoSettle).toBe(false);
 
       const selfCycle = deriveThreadLifecycle(
@@ -753,7 +753,7 @@ describe("Thread lifecycle derivation", () => {
           ],
         }),
       );
-      expect(selfCycle.section).toBe("ready");
+      expect(selfCycle.section).toBe("attention");
       expect(selfCycle.canAutoSettle).toBe(false);
     });
   });
@@ -846,7 +846,7 @@ describe("Thread lifecycle derivation", () => {
         }),
       );
 
-      expect(decision.section).toBe("ready");
+      expect(decision.section).toBe("attention");
       expect(decision.reasonCode).toBe("resource_unknown_or_stale");
       expect(decision.canAutoSettle).toBe(false);
     });
@@ -883,7 +883,7 @@ describe("Thread lifecycle derivation", () => {
           resources: [check],
         }),
       );
-      expect(stale.section).toBe("ready");
+      expect(stale.section).toBe("attention");
       expect(stale.reasonCode).toBe("resource_unknown_or_stale");
       expect(stale.canAutoSettle).toBe(false);
     });
@@ -943,7 +943,7 @@ describe("Thread lifecycle derivation", () => {
   describe("Threads without GitHub resources", () => {
     it("starts as Ready (new_thread) and settles cleanly once requested work completes", () => {
       const brandNew = deriveThreadLifecycle(makeInput());
-      expect(brandNew.section).toBe("ready");
+      expect(brandNew.section).toBe("attention");
       expect(brandNew.reasonCode).toBe("new_thread");
       expect(brandNew.canAutoSettle).toBe(false);
 
@@ -968,7 +968,7 @@ describe("Thread lifecycle derivation", () => {
           awaitingUserFeedback: true,
         }),
       );
-      expect(awaiting.section).toBe("ready");
+      expect(awaiting.section).toBe("attention");
       expect(awaiting.reasonCode).toBe("awaiting_user_feedback");
       expect(awaiting.unresolvedObligations).toHaveLength(1);
     });
@@ -1016,7 +1016,7 @@ describe("Thread lifecycle derivation", () => {
           },
         }),
       );
-      expect(unacked.section).toBe("ready");
+      expect(unacked.section).toBe("attention");
       expect(unacked.manualSettlementInvalidated).toBe(true);
       expect(unacked.reactivated).toBe(true);
 
@@ -1054,7 +1054,7 @@ describe("Thread lifecycle derivation", () => {
           manualSettlement: validSettlement,
         }),
       );
-      expect(reactivated.section).toBe("ready");
+      expect(reactivated.section).toBe("attention");
       expect(reactivated.reasonCode).toBe("ci_failed");
       expect(reactivated.manualSettlementInvalidated).toBe(true);
       expect(reactivated.reactivated).toBe(true);
@@ -1185,7 +1185,7 @@ describe("Thread lifecycle derivation", () => {
     );
 
     const sectionArb: fc.Arbitrary<ThreadSection | undefined> = fc.option(
-      fc.constantFrom("ready", "working", "snoozed", "settled"),
+      fc.constantFrom("attention", "working", "snoozed", "settled"),
       { nil: undefined },
     );
 
@@ -1323,7 +1323,7 @@ describe("Thread lifecycle derivation", () => {
           const hasProviderFailure = input.providerFailure !== null;
 
           if (hasWaitingApproval || hasClarification || hasProviderFailure) {
-            expect(decision.section).toBe("ready");
+            expect(decision.section).toBe("attention");
           }
         }),
         { numRuns: 1_000 },

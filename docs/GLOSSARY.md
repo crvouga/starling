@@ -14,8 +14,8 @@ Starling has exactly three primary panes (displayed as side-by-side columns on d
 
 | Pane | Canonical Name | Responsibility |
 | --- | --- | --- |
-| **Pane 1 (Left)** | **Threads** | Flat, four-section list of all user threads (`Ready`, `Working`, `Snoozed`, `Settled`), search, New Thread action, and Settings/Usage trigger. |
-| **Pane 2 (Center)** | **Thread** | Primary conversation timeline, inline resource chips, tool execution steps, approval cards, and message composer (`Send`, `Steer`, `Queue`, `Stop`). |
+| **Pane 1 (Left)** | **Threads** | Minimal, flat, four-section list of all user threads (`Attention` in blue on top; `Working`, `Snoozed`, `Settled` neutral & collapsed at the bottom) plus New Thread action. Search and actions live in the `⌘K` Command Palette (`is:thread`, `is:attention`, etc.). |
+| **Pane 2 (Center)** | **Thread** | Primary conversation timeline, inline resource chips, tool execution steps, approval cards, and a minimal `@`-mention composer (`@agent:codex`, `@effort:high`, `@repo:`, `@file:`, `@service:`) with `Send`, `Steer`, `Queue`, and `Stop`. |
 | **Pane 3 (Right, on-demand)** | **Resources** | Contextual inspector pane listing every **Resource** associated with the active thread and rendering its type-specific **Viewer**. |
 
 ---
@@ -56,15 +56,15 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 
 | Status | Meaning | Typical Triggers |
 | --- | --- | --- |
-| **Ready** | Human attention is needed now. | Pending approval, clarification request, provider/auth failure, execution or CI failure, failed/stale/unreviewed blocking resource, or completed work awaiting human feedback. |
+| **Attention** | Human attention is needed now (the only colored section in the sidebar — blue). | Pending approval, clarification request, provider/auth failure, execution or CI failure, failed/stale/unreviewed blocking resource, or completed work awaiting human feedback. |
 | **Working** | Autonomous work is actively progressing. | Active or queued agent **Run**, queued user commands, pending CI checks, auto-merge waiting on checks, or an in-progress deliverable. |
 | **Snoozed** | Temporarily deferred while unresolved obligations remain. | Snoozed until a scheduled timestamp (`until_time`) or until a specific event (`until_event`, e.g., CI finishes, PR reviewed/merged, resource reopened). Wakes automatically via `ThreadDO` alarm or webhook. |
-| **Settled** | All obligations are resolved or explicitly acknowledged. | Auto-settled when all blocking resources, deliverables, and runs are resolved; or manually settled after explicitly acknowledging each remaining obligation. Automatically reactivates to **Ready** if a blocking resource reopens or fails. |
+| **Settled** | All obligations are resolved or explicitly acknowledged. | Auto-settled when all blocking resources, deliverables, and runs are resolved; or manually settled after explicitly acknowledging each remaining obligation. Automatically reactivates to **Attention** if a blocking resource reopens or fails. |
 
 ---
 
 ## Vocabulary Drift Rules (Enforced by `npm run arch:check`)
 
-- Sidebar section labels must remain strictly **Ready**, **Working**, **Snoozed**, **Settled** — never "Inbox", "Active", "Archived", "Closed", "Todo", or "Done".
+- Sidebar section labels must remain strictly **Attention**, **Working**, **Snoozed**, **Settled** — never "Inbox", "Ready", "Active", "Archived", "Closed", "Todo", or "Done".
 - Informational **Associations** (`role: "informational"`) never block automatic settlement; only `blocking` associations do.
 - Cancelled or failed checks never silently count as resolved.

@@ -425,7 +425,7 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
     });
 
     const sections: readonly ThreadSection[] = [
-      "ready",
+      "attention",
       "working",
       "snoozed",
       "settled",
@@ -440,7 +440,7 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
         reasonCode:
           section === "working"
             ? "autonomous_operation_in_progress"
-            : section === "ready"
+            : section === "attention"
               ? "awaiting_user_feedback"
               : section === "snoozed"
                 ? "snoozed_until_time"
@@ -448,8 +448,8 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
         statusLabel:
           section === "working"
             ? "Waiting on CI"
-            : section === "ready"
-              ? "Ready for review"
+            : section === "attention"
+              ? "Needs attention"
               : section === "snoozed"
                 ? "Snoozed"
                 : "Merged",
@@ -457,7 +457,7 @@ async function runBenchmarks(): Promise<BenchmarkReport> {
         createdAtMs: clockNow - 60_000,
         blockingCount: section === "settled" ? 0 : 2,
         resourceBadges: [`PR #${i + 1}`, "CI", "Fleet"],
-        hasPendingApproval: section === "ready" && i % 8 === 0,
+        hasPendingApproval: section === "attention" && i % 8 === 0,
         hasActiveAgent: section === "working" && i % 4 === 0,
         snoozedUntilMs: section === "snoozed" ? clockNow + 3_600_000 : null,
       };

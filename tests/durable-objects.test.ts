@@ -183,7 +183,7 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
 
     const listed = userCore.listThreads();
     expect(listed.total).toBe(4);
-    expect(listed.ready.map((t) => t.id)).toEqual(["thr_ready"]);
+    expect(listed.attention.map((t) => t.id)).toEqual(["thr_ready"]);
     expect(listed.working.map((t) => t.id)).toEqual(["thr_working"]);
     expect(listed.snoozed.map((t) => t.id)).toEqual(["thr_snoozed"]);
     expect(listed.settled.map((t) => t.id)).toEqual(["thr_settled"]);
@@ -406,9 +406,9 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
       ["thr_c", threadC],
     ]);
 
-    expect(threadA.getSnapshot("gh:100").lifecycle.section).toBe("ready");
-    expect(threadB.getSnapshot("gh:100").lifecycle.section).toBe("ready");
-    expect(threadC.getSnapshot("gh:100").lifecycle.section).toBe("ready");
+    expect(threadA.getSnapshot("gh:100").lifecycle.section).toBe("attention");
+    expect(threadB.getSnapshot("gh:100").lifecycle.section).toBe("attention");
+    expect(threadC.getSnapshot("gh:100").lifecycle.section).toBe("attention");
 
     // Incoming PR merged webhook for acme/core#42
     clock.advance(10_000);
@@ -447,7 +447,7 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
       expect(res.snapshot.lifecycle.reasonCode).toBe("auto_settled");
     }
     // Unrelated thread C untouched
-    expect(threadC.getSnapshot("gh:100").lifecycle.section).toBe("ready");
+    expect(threadC.getSnapshot("gh:100").lifecycle.section).toBe("attention");
     expect(userCore.listThreads().settled.map((t) => t.id).sort()).toEqual(["thr_a", "thr_b"]);
 
     // 4. Exact replay of deliveryId is blocked by UserCore AND ThreadCore
@@ -710,9 +710,9 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
     // 3. Advance clock past staleAfterMs (T0 + 300s + 1ms) and fire DO alarm -> reconciles to Ready (stale)!
     clock.advance(240_001);
     const staleReconciled = thread.onAlarm("user_alarm");
-    expect(staleReconciled.lifecycle.section).toBe("ready");
+    expect(staleReconciled.lifecycle.section).toBe("attention");
     expect(staleReconciled.lifecycle.reasonCode).toBe("resource_unknown_or_stale");
-    expect(userCore.listThreads().ready.map((t) => t.id)).toEqual(["thr_alarm"]);
+    expect(userCore.listThreads().attention.map((t) => t.id)).toEqual(["thr_alarm"]);
     expect(broadcasts.some((b) => b.type === "lifecycle_changed")).toBe(true);
   });
 
@@ -785,7 +785,7 @@ describe("Durable Object SQLite cores (UserCore & ThreadCore on node:sqlite)", (
     const afterFail = thread.applyWebhookEffect("user_1", failEffect);
     expect(afterFail.changed).toBe(true);
     expect(afterFail.snapshot.snooze).toBeNull();
-    expect(afterFail.snapshot.lifecycle.section).toBe("ready");
+    expect(afterFail.snapshot.lifecycle.section).toBe("attention");
     expect(afterFail.snapshot.lifecycle.reasonCode).toBe("ci_failed");
   });
 });

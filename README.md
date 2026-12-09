@@ -40,10 +40,12 @@ Starling uses a single-vendor Cloudflare control plane with zero external databa
 
 Starling uses a strict 3-pane mental model (**Threads**, **Thread**, **Resources**) and four deterministically derived thread statuses:
 
-- **Ready** — Needs human attention (approval, clarification, failure, review, or stale resource).
+- **Attention** — Needs human attention (approval, clarification, failure, review, or stale resource; highlighted in blue).
 - **Working** — Autonomous work in progress (active agent run, queued commands, pending CI/auto-merge).
 - **Snoozed** — Deferred until a scheduled time or external event (CI finished, PR reviewed/merged).
 - **Settled** — All blocking obligations resolved (auto-settled) or explicitly acknowledged (manually settled); automatically reactivates if a resource reopens.
+
+Agents, reasoning effort, repositories, pull requests, issues, files, and Mockingbird services are all referenced uniformly as resources via inline `@` mentions in the minimal chat composer (`@agent:codex`, `@effort:high`, `@repo:owner/name`, `@file:path/to/file.ts`, `@service:postgres`).
 
 See [`docs/GLOSSARY.md`](docs/GLOSSARY.md) for the complete definitions of all core concepts (`Thread`, `Resource`, `Viewer`, `Association`, `Agent`, `Message`, `Run`, `Sandbox`, `Checkpoint`) and external resources (`Repository`, `Branch`, `Pull Request`, `Issue`, `Deployment`, `Service`, `File`, `URL`, `Preview`).
 

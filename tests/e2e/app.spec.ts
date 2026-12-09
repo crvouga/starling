@@ -16,22 +16,22 @@ test.describe("Starling Thread-First IDE (Full Mockingbird Localhost Emulator â€
     const composer = page.getByLabel("Message composer");
     await expect(composer).toBeVisible();
 
-    // Verify flat 4-section Threads sidebar: Ready expanded at top; Working, Snoozed & Settled collapsed at bottom
+    // Verify flat 4-section Threads sidebar: Attention (blue) expanded at top; Working, Snoozed & Settled neutral & collapsed at bottom
     if (isMobile) {
       await page.getByRole("button", { name: "Open threads" }).click();
     }
     const nav = page.getByRole("navigation", { name: "Thread sections" });
-    const readyRegion = nav.getByRole("region", { name: "Ready" });
+    const attentionRegion = nav.getByRole("region", { name: "Attention" });
     const workingRegion = nav.getByRole("region", { name: "Working" });
     const snoozedRegion = nav.getByRole("region", { name: "Snoozed" });
     const settledRegion = nav.getByRole("region", { name: "Settled" });
-    await expect(readyRegion).toBeVisible();
+    await expect(attentionRegion).toBeVisible();
     await expect(workingRegion).toBeVisible();
     await expect(snoozedRegion).toBeVisible();
     await expect(settledRegion).toBeVisible();
 
-    // Ready starts expanded; Working, Snoozed, and Settled start collapsed by default and expand cleanly on click
-    await expect(readyRegion.getByRole("button", { name: /Ready/i }).first()).toHaveAttribute(
+    // Attention starts expanded; Working, Snoozed, and Settled start collapsed by default and expand cleanly on click
+    await expect(attentionRegion.getByRole("button", { name: /Attention/i }).first()).toHaveAttribute(
       "aria-expanded",
       "true",
     );
@@ -83,24 +83,28 @@ test.describe("Starling Thread-First IDE (Full Mockingbird Localhost Emulator â€
       expect(keyLeftWidth).toBeLessThan(draggedLeftWidth);
     }
 
-    // Attach a real repository from the live Mockingbird GitHub emulator via the Attach popover
-    await page.getByRole("button", { name: "Attach resource" }).click();
-    const larkRepoBtn = page.getByRole("button", { name: "crvouga/lark-goods", exact: true });
-    await expect(larkRepoBtn).toBeVisible();
-    await larkRepoBtn.click();
-    await page.keyboard.press("Escape");
+    // Verify ultra-minimal composer: NO agent selector, NO effort picker, and NO attach/file picker
+    await expect(page.getByRole("button", { name: "Attach resource" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Select model" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Select reasoning effort" })).toHaveCount(0);
 
-    // Verify attached repo chip appears in composer
-    await expect(page.getByRole("button", { name: "Remove crvouga/lark-goods" })).toBeVisible();
+    // Reference agent, effort, repository, and file inline via typed @mentions (with autocomplete)
+    await composer.click();
+    await composer.fill("@agent:cod");
+    const mentionList = page.getByRole("listbox", { name: "Resource mention suggestions" });
+    await expect(mentionList).toBeVisible();
+    await mentionList.getByRole("option", { name: /@agent:codex/i }).first().click();
 
-    // Send a message exercising Mockingbird OpenAI streaming + 4-service Lark Goods checkout
     await composer.fill(
-      "Verify Lark Goods checkout across Postgres, S3, Stripe, and Resend",
+      "@agent:codex @effort:high @repo:crvouga/lark-goods @file:package.json Verify Lark Goods checkout across Postgres, S3, Stripe, and Resend",
     );
     await page.getByRole("button", { name: "Send", exact: true }).click();
 
-    // Wait for live WebSocket streamed assistant response & inline resource actions
+    // Wait for live WebSocket streamed assistant response & inline resource chips (Agent, Repo, File, Preview)
     await expect(page.getByText(/Verified live 4-service checkout/i).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: /Codex \(gpt-5\.3-codex\)/i }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: /crvouga\/lark-goods/i }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: /package\.json/i }).first()).toBeVisible();
     await expect(
       page.getByRole("button", { name: /Lark Goods Preview :3000/i }).first(),
     ).toBeVisible();
@@ -170,11 +174,11 @@ test.describe("Starling Thread-First IDE (Full Mockingbird Localhost Emulator â€
     await page.getByRole("button", { name: "Wake" }).click();
     await expect(page.getByRole("button", { name: "Wake" })).toBeHidden();
 
-    // Verify Command Palette (âŒ˜K) thread search with `is:thread ` from the global top bar
+    // Verify Command Palette (âŒ˜K) thread search with `is:attention ` from the global top bar
     await page.getByRole("button", { name: "Open command palette" }).click();
     const paletteInput = page.getByRole("textbox", { name: "Command palette search" });
     await expect(paletteInput).toBeVisible();
-    await paletteInput.fill("is:thread Lark Goods");
+    await paletteInput.fill("is:attention Lark Goods");
     const paletteResults = page.getByRole("listbox", { name: "Command palette results" });
     await expect(
       paletteResults.getByRole("option", { name: /Verify Lark Goods checkout/i }).first(),

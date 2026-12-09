@@ -13,6 +13,7 @@ import {
 import {
   buildResourcesFromMentions,
   parseMessageMentions,
+  stripMessageMentions,
 } from "../domain/mentions.ts";
 import {
   upsertResourceAssociation,
@@ -365,10 +366,11 @@ export class ThreadCore {
         }
       }
     }
-    // Derive a clean title from the first message if still untitled.
+    // Derive a clean title from the first message (stripping @kind:value resource directives).
+    const titleSource = stripMessageMentions(safeText) || safeText;
     const nextTitle =
-      meta.title === "New thread" && safeText.length > 0
-        ? safeText.split("\n")[0]!.slice(0, 72)
+      meta.title === "New thread" && titleSource.length > 0
+        ? titleSource.split("\n")[0]!.slice(0, 72)
         : meta.title;
 
     // Clear manual settlement, snooze, and clarification when user actively sends a message.
