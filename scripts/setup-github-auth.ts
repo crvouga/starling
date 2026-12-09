@@ -58,9 +58,7 @@ function run(
 }
 
 /**
- * Environment for every Clerk CLI call. On Linux with a locked keyring the CLI would hang
- * on an unlock dialog that may be on a screen nobody can see (e.g. a remote box), so we hide
- * the D-Bus session from it: the keyring call fails fast and the CLI uses its credentials file.
+ * Environment for every Clerk CLI call (see `prepareKeyring` for why it may be altered).
  */
 let clerkEnv: NodeJS.ProcessEnv = process.env;
 
@@ -129,9 +127,7 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-/** Detects a locked GNOME keyring and, if so, keeps the Clerk CLI away from it. */
-function avoidLockedKeyring(): void {
-  if (process.platform !== "linux") return;
+function keyringLocked(): boolean {
   const res = run([
     "gdbus",
     "call",
@@ -145,17 +141,34 @@ function avoidLockedKeyring(): void {
     "org.freedesktop.Secret.Collection",
     "Locked",
   ]);
-  if (res.ok && res.stdout.includes("true")) {
-    const { DBUS_SESSION_BUS_ADDRESS: _omit, ...rest } = process.env;
-    clerkEnv = rest;
-    console.log(
-      c.dim("  Login keyring is locked: Clerk CLI will store its token in its own config file instead."),
-    );
-  }
+  return res.ok && res.stdout.includes("true");
 }
 
-function ensureLoggedIn(): void {
-  avoidLockedKeyring();
+/**
+ * The Clerk CLI saves its token in the OS keyring. A locked GNOME keyring makes it block
+ * forever on an unlock dialog that appears on the machine's own screen (invisible over SSH /
+ * remote sessions). So: unlock it right here with the login password (never stored or echoed),
+ * and if that is skipped or fails, point the CLI at a dead D-Bus address so the keyring call
+ * fails immediately and the CLI uses its credentials file instead of hanging.
+ */
+async function prepareKeyring(): Promise<void> {
+  if (process.platform !== "linux" || !keyringLocked()) return;
+  console.log(c.dim("  Your login keyring is locked; the Clerk CLI would hang waiting to unlock it."));
+  const password = await askHidden("  Linux login password to unlock it (Enter to skip):");
+  if (password) {
+    run(["gnome-keyring-daemon", "--unlock"], { input: `${password}\n` });
+    if (!keyringLocked()) {
+      console.log(c.green("✓ Keyring unlocked"));
+      return;
+    }
+    console.log(c.red("! Could not unlock the keyring (wrong password?)."));
+  }
+  clerkEnv = { ...process.env, DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent/starling-no-keyring" };
+  console.log(c.dim("  Continuing without the keyring: the Clerk token will go in ~/.config/clerk."));
+}
+
+async function ensureLoggedIn(): Promise<void> {
+  await prepareKeyring();
   const whoami = clerk(["whoami"]);
   if (whoami.ok) {
     console.log(c.green("✓ Clerk CLI signed in"));
@@ -164,7 +177,7 @@ function ensureLoggedIn(): void {
     const login = clerk(["auth", "login", "-y"], { inherit: true, timeoutMs: 5 * 60_000 });
     if (!login.ok) {
       fail(
-        "Clerk sign-in failed or timed out. If it stalled after the browser step, your keyring is the likely cause: run `gnome-keyring-daemon --unlock` in this terminal, then re-run.",
+        "Clerk sign-in failed or timed out. If it stalled after the browser step, the keyring is the likely cause: re-run and enter your login password when asked.",
       );
     }
   }
@@ -254,7 +267,7 @@ async function main(): Promise<void> {
   console.log(c.bold("Starling · GitHub sign-in setup (Clerk production)"));
 
   step(1, "Sign in to the CLIs");
-  ensureLoggedIn();
+  await ensureLoggedIn();
 
   step(2, "Read production Clerk keys");
   const keys = pullProdKeys();
