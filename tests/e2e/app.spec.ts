@@ -130,11 +130,42 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
       expect(workBox.y).toBeLessThan(snoozeBox.y);
       expect(snoozeBox.y).toBeLessThan(settleBox.y);
 
-      // Right Resources sidebar: open by default on desktop with destination-first external links
+      // Right Resources sidebar: symmetric 3 sections (Attention expanded at top; Working & Settled neutral & collapsed at bottom)
+      const resNav = resourcesAside.getByRole("navigation", { name: "Resource sections" });
+      const resAttentionToggle = resNav
+        .getByRole("region", { name: "Attention" })
+        .getByRole("button", { name: /Attention/i })
+        .first();
+      const resWorkingToggle = resNav
+        .getByRole("region", { name: "Working" })
+        .getByRole("button", { name: /Working/i })
+        .first();
+      const resSettledToggle = resNav
+        .getByRole("region", { name: "Settled" })
+        .getByRole("button", { name: /Settled/i })
+        .first();
+
+      await expect(resAttentionToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(resWorkingToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(resSettledToggle).toHaveAttribute("aria-expanded", "false");
+
+      const resAttnBox = (await resAttentionToggle.boundingBox())!;
+      const resWorkBox = (await resWorkingToggle.boundingBox())!;
+      const resSettleBox = (await resSettledToggle.boundingBox())!;
+      expect(resAttnBox.y).toBeLessThan(resWorkBox.y);
+      expect(resWorkBox.y).toBeLessThan(resSettleBox.y);
+
+      // Blocking PR needing review lives in Attention (expanded by default)
+      await expect(
+        resNav.getByRole("region", { name: "Attention" }).getByText("crvouga/lark-goods#1"),
+      ).toBeVisible();
+
+      // Expand Settled section to verify destination-first external links & Emulator wording
+      await resSettledToggle.click();
+      await expect(resSettledToggle).toHaveAttribute("aria-expanded", "true");
       await expect(resourcesAside.getByText("Emulator (4 services)")).toBeVisible();
       await expect(resourcesAside).not.toContainText(/Mockingbird/i);
       await expect(resourcesAside.getByText("Lark Goods Preview :3000")).toBeVisible();
-      await expect(resourcesAside.getByText("crvouga/lark-goods#1")).toBeVisible();
 
       // Every resource row opens in a new browser tab (<a target="_blank">) — ZERO iframes!
       const resourceRows = resourcesAside.locator('ul[aria-label="Associated resources"] > li');
@@ -195,7 +226,21 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
       expect(mobileResourcesBox.x).toBeGreaterThanOrEqual(40);
       expect(Math.abs(mobileResourcesBox.x + mobileResourcesBox.width - 390)).toBeLessThanOrEqual(4);
 
-      // Verify destination-first resource links & zero Mockingbird / zero iframes on mobile
+      // Verify symmetric 3 sections (Attention expanded, Working/Settled collapsed) & destination-first links on mobile
+      const mobileResNav = resourcesAside.getByRole("navigation", { name: "Resource sections" });
+      await expect(
+        mobileResNav.getByRole("region", { name: "Attention" }).getByRole("button", { name: /Attention/i }).first(),
+      ).toHaveAttribute("aria-expanded", "true");
+      await expect(
+        mobileResNav.getByRole("region", { name: "Working" }).getByRole("button", { name: /Working/i }).first(),
+      ).toHaveAttribute("aria-expanded", "false");
+      const mobileResSettledToggle = mobileResNav
+        .getByRole("region", { name: "Settled" })
+        .getByRole("button", { name: /Settled/i })
+        .first();
+      await expect(mobileResSettledToggle).toHaveAttribute("aria-expanded", "false");
+      await mobileResSettledToggle.click();
+
       await expect(resourcesAside).not.toContainText(/Mockingbird/i);
       await expect(resourcesAside.getByText("Emulator (4 services)")).toBeVisible();
       await expect(resourcesAside.getByText("Lark Goods Preview :3000")).toBeVisible();
