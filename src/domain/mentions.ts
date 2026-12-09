@@ -49,7 +49,7 @@ const VALID_EFFORTS = new Set<ReasoningEffort>(["low", "medium", "high", "xhigh"
 
 const WORKERS_AI_MODEL_ALIASES: Record<string, string> = {
   default: DEFAULT_WORKERS_AI_MODEL,
-  "deepseek-v4-flash": "@cf/deepseek-ai/deepseek-v4-flash-0731",
+  "deepseek-v4-flash": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
   "glm-5.3-flash": "@cf/zai-org/glm-5.3-flash",
   "kimi-k2.7-code": "@cf/moonshotai/kimi-k2.7-code",
   "gpt-oss-120b": "@cf/openai/gpt-oss-120b",

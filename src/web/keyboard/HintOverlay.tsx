@@ -156,9 +156,9 @@ export function HintOverlay() {
         <span
           key={hint.key}
           style={{ left: hint.left, top: hint.top, transform: hint.transform }}
-          className="absolute rounded-md border border-accent/60 bg-foreground px-1 py-0.5 shadow-lg"
+          className="absolute rounded-md border border-border bg-surface px-1 py-0.5 shadow-lg"
         >
-          <Keycaps keys={hint.caps} className="[&_kbd]:border-background/30 [&_kbd]:bg-transparent [&_kbd]:text-background [&>span]:text-background/70" />
+          <Keycaps keys={hint.caps} className="[&_kbd]:text-foreground" />
         </span>
       ))}
     </div>,

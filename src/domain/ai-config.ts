@@ -4,7 +4,7 @@ import type { ReasoningEffort } from "./types.ts";
  * Single centrally configurable Cloudflare Workers AI model for Starling.
  * Upgradeable in one line here or via `WORKERS_AI_MODEL` in `wrangler.jsonc`.
  */
-export const DEFAULT_WORKERS_AI_MODEL = "@cf/deepseek-ai/deepseek-v4-flash-0731" as const;
+export const DEFAULT_WORKERS_AI_MODEL = "@cf/deepseek-ai/deepseek-v4.1-flash-1017" as const;
 
 export interface WorkersAiModelSpec {
   readonly id: string;
@@ -21,7 +21,7 @@ export interface WorkersAiModelSpec {
 
 export const WORKERS_AI_DEFAULT_MODEL_SPEC: WorkersAiModelSpec = {
   id: DEFAULT_WORKERS_AI_MODEL,
-  displayName: "DeepSeek V4 Flash (Workers AI)",
+  displayName: "DeepSeek V4.1 Flash (Workers AI)",
   contextWindowTokens: 1_048_576,
   inputUsdPerMillion: 0.3,
   cachedInputUsdPerMillion: 0.006,
@@ -49,7 +49,7 @@ export const WORKERS_AI_EVALUATED_CANDIDATES: readonly WorkersAiModelSpec[] = [
     supportsToolCalling: true,
     supportsPrefixCaching: true,
     supportsStructuredOutputs: true,
-    notes: "Strong agentic coding and tool calling, ~4x higher token cost than DeepSeek V4 Flash.",
+    notes: "Strong agentic coding and tool calling, ~4x higher token cost than DeepSeek V4.1 Flash.",
   },
   {
     id: "@cf/moonshotai/kimi-k2.7-code",
