@@ -42,14 +42,18 @@ Typed `@` prefixes in the composer fall into two distinct categories ([`src/doma
 
 ## Core Concepts
 
-- **Thread**: The top-level durable unit of work persisted in the user's authoritative `UserDO` SQLite database and replicated to the browser's local SQLite WASM replica. Holds the conversation timeline, queued commands, agent runs, pending approvals, resource associations, snooze rules, and deterministic lifecycle state.
+- **Thread**: The top-level durable unit of work. Its relational record (title, hierarchy, status, snooze rule, resource associations) lives in the user's authoritative `UserDO`; its conversation (messages, timeline/tool calls, runs, approvals, queued commands) lives in its own `ThreadDO`. Both are replicated on demand into the browser's single local SQLite WASM replica, each with an independent revision.
 - **Resource**: Any stateful external or runtime entity relevant to a thread's work (e.g., a GitHub Repository, Pull Request, Preview, Emulator fleet, Sandbox, File, or URL). Identified by a canonical ID (`canonicalResourceId`) and opened in a browser tab via `resolveResourceDestinationUrl`.
 - **Association**: The typed link (`ResourceAssociation`) connecting a **Thread** and a **Resource**. Tracks current state, resolution (`unresolved`, `in_progress`, `resolved`, `failed`, `unknown`, `stale`), role (`blocking` vs `informational`), source (`user`, `agent_tool`, `webhook`, `system`), monotonic `version`, and webhook `lastDeliveryId`.
-- **Agent**: Starling's built-in coding assistant powered exclusively by **Cloudflare Workers AI** (default `@cf/deepseek-ai/deepseek-v4-flash-0731`). Runs in the privileged Worker/`UserDO` control plane—never inside untrusted sandboxes—and invokes Zod-validated, tenant-authorized primitives across execution, threads, resources, GitHub, and emulators.
+- **Agent**: Starling's built-in coding assistant powered exclusively by **Cloudflare Workers AI** (default `@cf/deepseek-ai/deepseek-v4-flash-0731`). Runs in the privileged `ThreadDO`—never inside untrusted sandboxes and never in the `UserDO`—and invokes Zod-validated, tenant-authorized tools across execution, threads, resources, GitHub, and emulators.
 - **Message**: A human, assistant, or system entry in a thread's conversation timeline (`ThreadMessage`), optionally carrying attachments and inline resource links. Submissions are idempotent via `mutationId` / `commandId`.
 - **Run**: A single execution turn initiated by the **Agent** (`AgentRunSummary`), transitioning through `queued`, `running`, `waiting_approval`, `waiting_input`, `completed`, `failed`, or `cancelled`.
-- **Sandbox**: A disposable, per-thread Cloudflare Container managed by `SandboxDO` (`uninitialized` -> `restoring` -> `ready` -> `running` -> `checkpointing` -> `sleeping` / `failed`). Runs repository code, background processes, and Mockingbird emulators, sleeping cleanly to $0/hr compute when idle.
-- **Checkpoint**: A verified, tenant-scoped durable snapshot persisted to Cloudflare R2 (`CheckpointManifest`) via the strict 8-step checkpoint-before-sleep protocol (git bundle, uncommitted patch, directory backup, non-secret session metadata, Emulator archive, startup config, SHA-256 verification).
+- **Sandbox**: The logical, per-thread execution environment (`sbx-…`). It is created lazily the first time a thread needs execution (a thread that only reasons never has one), and its identity is independent of any machine, container or IP. It appears in threads, resources and preview URLs; the physical environment behind it changes over time.
+- **Compute backend**: Where a sandbox physically runs. Exactly two exist: managed **Cloudflare** Sandboxes, or the user's own **OpenSandbox** machine reached through a Cloudflare Tunnel. Agents cannot tell them apart.
+- **Machine**: A user-owned computer registered under Settings -> Compute with a generated Docker Compose command. Statuses: `pending`, `online`, `offline`, `revoked`.
+- **Lease**: The User DO's grant of one physical environment to one logical sandbox. Exactly one valid lease exists per sandbox; it carries a fencing **generation** and expires unless renewed. An expired lease is not proof that compute stopped.
+- **Compute preference**: `automatic`, `cloud_only`, or `own_machines_only`.
+- **Checkpoint**: A portable, versioned, provider-independent snapshot in R2 (a JSON manifest plus content-addressed layers): repository (including uncommitted changes), workspace files, Mockingbird state and startup configuration. It excludes OS files, image contents, reconstructible dependencies, caches, temp files and process memory, and it is what lets a sandbox move between any two backends.
 - **Emulator**: A local, hermetic emulation of an external infrastructure dependency—powered by **Mockingbird** (Postgres, Redis, AWS, Stripe, Resend)—that exposes stable URLs for development, previews, and deterministic automated tests without touching production services.
 
 ---
@@ -66,7 +70,7 @@ Resources associated with a thread fall into the following canonical categories:
 - **Emulator**: An emulated dependency fleet (`mockingbird_fleet`) exposing stable URLs for services such as Postgres, Redis, AWS S3/SQS/STS, Stripe, or Resend, with reset, virtual clock, fault injection, and archive export/import controls.
 - **File**: A workspace file or captured build/test artifact (`artifact`), addressable on a standalone browser-tab route.
 - **URL**: An external web reference (`url`) attached directly via `@url:https://...` or linked from an external resource.
-- **Preview**: A live HTTP preview of an application port running inside a **Sandbox** (`preview`), served exclusively on an isolated origin (`<sandboxId>-<port>.preview.starling.codes`) and opened in a separate browser tab with a short-lived signed preview ticket.
+- **Preview**: A live HTTP (and WebSocket) preview of an application port running inside a **Sandbox** (`preview`), served on an isolated origin (`<sandboxId>-<port>.preview.starling.codes`) that names the logical sandbox, so the URL stays the same when the sandbox moves between machines. Opened in a separate browser tab with a short-lived signed preview ticket.
 
 ---
 
@@ -78,7 +82,7 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 | --- | --- | --- |
 | **Attention** | Human attention is needed now (the only colored section in the sidebar — blue). | Pending approval, clarification request, provider/quota/auth failure, execution or CI failure, failed/stale/unreviewed blocking resource, or completed work awaiting human feedback. |
 | **Working** | Autonomous work is actively progressing. | Active or queued agent **Run**, queued user commands, pending CI checks, auto-merge waiting on checks, or an in-progress deliverable. |
-| **Snoozed** | Temporarily deferred while unresolved obligations remain. | Snoozed until a scheduled timestamp (`until_time`) or until a specific event (`until_event`, e.g., CI finishes, PR reviewed/merged, resource reopened). Wakes automatically via `UserDO` alarm or GitHub webhook. |
+| **Snoozed** | Temporarily deferred while unresolved obligations remain. | Snoozed until a scheduled timestamp (`until_time`) or until a specific event (`until_event`, e.g., CI finishes, PR reviewed/merged, resource reopened). Wakes automatically via a `UserDO` alarm or GitHub webhook. |
 | **Settled** | All obligations are resolved or explicitly acknowledged. | Auto-settled when all blocking resources, deliverables, and runs are resolved; or manually settled after explicitly acknowledging each remaining obligation. Automatically reactivates to **Attention** if a blocking resource reopens or fails. |
 
 ---

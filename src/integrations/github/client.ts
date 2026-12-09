@@ -448,6 +448,85 @@ export class GitHubClient {
     });
   }
 
+  /** Head commit SHA of a branch (or the default branch when `branch` is omitted). */
+  async getBranchHead(owner: string, repo: string, branch?: string): Promise<{ branch: string; sha: string }> {
+    return this.#run(async () => {
+      const name =
+        branch ?? (await this.#octokit.repos.get({ owner, repo })).data.default_branch;
+      const { data } = await this.#octokit.repos.getBranch({ owner, repo, branch: name });
+      return { branch: name, sha: data.commit.sha };
+    });
+  }
+
+  /**
+   * Repository tarball at `ref`, fetched by the control plane so no GitHub credential ever
+   * enters a sandbox (identical behaviour on every compute backend).
+   */
+  async downloadTarball(owner: string, repo: string, ref: string): Promise<Uint8Array> {
+    return this.#run(async () => {
+      const res = await this.#octokit.repos.downloadTarballArchive({ owner, repo, ref });
+      return new Uint8Array(res.data as ArrayBuffer);
+    });
+  }
+
+  /**
+   * Creates one commit on `branch` (created from `parentSha` when it doesn't exist) containing
+   * the given file changes, via the Git Data API. `content: null` deletes the path.
+   */
+  async commitFilesToBranch(params: {
+    owner: string;
+    repo: string;
+    branch: string;
+    parentSha: string;
+    message: string;
+    files: readonly { path: string; contentBase64: string | null; executable?: boolean }[];
+  }): Promise<{ commitSha: string; branch: string }> {
+    return this.#run(async () => {
+      const { owner, repo } = params;
+      const parent = await this.#octokit.git.getCommit({ owner, repo, commit_sha: params.parentSha });
+      const tree = await this.#octokit.git.createTree({
+        owner,
+        repo,
+        base_tree: parent.data.tree.sha,
+        tree: await Promise.all(
+          params.files.map(async (f) => {
+            const path = f.path.replace(/^\/+/, "");
+            if (f.contentBase64 === null) {
+              return { path, mode: "100644" as const, type: "blob" as const, sha: null };
+            }
+            const blob = await this.#octokit.git.createBlob({
+              owner,
+              repo,
+              content: f.contentBase64,
+              encoding: "base64",
+            });
+            return {
+              path,
+              mode: (f.executable ? "100755" : "100644") as "100755" | "100644",
+              type: "blob" as const,
+              sha: blob.data.sha,
+            };
+          }),
+        ),
+      });
+      const commit = await this.#octokit.git.createCommit({
+        owner,
+        repo,
+        message: params.message,
+        tree: tree.data.sha,
+        parents: [params.parentSha],
+      });
+      const ref = `heads/${params.branch.replace(/^refs\/heads\//, "")}`;
+      try {
+        await this.#octokit.git.updateRef({ owner, repo, ref, sha: commit.data.sha, force: false });
+      } catch (err) {
+        if (extractErrorStatus(err) !== 404 && extractErrorStatus(err) !== 422) throw err;
+        await this.#octokit.git.createRef({ owner, repo, ref: `refs/${ref}`, sha: commit.data.sha });
+      }
+      return { commitSha: commit.data.sha, branch: params.branch };
+    });
+  }
+
   async listWorkflowRuns(params: {
     owner: string;
     repo: string;

@@ -1,1023 +1,440 @@
-import { cpus, platform, arch, release } from "node:os";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import {
-  createFleet,
-  postgresParticipant,
-} from "@crvouga/mockingbird-fleet/in-process";
-import { createRuntime as createAwsRuntime } from "@crvouga/mockingbird-service-aws";
-import { Database, Snapshot } from "@crvouga/mockingbird-service-postgres";
-import { createRuntime as createResendRuntime } from "@crvouga/mockingbird-service-resend";
-import { createRuntime as createStripeRuntime } from "@crvouga/mockingbird-service-stripe";
-import {
-  deriveThreadLifecycle,
-  type ThreadLifecycleInput,
-} from "../src/domain/lifecycle.ts";
-import {
-  canonicalResourceId,
-  type ResourceAssociation,
-} from "../src/domain/resources.ts";
-import type { Clock, IdGenerator } from "../src/domain/types.ts";
-import { MockingbirdFleetClient } from "../src/integrations/mockingbird/client.ts";
-import {
-  compactConversationMessages,
-  consumeWorkersAiResponse,
-  STARLING_SYSTEM_PROMPT,
-  type WorkersAiChatMessage,
-} from "../src/integrations/workers-ai/agent.ts";
+#!/usr/bin/env node
+/**
+ * Starling benchmarks (`npm run bench`) at 1, 5 and 15 concurrent threads.
+ *
+ * What this measures: the REAL control-plane logic (User/Thread runtimes, stores, sync client engine,
+ * checkpoint/restore against real processes and real tar) running in-process on THIS machine through
+ * `World` (src/local/world.ts), with in-memory R2, a scripted model and a virtual clock for lease
+ * time. Wall-clock numbers are `performance.now()` on this host.
+ *
+ * What it does NOT measure, and says so: anything that needs Cloudflare, an OpenSandbox host, a
+ * tunnel, R2, Workers AI or a browser. Those rows are printed as "not measured". Nothing here is
+ * estimated, extrapolated or taken from a data sheet; there are no pass/fail latency budgets because
+ * a budget without a real-infrastructure measurement would be an invented number.
+ *
+ * Invariants (zero idle billing, zero allocation for reasoning-only threads, one allocation per
+ * executing thread) ARE asserted; a violation exits non-zero.
+ */
+import { arch, cpus, platform, release } from "node:os";
+import { performance } from "node:perf_hooks";
+import { DatabaseSync } from "node:sqlite";
+import type { ThreadToUserOp } from "../src/domain/ops.ts";
+import { createSimulatedAi } from "../src/local/scripted-ai.ts";
+import { wrapNodeSqlite } from "../src/local/sqlite.ts";
+import { World } from "../src/local/world.ts";
 import { LocalReplicaEngine } from "../src/sync/client-engine.ts";
-import {
-  createThreadMutation,
-  sendMessageMutation,
-  type SyncMutationName,
-} from "../src/sync/mutations.ts";
 import { getThreads, getThreadSnapshot } from "../src/sync/queries.ts";
-import type { SqlStoragePort } from "../src/worker/storage.ts";
-import { UserStore } from "../src/worker/user-store.ts";
 
-interface BenchmarkResult {
-  readonly name: string;
-  readonly category: "domain" | "sync_sqlite" | "workers_ai" | "mockingbird_fleet";
-  readonly samples: number;
-  readonly minMs: number;
-  readonly p50Ms: number;
-  readonly p95Ms: number;
-  readonly p99Ms: number;
-  readonly maxMs: number;
-  readonly meanMs: number;
-  readonly budgetP95Ms: number;
-  readonly passed: boolean;
+const USER = "user_bench";
+const LEVELS = [1, 5, 15] as const;
+const MINUTE = 60_000;
+
+// ---------------------------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------------------------
+
+interface Stat {
+  readonly n: number;
+  readonly p50: number;
+  readonly p95: number;
+  readonly max: number;
+  readonly mean: number;
 }
 
-interface BenchmarkReport {
-  readonly generatedAt: string;
-  readonly environment: {
-    readonly nodeVersion: string;
-    readonly platform: string;
-    readonly arch: string;
-    readonly osRelease: string;
-    readonly cpuModel: string;
-    readonly cpuCores: number;
-  };
-  readonly allPassed: boolean;
-  readonly results: readonly BenchmarkResult[];
+function stat(samples: readonly number[]): Stat | null {
+  if (samples.length === 0) return null;
+  const s = [...samples].sort((a, b) => a - b);
+  const at = (p: number) => s[Math.min(s.length - 1, Math.max(0, Math.ceil((p / 100) * s.length) - 1))]!;
+  return { n: s.length, p50: at(50), p95: at(95), max: s[s.length - 1]!, mean: s.reduce((a, b) => a + b, 0) / s.length };
 }
 
-function wrapNodeSqlite(db: DatabaseSync): SqlStoragePort {
-  return {
-    exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]) {
-      const trimmed = query.trim();
-      const nonEmpty = trimmed
-        .split(";")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (bindings.length === 0 && nonEmpty.length > 1) {
-        db.exec(trimmed);
-        return {
-          toArray: () => [] as T[],
-          one: () => ({}) as T,
-        };
-      }
-      if (bindings.length === 0 && /^(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i.test(trimmed)) {
-        db.exec(trimmed);
-        return {
-          toArray: () => [] as T[],
-          one: () => ({}) as T,
-        };
-      }
-      const stmt = db.prepare(trimmed);
-      const sqlBindings = bindings.map((b) => (b === undefined ? null : b) as SQLInputValue);
-      if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
-        const rows = stmt.all(...sqlBindings) as T[];
-        return {
-          toArray: () => rows,
-          one: () => {
-            if (rows.length === 0) {
-              throw new Error("Expected one SQL row, got zero");
-            }
-            return rows[0]!;
-          },
-        };
-      }
-      stmt.run(...sqlBindings);
-      return {
-        toArray: () => [] as T[],
-        one: () => ({}) as T,
-      };
-    },
-  };
+const ms = (v: number) => (v < 10 ? v.toFixed(3) : v < 100 ? v.toFixed(2) : v.toFixed(1));
+const fmt = (s: Stat | null) => (s ? `p50 ${ms(s.p50)} / p95 ${ms(s.p95)} / max ${ms(s.max)} ms (n=${s.n})` : "—");
+
+async function timed<T>(fn: () => Promise<T> | T): Promise<[T, number]> {
+  const t0 = performance.now();
+  const out = await fn();
+  return [out, performance.now() - t0];
 }
 
-function percentile(sorted: readonly number[], p: number): number {
-  if (sorted.length === 0) return 0;
-  const idx = Math.min(
-    sorted.length - 1,
-    Math.max(0, Math.ceil((p / 100) * sorted.length) - 1),
-  );
-  return sorted[idx]!;
-}
+// ---------------------------------------------------------------------------------------------
+// Instrumentation of the real objects
+// ---------------------------------------------------------------------------------------------
 
-function roundMs(value: number): number {
-  return Number(value.toFixed(4));
-}
-
-function summarizeSamples(params: {
-  name: string;
-  category: BenchmarkResult["category"];
-  samples: readonly number[];
-  budgetP95Ms: number;
-}): BenchmarkResult {
-  const sorted = [...params.samples].sort((a, b) => a - b);
-  const sum = sorted.reduce((acc, v) => acc + v, 0);
-  const p95Ms = roundMs(percentile(sorted, 95));
-  return {
-    name: params.name,
-    category: params.category,
-    samples: sorted.length,
-    minMs: roundMs(sorted[0] ?? 0),
-    p50Ms: roundMs(percentile(sorted, 50)),
-    p95Ms,
-    p99Ms: roundMs(percentile(sorted, 99)),
-    maxMs: roundMs(sorted[sorted.length - 1] ?? 0),
-    meanMs: roundMs(sorted.length > 0 ? sum / sorted.length : 0),
-    budgetP95Ms: params.budgetP95Ms,
-    passed: p95Ms <= params.budgetP95Ms,
-  };
-}
-
-function buildFiftyResourceLifecycleInput(
-  seed: number,
-  nowMs: number,
-): ThreadLifecycleInput {
-  const resources: ResourceAssociation[] = [];
-  for (let i = 0; i < 50; i++) {
-    const idx = i + 1;
-    if (i % 5 === 0) {
-      const superseded = i === 0;
-      const prId = canonicalResourceId({
-        type: "github_pr",
-        owner: "starling-org",
-        repo: `repo-${seed % 4}`,
-        number: idx,
-      });
-      resources.push({
-        id: prId,
-        type: "github_pr",
-        displayName: `starling-org/repo-${seed % 4}#${idx}`,
-        subtitle: `Feature PR #${idx}`,
-        state: superseded
-          ? "superseded"
-          : i % 10 === 0
-            ? "checks_pending"
-            : "merged",
-        resolution: superseded
-          ? "unresolved"
-          : i % 10 === 0
-            ? "in_progress"
-            : "resolved",
-        role: i < 20 ? "blocking" : "informational",
-        source: "webhook",
-        url: `https://github.com/starling-org/repo-${seed % 4}/pull/${idx}`,
-        availableActions: [{ kind: "open_external", label: "Open PR" }],
-        metadata: {
-          owner: "starling-org",
-          repo: `repo-${seed % 4}`,
-          number: idx,
-          supersededByResourceId: superseded
-            ? canonicalResourceId({
-                type: "github_pr",
-                owner: "starling-org",
-                repo: `repo-${seed % 4}`,
-                number: 6,
-              })
-            : undefined,
-        },
-        lastSyncedAtMs: nowMs - 10_000,
-        staleAfterMs: 30 * 60 * 1_000,
-        version: nowMs - 10_000,
-      });
-    } else if (i % 5 === 1) {
-      resources.push({
-        id: canonicalResourceId({
-          type: "github_check",
-          owner: "starling-org",
-          repo: `repo-${seed % 4}`,
-          ref: `sha${seed.toString(16).padStart(8, "0")}`,
-          name: `ci/job-${idx}`,
-        }),
-        type: "github_check",
-        displayName: `ci/job-${idx}`,
-        subtitle: `CI check ${idx}`,
-        state: i === 1 ? "in_progress" : "success",
-        resolution: i === 1 ? "in_progress" : "resolved",
-        role: i < 15 ? "blocking" : "informational",
-        source: "webhook",
-        availableActions: [{ kind: "open_external", label: "Open check" }],
-        metadata: { checkName: `ci/job-${idx}`, conclusion: i === 1 ? null : "success" },
-        lastSyncedAtMs: nowMs - 5_000,
-        staleAfterMs: 15 * 60 * 1_000,
-        version: nowMs - 5_000,
-      });
-    } else if (i % 5 === 2) {
-      resources.push({
-        id: canonicalResourceId({
-          type: "github_issue",
-          owner: "starling-org",
-          repo: `repo-${seed % 4}`,
-          number: idx + 100,
-        }),
-        type: "github_issue",
-        displayName: `starling-org/repo-${seed % 4}#${idx + 100}`,
-        subtitle: `Tracked issue #${idx + 100}`,
-        state: "closed_completed",
-        resolution: "resolved",
-        role: "informational",
-        source: "user",
-        availableActions: [{ kind: "open_external", label: "Open issue" }],
-        metadata: { owner: "starling-org", repo: `repo-${seed % 4}`, number: idx + 100 },
-        lastSyncedAtMs: nowMs - 60_000,
-        staleAfterMs: 60 * 60 * 1_000,
-        version: nowMs - 60_000,
-      });
-    } else if (i % 5 === 3) {
-      resources.push({
-        id: canonicalResourceId({
-          type: "mockingbird_fleet",
-          sandboxId: `sbx-${seed}-${idx}`,
-        }),
-        type: "mockingbird_fleet",
-        displayName: `Fleet sbx-${seed}-${idx}`,
-        subtitle: "postgres, stripe, resend, aws",
-        state: "ready",
-        resolution: "resolved",
-        role: "informational",
-        source: "system",
-        availableActions: [{ kind: "open_external", label: "Open fleet" }],
-        metadata: {
-          sandboxId: `sbx-${seed}-${idx}`,
-          services: ["postgres", "stripe", "resend", "aws"],
-        },
-        lastSyncedAtMs: nowMs - 2_000,
-        staleAfterMs: null,
-        version: nowMs - 2_000,
-      });
-    } else {
-      resources.push({
-        id: canonicalResourceId({
-          type: "artifact",
-          artifactId: `art-${seed}-${idx}`,
-        }),
-        type: "artifact",
-        displayName: `screenshot-${idx}.png`,
-        subtitle: "Verification artifact",
-        state: "stored",
-        resolution: "resolved",
-        role: "informational",
-        source: "agent_tool",
-        availableActions: [{ kind: "open_external", label: "Open artifact" }],
-        metadata: { artifactKey: `artifacts/${seed}/${idx}.png`, mimeType: "image/png" },
-        lastSyncedAtMs: nowMs - 1_000,
-        staleAfterMs: null,
-        version: nowMs - 1_000,
-      });
-    }
-  }
-
-  return {
-    nowMs,
-    previousSection: "working",
-    runs: [
-      {
-        id: `run-${seed}-1`,
-        status: "completed",
-        startedAtMs: nowMs - 120_000,
-        updatedAtMs: nowMs - 30_000,
-      },
-    ],
-    queuedMessagesCount: 0,
-    pendingApprovalsCount: 0,
-    pendingClarification: false,
-    providerFailure: null,
-    executionFailure: null,
-    resources,
-    deliverables: [
-      { id: "del-1", title: "Run vitest integration suite", status: "completed" },
-      { id: "del-2", title: "Verify preview & fleet archive", status: "completed" },
-    ],
-    hasCompletedWork: true,
-    awaitingUserFeedback: false,
-    snooze: null,
-    manualSettlement: null,
-  };
-}
-
-function createBenchmarkFleet() {
-  const fleet = createFleet({
-    services: {
-      stripe: {
-        version: "3.23.1",
-        target: "stripe",
-        protocol: "http",
-        create: () => createStripeRuntime({ seed: 7 }),
-      },
-      resend: {
-        version: "3.21.1",
-        target: "resend",
-        protocol: "http",
-        create: () => createResendRuntime({ seed: 7 }),
-      },
-      aws: {
-        version: "0.21.1",
-        target: "aws",
-        protocol: "http",
-        create: () =>
-          createAwsRuntime({
-            seed: 7,
-            fixtures: { s3: { buckets: [{ name: "bench-bucket" }] } },
-          }),
-      },
-      postgres: {
-        version: "3.27.1",
-        target: "postgres",
-        protocol: "postgres",
-        create: () =>
-          postgresParticipant({
-            create: () => new Database(),
-            decode: (bytes) => Snapshot.decode(bytes),
-            database: "app",
-          }),
-      },
-    },
-  });
-
-  const routedFetch: typeof fetch = (input, init) => {
-    const req = input instanceof Request ? input : new Request(input, init);
-    const url = new URL(req.url);
-    if (url.hostname === "fleet.local") return fleet.control(req);
-    const serviceName = url.hostname.split(".")[0]!;
-    return fleet.fetch(serviceName, req);
-  };
-
-  const client = new MockingbirdFleetClient({
-    adminBase: "http://fleet.local/__admin/fleet",
-    fetchImpl: routedFetch,
-  });
-
-  return { fleet, client };
-}
-
-async function runBenchmarks(): Promise<BenchmarkReport> {
-  const results: BenchmarkResult[] = [];
-  const baseNowMs = 1_750_000_000_000;
-
-  // 1a. Pure deriveThreadLifecycle — COLD (first 25 uncached calls on 50-resource threads)
-  {
-    const coldInputs = Array.from({ length: 25 }, (_, i) =>
-      buildFiftyResourceLifecycleInput(i, baseNowMs + i * 1_000),
-    );
-    const samples: number[] = [];
-    for (const input of coldInputs) {
-      const start = performance.now();
-      const decision = deriveThreadLifecycle(input);
-      const elapsed = performance.now() - start;
-      if (decision.section !== "working") {
-        throw new Error(`Unexpected cold lifecycle section: ${decision.section}`);
-      }
-      samples.push(elapsed);
-    }
-    results.push(
-      summarizeSamples({
-        name: "deriveThreadLifecycle (cold, 50 resources)",
-        category: "domain",
-        samples,
-        budgetP95Ms: 10,
-      }),
-    );
-  }
-
-  // 1b. Pure deriveThreadLifecycle — WARM (500 steady-state calls on 50-resource threads)
-  {
-    const warmInputs = Array.from({ length: 50 }, (_, i) =>
-      buildFiftyResourceLifecycleInput(100 + i, baseNowMs + i * 1_000),
-    );
-    for (let i = 0; i < 100; i++) {
-      deriveThreadLifecycle(warmInputs[i % warmInputs.length]!);
-    }
-    const samples: number[] = [];
-    for (let i = 0; i < 500; i++) {
-      const input = warmInputs[i % warmInputs.length]!;
-      const start = performance.now();
-      const decision = deriveThreadLifecycle(input);
-      const elapsed = performance.now() - start;
-      if (decision.section !== "working") {
-        throw new Error(`Unexpected warm lifecycle section: ${decision.section}`);
-      }
-      samples.push(elapsed);
-    }
-    results.push(
-      summarizeSamples({
-        name: "deriveThreadLifecycle (warm, 50 resources)",
-        category: "domain",
-        samples,
-        budgetP95Ms: 2,
-      }),
-    );
-  }
-
-  // 2. LocalReplicaEngine local SQLite getThreads (100 threads sidebar — <20ms p95 target)
-  {
-    const serverDb = new DatabaseSync(":memory:");
-    const clientDb = new DatabaseSync(":memory:");
-    let clockNow = baseNowMs;
-    const clock: Clock = { now: () => clockNow };
-    let seq = 0;
-    const ids: IdGenerator = { next: (prefix) => `${prefix}_${++seq}` };
-
-    const server = new UserStore(wrapNodeSqlite(serverDb), { clock, ids });
-    server.ensureProfile({
-      userId: "user-bench",
-      login: "bench-dev",
-      name: "Benchmark Dev",
-    });
-
-    for (let i = 0; i < 100; i++) {
-      clockNow = baseNowMs + i * 1_000;
-      const threadId = `thr-${String(i).padStart(3, "0")}`;
-      const createInput = createThreadMutation.inputSchema.parse({
-        threadId,
-        title: `Implement feature #${i + 1} with Mockingbird verification`,
-        ...(i % 4 === 1
-          ? {
-              initialMessage: `Run tests for feature #${i + 1}`,
-              messageId: `msg-init-${i}`,
-              runId: `run-init-${i}`,
-            }
-          : {}),
-      });
-      server.executeClientMutation({
-        actorUserId: "user-bench",
-        mutationId: `mut-create-${i}`,
-        name: createThreadMutation.name as SyncMutationName,
-        input: createInput,
-      });
-      server.upsertResource(threadId, {
-        id: canonicalResourceId({
-          type: "github_pr",
-          owner: "starling-org",
-          repo: "app",
-          number: i + 1,
-        }),
-        type: "github_pr",
-        displayName: `starling-org/app#${i + 1}`,
-        subtitle: `PR #${i + 1}`,
-        state: i % 4 === 3 ? "merged" : "open_ready_for_review",
-        resolution: i % 4 === 3 ? "resolved" : "unresolved",
-        role: "blocking",
-        source: "webhook",
-        url: `https://github.com/starling-org/app/pull/${i + 1}`,
-        availableActions: [{ kind: "open_external", label: "Open PR" }],
-        metadata: { owner: "starling-org", repo: "app", number: i + 1 },
-        lastSyncedAtMs: clockNow,
-        staleAfterMs: 30 * 60 * 1_000,
-        version: clockNow,
-      });
-      if (i % 4 === 2) {
-        server.executeClientMutation({
-          actorUserId: "user-bench",
-          mutationId: `mut-snooze-${i}`,
-          name: "snoozeThread",
-          input: {
-            threadId,
-            rule: { kind: "until_time", wakeAtMs: clockNow + 3_600_000 },
-          },
-        });
-      }
-    }
-
-    const replica = new LocalReplicaEngine(wrapNodeSqlite(clientDb));
-    replica.initializeForUser("user-bench");
-    replica.applySnapshot(server.getSnapshot());
-
-    // Warm-up
-    for (let i = 0; i < 20; i++) {
-      replica.runQuery(getThreads, {});
-    }
-
-    const samples: number[] = [];
-    for (let i = 0; i < 200; i++) {
-      const start = performance.now();
-      const listed = replica.runQuery(getThreads, {});
-      const elapsed = performance.now() - start;
-      if (listed.total !== 100) {
-        throw new Error(`Expected 100 listed threads, got ${listed.total}`);
-      }
-      samples.push(elapsed);
-    }
-    clientDb.close();
-    serverDb.close();
-
-    results.push(
-      summarizeSamples({
-        name: "LocalReplicaEngine getThreads (100 threads sidebar)",
-        category: "sync_sqlite",
-        samples,
-        budgetP95Ms: 20,
-      }),
-    );
-  }
-
-  // 3. LocalReplicaEngine local SQLite getThreadSnapshot (thread switching — <20ms p95 target)
-  {
-    const serverDb = new DatabaseSync(":memory:");
-    const clientDb = new DatabaseSync(":memory:");
-    let clockNow = baseNowMs;
-    const clock: Clock = { now: () => clockNow };
-    let seq = 0;
-    const ids: IdGenerator = { next: (prefix) => `${prefix}_${++seq}` };
-
-    const server = new UserStore(wrapNodeSqlite(serverDb), { clock, ids });
-    server.ensureProfile({ userId: "user-bench", login: "bench-dev" });
-    server.executeClientMutation({
-      actorUserId: "user-bench",
-      mutationId: "mut-switch-create",
-      name: createThreadMutation.name as SyncMutationName,
-      input: createThreadMutation.inputSchema.parse({
-        threadId: "thr-switch-bench",
-        title: "Refactor checkout flow with Stripe + Resend",
-        effort: "high",
-      }),
-    });
-
-    const seedResources = buildFiftyResourceLifecycleInput(1, baseNowMs).resources.slice(0, 15);
-    for (const res of seedResources) {
-      server.upsertResource("thr-switch-bench", res);
-    }
-
-    for (let i = 0; i < 25; i++) {
-      clockNow += 5_000;
-      server.executeClientMutation({
-        actorUserId: "user-bench",
-        mutationId: `seed-msg-${i}`,
-        name: sendMessageMutation.name as SyncMutationName,
-        input: sendMessageMutation.inputSchema.parse({
-          threadId: "thr-switch-bench",
-          messageId: `msg-seed-${i}`,
-          runId: `run-seed-${i}`,
-          queuedId: `qcmd-seed-${i}`,
-          text: `Iteration ${i + 1}: update tests and verify Mockingbird archive consistency.`,
-        }),
-      });
-    }
-
-    const replica = new LocalReplicaEngine(wrapNodeSqlite(clientDb));
-    replica.initializeForUser("user-bench");
-    replica.applySnapshot(server.getSnapshot());
-
-    // Warm-up
-    for (let i = 0; i < 20; i++) {
-      replica.runQuery(getThreadSnapshot, { threadId: "thr-switch-bench", nowMs: clockNow });
-    }
-
-    const samples: number[] = [];
-    for (let i = 0; i < 200; i++) {
-      const start = performance.now();
-      const snapshot = replica.runQuery(getThreadSnapshot, {
-        threadId: "thr-switch-bench",
-        nowMs: clockNow,
-      });
-      const elapsed = performance.now() - start;
-      if (!snapshot || snapshot.messages.length !== 25 || snapshot.resources.length !== 15) {
-        throw new Error("Unexpected snapshot shape during thread-switch benchmark");
-      }
-      samples.push(elapsed);
-    }
-    clientDb.close();
-    serverDb.close();
-
-    results.push(
-      summarizeSamples({
-        name: "LocalReplicaEngine getThreadSnapshot (thread switch)",
-        category: "sync_sqlite",
-        samples,
-        budgetP95Ms: 20,
-      }),
-    );
-  }
-
-  // 4. Optimistic sendMessageMutation local apply + authoritative UserStore commit + SyncPatch apply + idempotent replay
-  {
-    const serverDb = new DatabaseSync(":memory:");
-    const clientDb = new DatabaseSync(":memory:");
-    let clockNow = baseNowMs;
-    const clock: Clock = { now: () => clockNow };
-    let seq = 0;
-    const ids: IdGenerator = { next: (prefix) => `${prefix}_${++seq}` };
-
-    const server = new UserStore(wrapNodeSqlite(serverDb), { clock, ids });
-    server.ensureProfile({ userId: "user-bench", login: "bench-dev" });
-    server.executeClientMutation({
-      actorUserId: "user-bench",
-      mutationId: "mut-submit-create",
-      name: createThreadMutation.name as SyncMutationName,
-      input: createThreadMutation.inputSchema.parse({
-        threadId: "thr-submit-bench",
-        title: "Submit benchmark thread",
-      }),
-    });
-
-    const replica = new LocalReplicaEngine(wrapNodeSqlite(clientDb));
-    replica.initializeForUser("user-bench");
-    replica.applySnapshot(server.getSnapshot());
-
-    // Warm-up
-    for (let i = 0; i < 10; i++) {
-      clockNow += 1_000;
-      const input = sendMessageMutation.inputSchema.parse({
-        threadId: "thr-submit-bench",
-        messageId: `msg-warm-${i}`,
-        runId: `run-warm-${i}`,
-        queuedId: `qcmd-warm-${i}`,
-        text: `Warmup prompt ${i}`,
-      });
-      replica.enqueueOptimisticMutation({
-        mutationId: `warm-${i}`,
-        name: sendMessageMutation.name as SyncMutationName,
-        input,
-        createdAtMs: clockNow,
-      });
-      const commit = server.executeClientMutation({
-        actorUserId: "user-bench",
-        mutationId: `warm-${i}`,
-        name: sendMessageMutation.name as SyncMutationName,
-        input,
-      });
-      if (commit.patch) replica.applyPatch(commit.patch);
-    }
-
-    const roundTripSamples: number[] = [];
-    const replaySamples: number[] = [];
-
-    for (let i = 0; i < 100; i++) {
-      clockNow += 1_000;
-      const mutationId = `bench-mut-${i}`;
-      const input = sendMessageMutation.inputSchema.parse({
-        threadId: "thr-submit-bench",
-        messageId: `msg-bench-${i}`,
-        runId: `run-bench-${i}`,
-        queuedId: `qcmd-bench-${i}`,
-        text: `Submit benchmark message ${i}: inspect PR checks and update snapshot`,
-      });
-
-      const rtStart = performance.now();
-      replica.enqueueOptimisticMutation({
-        mutationId,
-        name: sendMessageMutation.name as SyncMutationName,
-        input,
-        createdAtMs: clockNow,
-      });
-      const committed = server.executeClientMutation({
-        actorUserId: "user-bench",
-        mutationId,
-        name: sendMessageMutation.name as SyncMutationName,
-        input,
-      });
-      const patchRes = replica.applyPatch(committed.patch!);
-      roundTripSamples.push(performance.now() - rtStart);
-
-      if (committed.deduplicated || patchRes.status !== "applied") {
-        throw new Error(`Unexpected sync round-trip result for ${mutationId}`);
-      }
-
-      const replayStart = performance.now();
-      const duplicate = server.executeClientMutation({
-        actorUserId: "user-bench",
-        mutationId,
-        name: sendMessageMutation.name as SyncMutationName,
-        input,
-      });
-      const dupApply = replica.applyPatch(duplicate.patch!);
-      replaySamples.push(performance.now() - replayStart);
-
-      if (!duplicate.deduplicated || dupApply.status !== "duplicate") {
-        throw new Error(`Idempotency check failed for ${mutationId}`);
-      }
-    }
-
-    if (replica.getPendingMutations().length !== 0) {
-      throw new Error("Expected 0 pending mutations after benchmark round-trips");
-    }
-    clientDb.close();
-    serverDb.close();
-
-    results.push(
-      summarizeSamples({
-        name: "Sync sendMessage (optimistic + UserStore commit + SyncPatch apply)",
-        category: "sync_sqlite",
-        samples: roundTripSamples,
-        budgetP95Ms: 25,
-      }),
-    );
-    results.push(
-      summarizeSamples({
-        name: "Sync sendMessage (idempotent replay + duplicate patch)",
-        category: "sync_sqlite",
-        samples: replaySamples,
-        budgetP95Ms: 10,
-      }),
-    );
-  }
-
-  // 5. Workers AI SSE stream parsing + context compaction latency
-  {
-    const encoder = new TextEncoder();
-    const ssePayload = [
-      ...Array.from(
-        { length: 40 },
-        (_, i) => `data: {"choices":[{"delta":{"content":"token_${i} "}}]}\n\n`,
-      ),
-      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"fs_read","arguments":"{\\"sandboxId\\":\\"sbx_1\\",\\"path\\":\\"src/app.ts\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n',
-      'data: {"choices":[],"usage":{"prompt_tokens":3200,"completion_tokens":120,"prompt_tokens_details":{"cached_tokens":2400}}}\n\n',
-      "data: [DONE]\n\n",
-    ].join("");
-    const sseChunks: Uint8Array[] = [];
-    for (let i = 0; i < ssePayload.length; i += 64) {
-      sseChunks.push(encoder.encode(ssePayload.slice(i, i + 64)));
-    }
-
-    const makeStream = () =>
-      new ReadableStream<Uint8Array>({
-        start(ctrl) {
-          for (const c of sseChunks) ctrl.enqueue(c);
-          ctrl.close();
-        },
-      });
-
-    // Warm-up
-    for (let i = 0; i < 20; i++) {
-      await consumeWorkersAiResponse(makeStream());
-    }
-
-    const sseSamples: number[] = [];
-    for (let i = 0; i < 150; i++) {
-      let deltaCount = 0;
-      const start = performance.now();
-      const parsed = await consumeWorkersAiResponse(makeStream(), {
-        onTextDelta: () => {
-          deltaCount += 1;
-        },
-      });
-      sseSamples.push(performance.now() - start);
-      if (deltaCount !== 40 || parsed.toolCalls.length !== 1 || parsed.usage.cachedInputTokens !== 2400) {
-        throw new Error("Unexpected Workers AI SSE parse result");
-      }
-    }
-
-    results.push(
-      summarizeSamples({
-        name: "Workers AI SSE stream parse (40 deltas + tool call + usage)",
-        category: "workers_ai",
-        samples: sseSamples,
-        budgetP95Ms: 15,
-      }),
-    );
-
-    const longHistory: WorkersAiChatMessage[] = [
-      { role: "system", content: STARLING_SYSTEM_PROMPT },
-    ];
-    for (let i = 0; i < 20; i++) {
-      longHistory.push({
-        role: "user",
-        content: `Turn ${i}: inspect module ${i} and verify checkout flow ${"details ".repeat(40)}`,
-      });
-      longHistory.push({
-        role: "assistant",
-        content: `Inspected module ${i} and patched assertions ${"analysis ".repeat(40)}`,
-        tool_calls: [
-          {
-            id: `call_${i}`,
-            type: "function",
-            function: { name: "fs_read", arguments: `{"sandboxId":"sbx_1","path":"src/m${i}.ts"}` },
-          },
-        ],
-      });
-      longHistory.push({
-        role: "tool",
-        tool_call_id: `call_${i}`,
-        name: "fs_read",
-        content: `export const m${i} = ${i};\n${"// line\n".repeat(120)}`,
-      });
-    }
-
-    // Warm-up
-    for (let i = 0; i < 20; i++) {
-      compactConversationMessages(longHistory, { triggerTokens: 1_000, keepRecentMessages: 8 });
-    }
-
-    const compactSamples: number[] = [];
-    for (let i = 0; i < 200; i++) {
-      const start = performance.now();
-      const compacted = compactConversationMessages(longHistory, {
-        triggerTokens: 1_000,
-        keepRecentMessages: 8,
-      });
-      compactSamples.push(performance.now() - start);
-      if (!compacted.compacted || compacted.droppedCount !== 52) {
-        throw new Error("Unexpected context compaction result");
-      }
-    }
-
-    results.push(
-      summarizeSamples({
-        name: "Workers AI context compaction (60 messages)",
-        category: "workers_ai",
-        samples: compactSamples,
-        budgetP95Ms: 15,
-      }),
-    );
-  }
-
-  // 6a. Real Mockingbird in-process 4-service fleet startup & readiness
-  {
-    const startupSamples: number[] = [];
-    for (let i = 0; i < 20; i++) {
-      const start = performance.now();
-      const { fleet, client } = createBenchmarkFleet();
-      try {
-        const status = await client.status();
-        if (!status.ready || status.services.length !== 4) {
-          throw new Error("Mockingbird fleet failed readiness check");
-        }
-        for (const svc of ["stripe", "resend", "aws"] as const) {
-          const res = await fleet.fetch(
-            svc,
-            new Request(`http://${svc}.local/__admin/health`),
-          );
-          await res.text();
-          if (!res.ok) throw new Error(`${svc} health failed`);
-        }
-        await fleet.run("postgres", (pg) => {
-          pg.value("default").query("SELECT 1 AS ok");
-        });
-        startupSamples.push(performance.now() - start);
-      } finally {
-        await fleet.dispose();
-      }
-    }
-
-    results.push(
-      summarizeSamples({
-        name: "Mockingbird in-process fleet startup (4 services)",
-        category: "mockingbird_fleet",
-        samples: startupSamples,
-        budgetP95Ms: 500,
-      }),
-    );
-  }
-
-  // 6b. Real Mockingbird portable archive export -> reset -> import round-trip
-  {
-    const { fleet, client } = createBenchmarkFleet();
+/** Wraps the User runtime's thread→user entry point to time every control-plane op by kind. */
+function instrumentUserOps(world: World): Map<string, number[]> {
+  const byKind = new Map<string, number[]>();
+  const rt = world.user(USER);
+  const original = rt.applyThreadOp.bind(rt);
+  rt.applyThreadOp = (raw: unknown) => {
+    const t0 = performance.now();
     try {
-      const cusRes = await fleet.fetch(
-        "stripe",
-        new Request("http://stripe.local/v1/customers", {
-          method: "POST",
-          headers: {
-            authorization: "Bearer sk_test_bench",
-            "content-type": "application/x-www-form-urlencoded",
-          },
-          body: "email=bench@starling.test&name=Bench+User",
-        }),
-      );
-      const customer = (await cusRes.json()) as { id: string };
-
-      const mailRes = await fleet.fetch(
-        "resend",
-        new Request("http://resend.local/emails", {
-          method: "POST",
-          headers: {
-            authorization: "Bearer re_test_bench",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            from: "Bench <bench@starling.test>",
-            to: ["bench@starling.test"],
-            subject: "Benchmark archive round-trip",
-            text: "Portable archive payload",
-          }),
-        }),
-      );
-      const email = (await mailRes.json()) as { id: string };
-
-      const s3Res = await fleet.fetch(
-        "aws",
-        new Request("http://aws.local/bench-bucket/state.json", {
-          method: "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ customerId: customer.id, emailId: email.id }),
-        }),
-      );
-      await s3Res.text();
-
-      await fleet.run("postgres", (pg) => {
-        const db = pg.value("default");
-        db.exec(
-          "CREATE TABLE bench_orders (id integer PRIMARY KEY, customer_id text NOT NULL, email_id text NOT NULL)",
-        );
-        db.query(
-          `INSERT INTO bench_orders (id, customer_id, email_id) VALUES (1, '${customer.id}', '${email.id}')`,
-        );
-      });
-
-      const warmArchive = await client.exportArchive({ namespace: "default" });
-      await client.reset("default");
-      await client.importArchive(warmArchive, "default");
-
-      const archiveSamples: number[] = [];
-      for (let i = 0; i < 20; i++) {
-        const start = performance.now();
-        const archive = await client.exportArchive({ namespace: "default" });
-        await client.reset("default");
-        await client.importArchive(archive, "default");
-        archiveSamples.push(performance.now() - start);
-
-        await fleet.run("postgres", (pg) => {
-          const rows = pg.value("default").query("SELECT id FROM bench_orders");
-          if (rows.length !== 1) {
-            throw new Error("Postgres row lost during archive round-trip");
-          }
-        });
-      }
-
-      results.push(
-        summarizeSamples({
-          name: "Mockingbird archive export + reset + import (4 services)",
-          category: "mockingbird_fleet",
-          samples: archiveSamples,
-          budgetP95Ms: 500,
-        }),
-      );
+      return original(raw);
     } finally {
-      await fleet.dispose();
+      const kind = String((raw as { kind?: string }).kind);
+      const list = byKind.get(kind) ?? [];
+      list.push(performance.now() - t0);
+      byKind.set(kind, list);
     }
-  }
+  };
+  return byKind;
+}
 
-  const cpuList = cpus();
+function listenBytes(world: World, threadIds: readonly string[]) {
+  const sinks = [world.subscribeUser(USER), ...threadIds.map((id) => world.subscribeThread(USER, id))];
   return {
-    generatedAt: new Date().toISOString(),
-    environment: {
-      nodeVersion: process.version,
-      platform: platform(),
-      arch: arch(),
-      osRelease: release(),
-      cpuModel: cpuList[0]?.model ?? "unknown",
-      cpuCores: cpuList.length,
+    summary() {
+      let patchBytes = 0;
+      let patchMessages = 0;
+      let deltaBytes = 0;
+      let deltaMessages = 0;
+      for (const sink of sinks) {
+        for (const m of sink.messages) {
+          const size = JSON.stringify(m).length;
+          if (m.type === "stream_delta") {
+            deltaBytes += size;
+            deltaMessages++;
+          } else {
+            patchBytes += size;
+            patchMessages++;
+          }
+        }
+      }
+      return { patchBytes, patchMessages, deltaBytes, deltaMessages };
     },
-    allPassed: results.every((r) => r.passed),
-    results,
+    close: () => sinks.forEach((s) => s.close()),
   };
 }
 
-function formatMarkdownReport(report: BenchmarkReport): string {
-  const lines: string[] = [
-    "# Starling Performance Benchmark Report",
-    "",
-    "## Environment",
-    "",
-    "| Property | Value |",
-    "| --- | --- |",
-    `| Generated | ${report.generatedAt} |`,
-    `| Node.js | ${report.environment.nodeVersion} |`,
-    `| OS | ${report.environment.platform} ${report.environment.osRelease} (${report.environment.arch}) |`,
-    `| CPU | ${report.environment.cpuModel} (${report.environment.cpuCores} cores) |`,
-    "",
-    "## Results",
-    "",
-    "| Benchmark | Samples | Min (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Budget p95 (ms) | Status |",
-    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
-  ];
+async function objectStoreBytes(world: World): Promise<{ objects: number; bytes: number }> {
+  const { objects } = await world.objects.list({});
+  return { objects: objects.length, bytes: objects.reduce((a, o) => a + o.size, 0) };
+}
 
-  for (const r of report.results) {
-    lines.push(
-      `| ${r.name} | ${r.samples} | ${r.minMs.toFixed(3)} | ${r.p50Ms.toFixed(3)} | ${r.p95Ms.toFixed(3)} | ${r.p99Ms.toFixed(3)} | ${r.maxMs.toFixed(3)} | <= ${r.budgetP95Ms} | ${r.passed ? "PASS" : "FAIL"} |`,
-    );
+// ---------------------------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------------------------
+
+interface ExecutionRun {
+  readonly level: number;
+  readonly backend: "cloudflare (local stand-in)" | "own machine (local stand-in)";
+  readonly createThread: Stat | null;
+  readonly sendMessage: Stat | null;
+  readonly firstTurnWallMs: number;
+  readonly opLatency: Record<string, Stat | null>;
+  readonly allocations: number;
+  readonly execCompleted: number;
+  readonly execRefused: number;
+  readonly userCommitsPerThread: number;
+  readonly threadCommitsPerThread: number;
+  readonly sync: ReturnType<ReturnType<typeof listenBytes>["summary"]>;
+  readonly checkpointAndSleepWallMs: number;
+  readonly checkpointStore: { objects: number; bytes: number };
+  readonly restoreTurnWallMs: number;
+  readonly allocationsAfterRestore: number;
+  readonly restoredIntact: number;
+  readonly idleAlarmsAfter3h: number;
+  readonly idleBilledSecondsDuring3hIdle: number;
+}
+
+async function runExecution(level: number, backend: "cloud" | "machine"): Promise<ExecutionRun> {
+  const world = new World({ ai: createSimulatedAi() });
+  try {
+    if (backend === "machine") {
+      world.addMachine(USER, { machineId: "mach_bench", maxConcurrent: Math.max(level, 2) });
+      await world.mutate(USER, "updatePreferences", { computePreference: "own_machines_only" });
+    } else {
+      // The schema caps concurrent cloud sandboxes at 10; at 15 the limit itself is part of the result.
+      await world.mutate(USER, "updatePreferences", { computePreference: "cloud_only", maxConcurrentSandboxes: Math.min(level, 10) });
+    }
+    const opTimes = instrumentUserOps(world);
+    const ids = Array.from({ length: level }, (_, i) => `thr_bench_${i}`);
+    const bytes = listenBytes(world, ids);
+    const userRev0 = world.userStore(USER).getCurrentRev();
+
+    const createTimes: number[] = [];
+    for (const id of ids) {
+      const [, t] = await timed(() => world.mutate(USER, "createThread", { threadId: id, title: `Bench ${id}` }));
+      createTimes.push(t);
+    }
+
+    // All threads execute concurrently, like N tabs working at once.
+    const sendTimes: number[] = [];
+    const [, firstTurnWallMs] = await timed(async () => {
+      await Promise.all(
+        ids.map(async (id) => {
+          const [, t] = await timed(() => world.send(USER, id, `/exec echo "work of ${id}" > result.txt && cat result.txt`));
+          sendTimes.push(t);
+        }),
+      );
+      await world.settle();
+    });
+
+    let execCompleted = 0;
+    let execRefused = 0;
+    for (const id of ids) {
+      const items = ((await world.threadSnapshot(USER, id)).tables.timeline_items ?? []) as Array<Record<string, unknown>>;
+      for (const it of items) {
+        if (it.title !== "exec_command") continue;
+        if (it.status === "completed") execCompleted++;
+        else execRefused++;
+      }
+    }
+    const allocations = world.allocations.length;
+    const userCommitsPerThread = (world.userStore(USER).getCurrentRev() - userRev0) / level;
+    const threadCommitsPerThread = ids.reduce((a, id) => a + world.threadStore(USER, id).getCurrentRev(), 0) / level;
+    const checkpointTouched = ids.filter((id) => world.threadStore(USER, id).getSandboxSession() !== null);
+
+    // "Checkpoint & sleep" every executing thread (what the idle timer does), then restore on fresh compute.
+    const [, checkpointAndSleepWallMs] = await timed(async () => {
+      await Promise.all(checkpointTouched.map((id) => world.thread(USER, id).sleepSandbox({ userId: USER, threadId: id })));
+      await world.settle();
+    });
+    const checkpointStore = await objectStoreBytes(world);
+
+    const [, restoreTurnWallMs] = await timed(async () => {
+      await Promise.all(checkpointTouched.map((id) => world.send(USER, id, "/exec cat result.txt")));
+      await world.settle();
+    });
+    let restoredIntact = 0;
+    for (const id of checkpointTouched) {
+      const items = ((await world.threadSnapshot(USER, id)).tables.timeline_items ?? []) as Array<Record<string, unknown>>;
+      const last = items.filter((i) => i.title === "exec_command").at(-1);
+      if (last && last.status === "completed" && String(last.output).includes(`work of ${id}`)) restoredIntact++;
+    }
+    const allocationsAfterRestore = world.allocations.length;
+
+    // Idle: release everything, then three virtual hours with nothing running.
+    await world.advance(15 * MINUTE);
+    const billed0 = world.user(USER).getUsageReport().counters.sandboxActiveSeconds;
+    await world.advance(3 * 60 * MINUTE);
+    const idleBilled = world.user(USER).getUsageReport().counters.sandboxActiveSeconds - billed0;
+    const idleAlarms = world.pendingAlarms().length;
+
+    const syncSummary = bytes.summary();
+    bytes.close();
+    return {
+      level,
+      backend: backend === "cloud" ? "cloudflare (local stand-in)" : "own machine (local stand-in)",
+      createThread: stat(createTimes),
+      sendMessage: stat(sendTimes),
+      firstTurnWallMs,
+      opLatency: Object.fromEntries([...opTimes.entries()].map(([k, v]) => [k, stat(v)])),
+      allocations,
+      execCompleted,
+      execRefused,
+      userCommitsPerThread,
+      threadCommitsPerThread,
+      sync: syncSummary,
+      checkpointAndSleepWallMs,
+      checkpointStore,
+      restoreTurnWallMs,
+      allocationsAfterRestore,
+      restoredIntact,
+      idleAlarmsAfter3h: idleAlarms,
+      idleBilledSecondsDuring3hIdle: idleBilled,
+    };
+  } finally {
+    await world.dispose();
+  }
+}
+
+interface ReasoningRun {
+  readonly level: number;
+  readonly wallMs: number;
+  readonly allocations: number;
+  readonly leaseOps: number;
+  readonly userCommitsPerThread: number;
+}
+
+async function runReasoningOnly(level: number): Promise<ReasoningRun> {
+  const world = new World({ ai: createSimulatedAi() });
+  try {
+    const ids = Array.from({ length: level }, (_, i) => `thr_reason_${i}`);
+    const rev0 = world.userStore(USER).getCurrentRev();
+    const [, wallMs] = await timed(async () => {
+      await Promise.all(ids.map((id) => world.startThread(USER, "Explain the difference between a mutex and a semaphore", { threadId: id })));
+      await world.settle();
+    });
+    return {
+      level,
+      wallMs,
+      allocations: world.allocations.length,
+      leaseOps: world.opLog.filter((o: ThreadToUserOp) => o.kind === "acquire_lease").length,
+      userCommitsPerThread: (world.userStore(USER).getCurrentRev() - rev0) / level,
+    };
+  } finally {
+    await world.dispose();
+  }
+}
+
+interface ClientRun {
+  readonly level: number;
+  readonly messagesPerThread: number;
+  readonly optimisticSendMessage: Stat | null;
+  readonly optimisticCreateThread: Stat | null;
+  readonly threadListQuery: Stat | null;
+  readonly threadSnapshotQuery: Stat | null;
+}
+
+/** The browser replica: how long until an optimistic mutation is visible in local SQLite, and local reads. */
+function runClient(level: number, messagesPerThread = 20): ClientRun {
+  const engine = new LocalReplicaEngine(wrapNodeSqlite(new DatabaseSync(":memory:")));
+  engine.initializeForUser(USER);
+  let n = 0;
+  const now = () => Date.now();
+  const createTimes: number[] = [];
+  const sendTimes: number[] = [];
+  const ids = Array.from({ length: level }, (_, i) => `thr_client_${i}`);
+  for (const id of ids) {
+    const t0 = performance.now();
+    engine.enqueueOptimisticMutation({ mutationId: `m${++n}`, name: "createThread", input: { threadId: id, title: id }, createdAtMs: now() });
+    createTimes.push(performance.now() - t0);
+  }
+  for (let i = 0; i < messagesPerThread; i++) {
+    for (const id of ids) {
+      const t0 = performance.now();
+      engine.enqueueOptimisticMutation({
+        mutationId: `m${++n}`,
+        name: "sendMessage",
+        input: { threadId: id, messageId: `msg${n}`, runId: `run${n}`, text: `message ${n} `.repeat(8) },
+        createdAtMs: now(),
+      });
+      sendTimes.push(performance.now() - t0);
+    }
+  }
+  const listTimes: number[] = [];
+  const snapTimes: number[] = [];
+  for (let i = 0; i < 50; i++) {
+    let t0 = performance.now();
+    engine.runQuery(getThreads, {});
+    listTimes.push(performance.now() - t0);
+    t0 = performance.now();
+    engine.runQuery(getThreadSnapshot, { threadId: ids[i % ids.length]!, nowMs: now() });
+    snapTimes.push(performance.now() - t0);
+  }
+  return {
+    level,
+    messagesPerThread,
+    optimisticSendMessage: stat(sendTimes),
+    optimisticCreateThread: stat(createTimes),
+    threadListQuery: stat(listTimes),
+    threadSnapshotQuery: stat(snapTimes),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Report
+// ---------------------------------------------------------------------------------------------
+
+const NOT_MEASURED: ReadonlyArray<readonly [string, string]> = [
+  ["Cloudflare container cold start / wake latency", "needs a deployed Cloudflare Sandbox; the local stand-in is a temp directory"],
+  ["OpenSandbox + Cloudflare Tunnel round-trip and exec latency", "needs a real user machine behind a tunnel"],
+  ["Checkpoint upload / restore time against R2", "R2 is in-memory here; only the local tar/restore CPU time above is real"],
+  ["Durable Object wall-clock duration, request counts and billed GB-s", "needs deployed Durable Objects; commits/thread above are revision counts, not billed rows"],
+  ["Workers AI latency, token throughput and cost", "the model is scripted"],
+  ["Browser rendering, WebSocket fan-out and real network sync latency", "no browser or network; sync bytes above are serialized message sizes"],
+  ["Dollar cost of any run", "no real usage was incurred; see the usage report for estimates derived from list prices"],
+];
+
+function row(cells: readonly string[]): string {
+  return `| ${cells.join(" | ")} |`;
+}
+
+function render(report: {
+  exec: ExecutionRun[];
+  reasoning: ReasoningRun[];
+  client: ClientRun[];
+  violations: string[];
+}): string {
+  const out: string[] = [
+    "# Starling benchmarks",
+    "",
+    `Generated ${new Date().toISOString()} on Node ${process.version}, ${platform()} ${release()} (${arch()}), ${cpus()[0]?.model ?? "unknown CPU"} × ${cpus().length}.`,
+    "",
+    "All numbers below were measured in-process on this host (see the header of `scripts/run-benchmarks.ts`).",
+    "Rows listed under *Not measured* need real infrastructure and are deliberately absent from the numbers.",
+    "",
+    "Reading the wall-clock rows: every simulated Durable Object runs on this one Node thread, so N concurrent threads",
+    "contend for a single CPU here, which production Durable Objects do not. Treat them as relative cost of the logic,",
+    "not as a prediction of production latency. The cloud scenario caps concurrent sandboxes at the schema maximum (10),",
+    "so at 15 threads five are refused (`exec refused`): that is the spend/concurrency limit working, not a failure.",
+    "",
+    "## Executing threads (lazy sandbox, checkpoint, restore on fresh compute)",
+    "",
+  ];
+  for (const backend of ["cloudflare (local stand-in)", "own machine (local stand-in)"] as const) {
+    const runs = report.exec.filter((r) => r.backend === backend);
+    if (runs.length === 0) continue;
+    out.push(`### ${backend}`, "", row(["Metric", ...runs.map((r) => `${r.level} thread${r.level > 1 ? "s" : ""}`)]), row(["---", ...runs.map(() => "---:")]));
+    const line = (label: string, f: (r: ExecutionRun) => string) => out.push(row([label, ...runs.map(f)]));
+    line("createThread (User DO mutation), ms", (r) => (r.createThread ? `${ms(r.createThread.p50)} / ${ms(r.createThread.p95)}` : "—"));
+    line("sendMessage accepted (Thread DO mutation), ms", (r) => (r.sendMessage ? `${ms(r.sendMessage.p50)} / ${ms(r.sendMessage.p95)}` : "—"));
+    line("first turn, all threads concurrently, wall ms", (r) => ms(r.firstTurnWallMs));
+    line("exec completed / refused", (r) => `${r.execCompleted} / ${r.execRefused}`);
+    line("environments allocated (first turn)", (r) => String(r.allocations));
+    line("User DO commits per thread (first turn)", (r) => r.userCommitsPerThread.toFixed(1));
+    line("Thread DO commits per thread (first turn)", (r) => r.threadCommitsPerThread.toFixed(1));
+    line("sync patches: messages / bytes", (r) => `${r.sync.patchMessages} / ${r.sync.patchBytes}`);
+    line("sync stream deltas: messages / bytes", (r) => `${r.sync.deltaMessages} / ${r.sync.deltaBytes}`);
+    line("checkpoint & sleep, all threads, wall ms", (r) => ms(r.checkpointAndSleepWallMs));
+    line("checkpoint store: objects / bytes", (r) => `${r.checkpointStore.objects} / ${r.checkpointStore.bytes}`);
+    line("restore on fresh compute + turn, wall ms", (r) => ms(r.restoreTurnWallMs));
+    line("workspaces restored intact", (r) => `${r.restoredIntact} / ${r.level - r.execRefused}`);
+    line("environments allocated (after restore)", (r) => String(r.allocationsAfterRestore));
+    line("pending alarms after 3 h idle", (r) => String(r.idleAlarmsAfter3h));
+    line("sandbox seconds billed during 3 h idle", (r) => String(r.idleBilledSecondsDuring3hIdle));
+    out.push("");
+    const kinds = new Set(runs.flatMap((r) => Object.keys(r.opLatency)));
+    out.push("User DO op latency by kind, p50 / p95 ms (in-process; no network hop):", "", row(["Op", ...runs.map((r) => `${r.level}`)]), row(["---", ...runs.map(() => "---:")]));
+    for (const kind of [...kinds].sort()) {
+      out.push(row([kind, ...runs.map((r) => { const s = r.opLatency[kind]; return s ? `${ms(s.p50)} / ${ms(s.p95)} (n=${s.n})` : "—"; })]));
+    }
+    out.push("");
   }
 
-  lines.push(
-    "",
-    `Overall CI regression budget check: **${report.allPassed ? "PASS" : "FAIL"}**`,
-    "",
-    "## JSON Report",
-    "",
-    "```json",
-    JSON.stringify(report, null, 2),
-    "```",
-  );
+  out.push("## Reasoning-only threads (must not allocate compute)", "", row(["Threads", "wall ms", "environments allocated", "lease ops", "User DO commits/thread"]), row(["---:", "---:", "---:", "---:", "---:"]));
+  for (const r of report.reasoning) out.push(row([String(r.level), ms(r.wallMs), String(r.allocations), String(r.leaseOps), r.userCommitsPerThread.toFixed(1)]));
 
-  return lines.join("\n");
+  out.push("", "## Browser replica (local SQLite, optimistic mutations)", "", row(["Threads (× messages)", "optimistic sendMessage", "optimistic createThread", "thread list query", "thread snapshot query"]), row(["---", "---", "---", "---", "---"]));
+  for (const r of report.client) {
+    out.push(row([`${r.level} × ${r.messagesPerThread}`, fmt(r.optimisticSendMessage), fmt(r.optimisticCreateThread), fmt(r.threadListQuery), fmt(r.threadSnapshotQuery)]));
+  }
+  out.push("(`node:sqlite` stands in for the browser's SQLite WASM; browser numbers are not measured.)", "", "## Not measured", "", row(["Item", "Why"]), row(["---", "---"]));
+  for (const [item, why] of NOT_MEASURED) out.push(row([item, why]));
+
+  out.push("", `## Invariants: ${report.violations.length === 0 ? "all held" : "VIOLATED"}`, "");
+  for (const v of report.violations) out.push(`- ${v}`);
+  out.push("", "<details><summary>Raw JSON</summary>", "", "```json", JSON.stringify({ exec: report.exec, reasoning: report.reasoning, client: report.client }, null, 2), "```", "</details>");
+  return out.join("\n");
 }
 
-const report = await runBenchmarks();
-console.log(formatMarkdownReport(report));
-if (!report.allPassed) {
-  process.exitCode = 1;
+// ---------------------------------------------------------------------------------------------
+
+const exec: ExecutionRun[] = [];
+const reasoning: ReasoningRun[] = [];
+const client: ClientRun[] = [];
+const violations: string[] = [];
+
+for (const level of LEVELS) {
+  exec.push(await runExecution(level, "machine"));
+  exec.push(await runExecution(level, "cloud"));
+  reasoning.push(await runReasoningOnly(level));
+  client.push(runClient(level));
 }
+
+for (const r of exec) {
+  const where = `${r.backend}, ${r.level} thread(s)`;
+  if (r.execCompleted + r.execRefused !== r.level) violations.push(`${where}: expected ${r.level} exec results, got ${r.execCompleted + r.execRefused}`);
+  if (r.allocations !== r.execCompleted) violations.push(`${where}: ${r.allocations} environments for ${r.execCompleted} executing threads (expected one each)`);
+  if (r.allocationsAfterRestore !== r.allocations + r.restoredIntact) violations.push(`${where}: restore allocated ${r.allocationsAfterRestore - r.allocations} environments for ${r.restoredIntact} restored threads`);
+  if (r.restoredIntact !== r.execCompleted) violations.push(`${where}: only ${r.restoredIntact}/${r.execCompleted} workspaces restored intact`);
+  if (r.idleBilledSecondsDuring3hIdle !== 0) violations.push(`${where}: ${r.idleBilledSecondsDuring3hIdle}s billed while idle`);
+  if (r.idleAlarmsAfter3h !== 0) violations.push(`${where}: ${r.idleAlarmsAfter3h} alarms still pending after idle release`);
+}
+for (const r of reasoning) {
+  if (r.allocations !== 0 || r.leaseOps !== 0) violations.push(`reasoning-only, ${r.level} thread(s): ${r.allocations} allocations, ${r.leaseOps} lease ops (expected 0)`);
+}
+
+console.log(render({ exec, reasoning, client, violations }));
+if (violations.length > 0) process.exitCode = 1;

@@ -4,7 +4,7 @@
  * Runs natively on Node 24/26 TypeScript stripping with zero external build step.
  *
  * Enforces:
- *  1. Zero circular imports across `src/` (including `@sync/` alias)
+ *  1. Zero circular runtime imports across `src/` (type-only imports are erased and ignored)
  *  2. Pure `src/domain/` boundary (no worker/web/sync/integrations/cloudflare/node:fs/child_process/HTTP clients)
  *  3. Zero raw hex (#xxx) or rgb()/rgba()/hsl()/hsla() colors in `src/web/` outside `src/web/styles/theme.css`
  *  4. Zero competing DB, infra, frontend state/query, external AI SDK, or legacy GitHub OAuth dependencies
@@ -12,6 +12,9 @@
  *  6. Clerk exclusive authentication & zero integrated viewers in `src/`
  *  7. SQLite replication boundary enforcement (`src/sync/schema.ts`, `primitives.ts`, `react.tsx`)
  *  8. Canonical product vocabulary & glossary integrity (`docs/GLOSSARY.md`, `ThreadSection`, `ThreadsPane.tsx`)
+ *  9. Exactly two app-owned Durable Objects (UserDO, ThreadDO) plus the ComputeHost container host;
+ *     wrangler.jsonc binds/migrates only those and no competing storage (D1/KV/Hyperdrive/Queues/...)
+ * 10. Host-agnostic runtimes and stores import nothing Cloudflare-specific (they run unchanged in the in-process World)
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -58,19 +61,21 @@ function stripComments(source: string): string {
     .replace(/(^|[^:\\])\/\/[^\n]*/g, (match, prefix: string) => prefix + " ".repeat(match.length - prefix.length));
 }
 
-function extractModuleSpecifiers(source: string): string[] {
+function extractModuleSpecifiers(source: string, options: { runtimeOnly?: boolean } = {}): string[] {
   const cleaned = stripComments(source);
   const specifiers: string[] = [];
-  const patterns: readonly RegExp[] = [
-    /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g,
-    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
-  ];
-  for (const regex of patterns) {
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(cleaned)) !== null) {
-      const spec = match[1];
-      if (spec) specifiers.push(spec);
-    }
+  const staticPattern = /\b(?:import|export)\s+(type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g;
+  let match: RegExpExecArray | null;
+  while ((match = staticPattern.exec(cleaned)) !== null) {
+    const spec = match[2];
+    if (!spec) continue;
+    // `import type` / `export type` are erased at compile time: they cannot form a runtime cycle.
+    if (options.runtimeOnly && match[1]) continue;
+    specifiers.push(spec);
+  }
+  const dynamicPattern = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
+  while ((match = dynamicPattern.exec(cleaned)) !== null) {
+    if (match[1]) specifiers.push(match[1]);
   }
   return specifiers;
 }
@@ -140,7 +145,7 @@ function checkCircularImports(srcFiles: readonly string[]): CheckResult {
   const graph = new Map<string, string[]>();
   for (const file of srcFiles) {
     const content = readFileSync(file, "utf8");
-    const specs = extractModuleSpecifiers(content);
+    const specs = extractModuleSpecifiers(content, { runtimeOnly: true });
     const deps: string[] = [];
     for (const spec of specs) {
       const resolved = resolveSrcImport(file, spec);
@@ -189,7 +194,7 @@ function checkCircularImports(srcFiles: readonly string[]): CheckResult {
     }
   }
 
-  return { name: "Zero circular imports in src/", violations };
+  return { name: "Zero circular runtime imports in src/ (type-only imports erased)", violations };
 }
 
 // ----------------------------------------------------------------------------
@@ -226,6 +231,7 @@ function checkDomainPurity(): CheckResult {
   ]);
 
   const forbiddenPrefixes = [
+    "node:",
     "cloudflare:",
     "@worker/",
     "@web/",
@@ -311,6 +317,35 @@ function checkWebColorTokens(): CheckResult {
   };
 }
 
+/** Parses wrangler.jsonc (comments and trailing commas are stripped outside of strings only). */
+function readWranglerConfig(): Record<string, unknown> | null {
+  const wranglerPath = path.join(ROOT, "wrangler.jsonc");
+  if (!existsSync(wranglerPath)) return null;
+  const text = readFileSync(wranglerPath, "utf8");
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i] as string;
+    const n = text[i + 1];
+    if (inString) {
+      out += c;
+      if (c === "\\") out += text[++i] ?? "";
+      else if (c === '"') inString = false;
+    } else if (c === '"') {
+      inString = true;
+      out += c;
+    } else if (c === "/" && n === "/") {
+      while (i < text.length && text[i] !== "\n") i++;
+      out += "\n";
+    } else if (c === "/" && n === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++;
+      i++;
+    } else out += c;
+  }
+  return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1")) as Record<string, unknown>;
+}
+
 // ----------------------------------------------------------------------------
 // Check 4: Zero competing DB/infra/state/AI/OAuth dependencies
 // ----------------------------------------------------------------------------
@@ -382,20 +417,6 @@ function checkNoCompetingInfraDeps(): CheckResult {
       if (bannedPackages.has(depName)) {
         violations.push(`package.json (${section}): disallowed dependency '${depName}'`);
       }
-    }
-  }
-
-  const wranglerPath = path.join(ROOT, "wrangler.jsonc");
-  if (existsSync(wranglerPath)) {
-    const wranglerText = stripComments(readFileSync(wranglerPath, "utf8"));
-    const bannedBindings = ["d1_databases", "kv_namespaces", "hyperdrive", "queues"];
-    for (const binding of bannedBindings) {
-      if (new RegExp(`"${binding}"\\s*:`).test(wranglerText)) {
-        violations.push(`wrangler.jsonc: competing Cloudflare storage/queue binding '${binding}' is disallowed`);
-      }
-    }
-    if (/"ThreadDO"\b|"THREADS"\b/.test(wranglerText)) {
-      violations.push("wrangler.jsonc: legacy ThreadDO/THREADS binding is disallowed (2-DO architecture: UserDO + SandboxDO only)");
     }
   }
 
@@ -681,6 +702,150 @@ function checkCanonicalVocabulary(): CheckResult {
   return { name: "Canonical product vocabulary & glossary", violations };
 }
 
+// ----------------------------------------------------------------------------
+// Check 9: Exactly two app-owned Durable Objects (+ the ComputeHost container host); no competing storage
+// ----------------------------------------------------------------------------
+const APP_DURABLE_OBJECTS = ["ThreadDO", "UserDO"] as const;
+const ALLOWED_DURABLE_OBJECT_CLASSES = new Set<string>([...APP_DURABLE_OBJECTS, "ComputeHost"]);
+const BANNED_WRANGLER_BINDINGS = [
+  "d1_databases",
+  "kv_namespaces",
+  "hyperdrive",
+  "queues",
+  "vectorize",
+  "analytics_engine_datasets",
+  "pipelines",
+  "workflows",
+  "services",
+  "dispatch_namespaces",
+];
+
+function checkDurableObjectBudget(srcFiles: readonly string[]): CheckResult {
+  const violations: string[] = [];
+
+  // 9a. Source: every class extending DurableObject is on the allow-list, and both app DOs exist.
+  const found = new Set<string>();
+  for (const file of srcFiles) {
+    const cleaned = stripComments(readFileSync(file, "utf8"));
+    for (const m of cleaned.matchAll(/\bclass\s+([A-Za-z0-9_]+)\s+extends\s+(?:DurableObject|Agent|Server|Sandbox|DurableObjectBase)\b/g)) {
+      const name = m[1] as string;
+      found.add(name);
+      if (!ALLOWED_DURABLE_OBJECT_CLASSES.has(name)) {
+        violations.push(`${rel(file)}: Durable Object class '${name}' is not allowed (only ${[...ALLOWED_DURABLE_OBJECT_CLASSES].join(", ")})`);
+      }
+    }
+  }
+  for (const name of ALLOWED_DURABLE_OBJECT_CLASSES) {
+    if (!found.has(name)) violations.push(`src/worker: required Durable Object class '${name}' is missing`);
+  }
+
+  // 9b. The Worker entry exports exactly those classes.
+  const indexPath = path.join(SRC_DIR, "worker", "index.ts");
+  if (existsSync(indexPath)) {
+    const text = stripComments(readFileSync(indexPath, "utf8"));
+    const exported = new Set<string>();
+    for (const m of text.matchAll(/\bexport\s*\{([^}]*)\}/g)) {
+      for (const part of (m[1] as string).split(",")) {
+        const name = part.trim().split(/\s+as\s+/).pop();
+        if (name) exported.add(name);
+      }
+    }
+    for (const required of ALLOWED_DURABLE_OBJECT_CLASSES) {
+      if (!exported.has(required)) violations.push(`src/worker/index.ts: must export Durable Object class '${required}'`);
+    }
+    for (const name of exported) {
+      if (/DO$/.test(name) && !ALLOWED_DURABLE_OBJECT_CLASSES.has(name)) {
+        violations.push(`src/worker/index.ts: exports unexpected Durable Object class '${name}'`);
+      }
+    }
+  }
+
+  // 9c. wrangler.jsonc: bindings, migrations and containers reference only the allowed classes; no competing storage.
+  let config: Record<string, unknown> | null = null;
+  try {
+    config = readWranglerConfig();
+  } catch (error) {
+    violations.push(`wrangler.jsonc: not parseable (${error instanceof Error ? error.message : String(error)})`);
+  }
+  if (config) {
+    const scopes: { label: string; cfg: Record<string, unknown> }[] = [{ label: "wrangler.jsonc", cfg: config }];
+    const envs = (config.env ?? {}) as Record<string, Record<string, unknown>>;
+    for (const [envName, cfg] of Object.entries(envs)) scopes.push({ label: `wrangler.jsonc env.${envName}`, cfg });
+    for (const { label, cfg } of scopes) {
+      for (const binding of BANNED_WRANGLER_BINDINGS) {
+        if (binding in cfg) violations.push(`${label}: competing Cloudflare binding '${binding}' is disallowed`);
+      }
+      const bindings = ((cfg.durable_objects as { bindings?: { class_name: string }[] } | undefined)?.bindings ?? []).map((b) => b.class_name);
+      if (cfg !== config || bindings.length > 0) {
+        for (const c of bindings) {
+          if (!ALLOWED_DURABLE_OBJECT_CLASSES.has(c)) violations.push(`${label}: durable_objects binding for '${c}' is not allowed`);
+        }
+        for (const c of ALLOWED_DURABLE_OBJECT_CLASSES) {
+          if (!bindings.includes(c)) violations.push(`${label}: durable_objects binding for '${c}' is missing`);
+        }
+      }
+      // Live classes after replaying migrations.
+      const live = new Set<string>();
+      for (const mig of (cfg.migrations ?? []) as { new_sqlite_classes?: string[]; new_classes?: string[]; deleted_classes?: string[]; renamed_classes?: { from: string; to: string }[] }[]) {
+        for (const c of [...(mig.new_sqlite_classes ?? []), ...(mig.new_classes ?? [])]) live.add(c);
+        for (const c of mig.deleted_classes ?? []) live.delete(c);
+        for (const r of mig.renamed_classes ?? []) {
+          live.delete(r.from);
+          live.add(r.to);
+        }
+      }
+      if (live.size > 0) {
+        for (const c of live) if (!ALLOWED_DURABLE_OBJECT_CLASSES.has(c)) violations.push(`${label}: migrations leave unexpected live class '${c}'`);
+        for (const c of ALLOWED_DURABLE_OBJECT_CLASSES) if (!live.has(c)) violations.push(`${label}: migrations never create '${c}'`);
+      }
+    }
+  }
+
+  return { name: "Exactly two app Durable Objects (UserDO, ThreadDO) + ComputeHost; no competing storage bindings", violations };
+}
+
+// ----------------------------------------------------------------------------
+// Check 10: Host-agnostic runtimes import nothing Cloudflare/HTTP-framework specific
+// ----------------------------------------------------------------------------
+function checkRuntimeHostAgnostic(): CheckResult {
+  const violations: string[] = [];
+  const files = [
+    "worker/user-runtime.ts",
+    "worker/thread-runtime.ts",
+    "worker/user-store.ts",
+    "worker/thread-store.ts",
+    "worker/agent-runtime.ts",
+    "worker/sandbox-session.ts",
+  ];
+  const forbidden = ["cloudflare:", "@cloudflare/", "hono", "@clerk/", "react"];
+  for (const f of files) {
+    const full = path.join(SRC_DIR, f);
+    if (!existsSync(full)) {
+      violations.push(`src/${f} is missing`);
+      continue;
+    }
+    for (const spec of extractModuleSpecifiers(readFileSync(full, "utf8"))) {
+      if (forbidden.some((p) => spec === p || spec.startsWith(p.endsWith(":") || p.endsWith("/") ? p : `${p}/`))) {
+        violations.push(`src/${f}: host-agnostic module must not import '${spec}'`);
+      }
+      if (/\.\/(?:user|thread)-do\.ts$|\.\/env\.ts$|\.\/app\.ts$|\.\/index\.ts$/.test(spec)) {
+        violations.push(`src/${f}: host-agnostic module must not import the host adapter '${spec}'`);
+      }
+    }
+  }
+  // User DO never runs agent loops: user-runtime/user-store must not import the agent/AI modules.
+  for (const f of ["worker/user-runtime.ts", "worker/user-store.ts"]) {
+    const full = path.join(SRC_DIR, f);
+    if (!existsSync(full)) continue;
+    for (const spec of extractModuleSpecifiers(readFileSync(full, "utf8"))) {
+      if (/agent-runtime|sandbox-session|workers-ai\/agent|thread-runtime|thread-store/.test(spec)) {
+        violations.push(`src/${f}: the User DO must not run agent loops or sandbox sessions (imports '${spec}')`);
+      }
+    }
+  }
+  return { name: "Host-agnostic runtimes import no Cloudflare modules; User DO never runs agent loops", violations };
+}
+
 function main(): void {
   const startedAt = performance.now();
   const srcFiles = walkFiles(SRC_DIR, new Set([".ts", ".tsx"]));
@@ -694,6 +859,8 @@ function main(): void {
     checkClerkAndZeroViewers(srcFiles),
     checkSqliteReplicationBoundary(),
     checkCanonicalVocabulary(),
+    checkDurableObjectBudget(srcFiles),
+    checkRuntimeHostAgnostic(),
   ];
 
   let totalViolations = 0;

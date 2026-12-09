@@ -72,6 +72,11 @@ export function isClerkConfigured(config: ClerkAuthConfig): boolean {
   return Boolean(config.secretKey?.trim() && config.publishableKey?.trim());
 }
 
+/** WebSocket upgrade routes (browsers cannot set Authorization headers on them): the user hub and per-thread hubs. */
+export function isSyncSocketPath(pathname: string): boolean {
+  return pathname === "/api/sync/user/ws" || /^\/api\/sync\/threads\/[^/]+\/ws$/.test(pathname);
+}
+
 /**
  * Extracts a Clerk session JWT from either `Authorization: Bearer <token>` or,
  * for WebSocket upgrade routes where browsers cannot set custom Authorization headers,
@@ -85,7 +90,7 @@ export function extractSessionToken(request: Request): string | null {
   }
   try {
     const url = new URL(request.url);
-    if (url.pathname === "/api/sync/ws") {
+    if (isSyncSocketPath(url.pathname)) {
       const qsToken = url.searchParams.get("token")?.trim();
       if (qsToken) return qsToken;
     }
@@ -117,7 +122,7 @@ export async function authenticateClerkRequest(
   // WebSocket constructors do not support custom Authorization headers.
   const explicitToken = extractSessionToken(request);
   const url = safeParseUrl(request.url);
-  if (explicitToken && url?.pathname === "/api/sync/ws") {
+  if (explicitToken && url && isSyncSocketPath(url.pathname)) {
     try {
       const verifyFn = deps?.verifyTokenImpl ?? verifyToken;
       const payload = await verifyFn(explicitToken, {
