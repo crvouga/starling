@@ -13,19 +13,21 @@
  * What is local: Durable Object / R2 state (persisted in `.wrangler/real-dev/state`).
  * Not available locally: GitHub webhooks (GitHub cannot reach localhost) and own-machine enrollment.
  *
- * One-time setup (the script checks each and tells you what is missing):
- *   1. Docker running.
- *   2. `npx wrangler login` (Workers AI needs your Cloudflare account).
- *   3. `.dev.vars` in the repo root with the Clerk DEVELOPMENT keys:
+ * Setup is automatic. Every run:
+ *   1. Installs dependencies when package-lock.json changed (`npm ci`).
+ *   2. Checks Docker (tries to start Docker Desktop if it is installed but stopped).
+ *   3. Logs in to Cloudflare if needed (`wrangler login` opens your browser) — Workers AI runs on your account.
+ *   4. Fetches the Clerk DEVELOPMENT keys into `.dev.vars` if they are missing (`clerk env pull`; runs
+ *      `clerk auth login` in your browser first if needed). You can also write them by hand:
  *        CLERK_PUBLISHABLE_KEY=pk_test_...
  *        CLERK_SECRET_KEY=sk_test_...
- *      (Clerk Dashboard → app_3NDv5ePG46m06SIFWzAEdUqx9oY → Development → API keys.)
  *
  * Flags: --port <n> (default 8787), --fresh (wipe local state first).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,6 +48,13 @@ const STATE_DIR = resolve(".wrangler/real-dev");
 const WRANGLER = resolve("node_modules/.bin/wrangler");
 const VITE = resolve("node_modules/.bin/vite");
 const APP_ORIGIN = `http://localhost:${port}`;
+const CLERK_APP_ID = "app_3NDv5ePG46m06SIFWzAEdUqx9oY";
+const DEV_VARS = resolve(".dev.vars");
+const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+
+function step(text: string): void {
+  console.log(`  • ${text}`);
+}
 
 function fail(lines: string[]): never {
   console.error(`\n  ✘ ${lines[0]}`);
@@ -81,44 +90,136 @@ function portFree(p: number): Promise<boolean> {
 }
 
 // ---------------------------------------------------------------------------
-// Preflight: every missing piece is reported with the exact fix.
+// Setup: each step fixes itself when it can, and otherwise prints the exact fix.
 // ---------------------------------------------------------------------------
-function preflight(): Record<string, string> {
-  if (!existsSync(WRANGLER)) fail(["Dependencies are not installed.", "Run: npm ci"]);
+function ensureDependencies(): void {
+  const lock = readFileSync("package-lock.json");
+  const stamp = createHash("sha256").update(lock).update(process.versions.modules).digest("hex");
+  const stampFile = resolve("node_modules/.starling-install");
+  const current = existsSync(stampFile) ? readFileSync(stampFile, "utf8") : "";
+  if (current === stamp && existsSync(WRANGLER) && existsSync(VITE)) return;
+  step("Installing dependencies (npm ci)…");
+  const r = spawnSync("npm", ["ci", "--no-audit", "--no-fund"], { stdio: "inherit" });
+  if (r.status !== 0) fail(["`npm ci` failed (see above)."]);
+  writeFileSync(stampFile, stamp);
+}
 
-  const docker = spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], { encoding: "utf8" });
-  if (docker.status !== 0) {
-    fail(["Docker is not running (sandboxes run as local containers).", "Start Docker, then try again."]);
+function dockerRunning(): boolean {
+  return spawnSync("docker", ["info", "--format", "{{.ServerVersion}}"], { encoding: "utf8" }).status === 0;
+}
+
+async function ensureDocker(): Promise<void> {
+  if (dockerRunning()) return;
+  if (spawnSync("docker", ["--version"]).status !== 0) {
+    fail(["Docker is not installed (sandboxes run as local containers).", "Install Docker, then run this again."]);
   }
-
-  const who = spawnSync(WRANGLER, ["whoami"], { encoding: "utf8", env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
-  const whoText = `${who.stdout}\n${who.stderr}`;
-  if (who.status !== 0 || /not authenticated/i.test(whoText)) {
+  step("Docker is not running — trying to start it…");
+  if (process.platform === "darwin") spawnSync("open", ["-a", "Docker"]);
+  else spawnSync("systemctl", ["--user", "start", "docker-desktop"], { stdio: "ignore" });
+  for (let i = 0; i < 60 && !dockerRunning(); i++) await new Promise((r) => setTimeout(r, 2000));
+  if (!dockerRunning()) {
     fail([
-      "Wrangler is not logged in to Cloudflare (Workers AI runs on your account).",
-      "Run: npx wrangler login",
-      "(or export CLOUDFLARE_API_TOKEN with Workers AI access)",
+      "Docker is still not running.",
+      process.platform === "linux" ? "Start it with: sudo systemctl start docker" : "Start Docker Desktop.",
+      "Then run this again.",
     ]);
   }
+}
 
-  const vars = { ...parseDotenv(resolve(".dev.vars")), ...pickEnv(["CLERK_PUBLISHABLE_KEY", "CLERK_SECRET_KEY", "CLERK_JWT_KEY"]) };
-  const pk = vars.CLERK_PUBLISHABLE_KEY?.trim();
-  const sk = vars.CLERK_SECRET_KEY?.trim();
-  if (!pk || !sk) {
-    fail([
-      "Clerk development keys are missing.",
-      "Create .dev.vars in the repo root (it is gitignored) with:",
-      "  CLERK_PUBLISHABLE_KEY=pk_test_...",
-      "  CLERK_SECRET_KEY=sk_test_...",
-      "Clerk Dashboard → app_3NDv5ePG46m06SIFWzAEdUqx9oY → Development instance → API keys.",
-    ]);
+function wranglerLoggedIn(): boolean {
+  const who = spawnSync(WRANGLER, ["whoami"], {
+    encoding: "utf8",
+    env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+  });
+  return who.status === 0 && !/not authenticated/i.test(`${who.stdout}\n${who.stderr}`);
+}
+
+function ensureCloudflare(): void {
+  if (wranglerLoggedIn()) return;
+  if (!interactive) {
+    fail(["Not logged in to Cloudflare (Workers AI runs on your account).", "Run: npx wrangler login"]);
   }
+  step("Logging in to Cloudflare (Workers AI runs on your account) — finish in your browser…");
+  spawnSync(WRANGLER, ["login"], { stdio: "inherit", env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
+  if (!wranglerLoggedIn()) fail(["Cloudflare login did not complete.", "Run: npx wrangler login"]);
+}
+
+/** The Clerk CLI: a global `clerk` if installed, otherwise the latest via npx. */
+function clerk(args: string[], opts: { inherit?: boolean } = {}) {
+  const global = spawnSync("clerk", ["--version"], { stdio: "ignore" }).status === 0;
+  const [cmd, base] = global ? ["clerk", [] as string[]] : ["npx", ["-y", "clerk@latest"]];
+  return spawnSync(cmd, [...base, ...args], opts.inherit ? { stdio: "inherit" } : { encoding: "utf8" });
+}
+
+function pullClerkDevKeys(): { pk?: string; sk?: string; authRequired: boolean } {
+  const r = clerk(["env", "pull", "--app", CLERK_APP_ID, "--instance", "dev", "--print"]);
+  const out = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
+  const lines = out.split(/\r?\n/);
+  const find = (suffix: string) =>
+    lines
+      .map((l) => l.trim().match(/^(?:export\s+)?([A-Z0-9_]+)=(.*)$/))
+      .find((m) => m && m[1]!.endsWith(suffix))?.[2]
+      ?.replace(/^["']|["']$/g, "");
+  return {
+    pk: find("CLERK_PUBLISHABLE_KEY"),
+    sk: find("CLERK_SECRET_KEY"),
+    authRequired: /auth_required|not (logged in|authenticated)/i.test(out),
+  };
+}
+
+function writeDevVars(updates: Record<string, string>): void {
+  // Keep every other line (comments, other vars); replace only the keys being written.
+  const existing = existsSync(DEV_VARS) ? readFileSync(DEV_VARS, "utf8").split(/\r?\n/) : [];
+  const isUpdated = (line: string) =>
+    Object.keys(updates).some((k) => new RegExp(`^\\s*(export\\s+)?${k}=`).test(line));
+  const kept = existing.filter((line) => !isUpdated(line));
+  while (kept.length > 0 && kept[kept.length - 1]!.trim() === "") kept.pop();
+  const lines = [...kept, ...Object.entries(updates).map(([k, v]) => `${k}=${v}`)];
+  writeFileSync(DEV_VARS, `${lines.join("\n")}\n`, { mode: 0o600 });
+}
+
+function ensureClerkKeys(): Record<string, string> {
+  let vars = { ...parseDotenv(DEV_VARS), ...pickEnv(["CLERK_PUBLISHABLE_KEY", "CLERK_SECRET_KEY", "CLERK_JWT_KEY"]) };
+  if (!vars.CLERK_PUBLISHABLE_KEY?.trim() || !vars.CLERK_SECRET_KEY?.trim()) {
+    step("Fetching Clerk development keys…");
+    let pulled = pullClerkDevKeys();
+    if ((!pulled.pk || !pulled.sk) && pulled.authRequired && interactive) {
+      step("Logging in to Clerk — finish in your browser…");
+      clerk(["auth", "login"], { inherit: true });
+      pulled = pullClerkDevKeys();
+    }
+    if (!pulled.pk || !pulled.sk) {
+      fail([
+        "Could not fetch the Clerk development keys.",
+        "Log in with: npx -y clerk@latest auth login   (then run this again)",
+        "or write .dev.vars by hand (Clerk → " + CLERK_APP_ID + " → Development → API keys):",
+        "  CLERK_PUBLISHABLE_KEY=pk_test_...",
+        "  CLERK_SECRET_KEY=sk_test_...",
+      ]);
+    }
+    writeDevVars({ CLERK_PUBLISHABLE_KEY: pulled.pk, CLERK_SECRET_KEY: pulled.sk });
+    step("Saved Clerk development keys to .dev.vars (gitignored).");
+    vars = { ...parseDotenv(DEV_VARS), ...pickEnv(["CLERK_PUBLISHABLE_KEY", "CLERK_SECRET_KEY", "CLERK_JWT_KEY"]) };
+  }
+  const pk = vars.CLERK_PUBLISHABLE_KEY!.trim();
+  const sk = vars.CLERK_SECRET_KEY!.trim();
   if (!pk.startsWith("pk_test_") || !sk.startsWith("sk_test_")) {
     fail([
       "Use the Clerk DEVELOPMENT keys (pk_test_ / sk_test_), not production keys.",
       "Production instances only accept starling.codes, and local testing must never touch production users.",
+      "Fix .dev.vars, or delete those two lines to fetch the development keys automatically.",
     ]);
   }
+  return vars;
+}
+
+async function setup(): Promise<Record<string, string>> {
+  console.log("\n  Starling Localhost — setup");
+  ensureDependencies();
+  await ensureDocker();
+  ensureCloudflare();
+  const vars = ensureClerkKeys();
+  step("Docker, Cloudflare and Clerk are ready.");
   return vars;
 }
 
@@ -194,7 +295,7 @@ function writeConfig(userVars: Record<string, string>): string {
 
 // ---------------------------------------------------------------------------
 async function main(): Promise<void> {
-  const userVars = preflight();
+  const userVars = await setup();
   for (const p of [port, inspectorPort]) {
     if (!(await portFree(p))) {
       fail([`Port ${p} is already in use.`, `Stop whatever holds it (ss -ltnp | grep :${p}) or pass --port <n>.`]);

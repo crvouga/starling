@@ -20,17 +20,11 @@ Requires **Node.js `>= 22.12`** (verified on Node 24 and 26) and **Docker**.
 
 `npm run Localhost` runs the **production Worker against real development resources**: workerd via `wrangler dev` (User/Thread Durable Objects, sync, the agent loop), **Clerk** sign-in with GitHub (development instance), the real **GitHub API** with your token, **Cloudflare Workers AI** on your account, and sandboxes as **Cloudflare Containers in local Docker**. State persists in `.wrangler/real-dev/state` (`--fresh` wipes it).
 
-One-time setup (the script checks each step and prints the fix):
-
 ```bash
-npm ci
-npx wrangler login                     # Workers AI runs (and bills) on your Cloudflare account
-cat > .dev.vars <<'VARS'               # gitignored; Clerk -> app_3NDv5ePG46m06SIFWzAEdUqx9oY -> Development -> API keys
-CLERK_PUBLISHABLE_KEY=pk_test_...
-CLERK_SECRET_KEY=sk_test_...
-VARS
 npm run Localhost                      # http://localhost:8787
 ```
+
+That is the whole setup. On every run the script installs dependencies when `package-lock.json` changed, checks Docker (starting Docker Desktop if it is stopped), logs you in to Cloudflare if needed (`wrangler login` opens your browser; Workers AI runs and bills on your account), and fetches the Clerk **development** keys into the gitignored `.dev.vars` if they are missing (`clerk env pull`, after `clerk auth login` in your browser if needed). It refuses production Clerk keys.
 
 Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI auto-settlement needs a deployed environment) and own-machine enrollment. The first sandbox builds `container/Dockerfile`, which takes a few minutes.
 
