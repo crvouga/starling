@@ -22,9 +22,9 @@ Starling has exactly three primary panes (displayed as resizable side-by-side co
 
 The entire IDE is operable from the keyboard (see the **Keyboard-First IDE** section of the README). Shortcuts follow desktop IDE conventions (`⌘K`/`⌘⇧P` palette, `⌘P` quick open, `⌘B`/`⌘⌥B` sidebars, `⌘,` settings). Holding the command modifier (`⌘` / `Ctrl`) reveals each control's shortcut on screen; `⌘/` or `?` opens the full cheat sheet. Focus moves between the **Threads**, **Thread**, and **Resources** panes with `⌘⇧E` / `⌘L` / `⌘⇧R`, and every thread and resource row exposes a context menu (right-click, `M`, or the Menu key). Shortcut definitions live in one catalog (`src/web/keyboard/catalog.ts`) shared by the dispatcher, hint overlay, cheat sheet, and Command Palette.
 
-### Browser-Tab Resource Model (Zero Integrated Viewers)
+### URL Resource Model (One Resource Viewer, No Bespoke Viewers)
 
-Starling does not embed bespoke code editors, PR diff viewers, or preview `<iframe>` panes inside the IDE shell. Instead, clicking any associated **Resource** opens its canonical destination in a separate browser tab:
+Every **Resource** is a URL: its canonical destination. Starling does not build bespoke code editors or PR diff viewers. Clicking a resource opens that URL in the **Resource Viewer**, a sandboxed `<iframe>` pane beside the conversation (`src/web/components/ResourceViewer.tsx`). `⌘`/`Ctrl`/`Shift`/middle-click, or **Open in new tab**, opens it in a separate browser tab instead. Pages that refuse to be framed (`X-Frame-Options`, CSP `frame-ancestors`, checked server-side by `GET /api/frame-check`, plus hosts known to refuse such as `github.com`) open in a new tab directly, or show an "Open in new tab" button in the viewer. Destinations:
 
 - **GitHub resources** (`Repository`, `Branch`, `Pull Request`, `Issue`, `Deployment`) open directly on `github.com`.
 - **Previews** open on their isolated subdomain origin (`<sandboxId>-<port>.preview.starling.codes`) with a short-lived signed preview ticket.
@@ -102,4 +102,4 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 - Sidebar section labels must remain strictly **Attention**, **Working**, **Snoozed**, **Settled** — never "Inbox", "Ready", "Active", "Archived", "Closed", "Todo", or "Done".
 - Informational **Associations** (`role: "informational"`) never block automatic settlement; only `blocking` associations do.
 - Cancelled or failed checks never silently count as resolved.
-- Integrated viewers and embedded `<iframe>` panes inside `src/web/` are forbidden; resources always open in browser tabs.
+- The Resource Viewer (`src/web/components/ResourceViewer.tsx`) is the only `<iframe>` in `src/web/`, and it must be sandboxed; bespoke integrated viewers (editors, diff viewers) are forbidden. Resources are URLs, shown in the viewer or opened in a browser tab.

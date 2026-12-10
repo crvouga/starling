@@ -20,6 +20,7 @@ import {
   type SubAgentResult,
 } from "../../domain/conversation-feed.ts";
 import { resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
+import { resourceLinkClick, useResourceOpener } from "../resource-opener.ts";
 import type {
   QueuedCommand,
   ThreadMessage,
@@ -262,6 +263,7 @@ function FeedRow(props: ConversationFeedProps & { readonly entry: FeedEntry; rea
 
 function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMessage }) {
   const { message: msg, thread } = props;
+  const opener = useResourceOpener();
   const timestamp = new Date(msg.createdAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
   if (msg.role === "user") {
@@ -320,6 +322,7 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
                   href={resolveResourceDestinationUrl(res, thread.id)}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={resourceLinkClick(opener, res, thread.id)}
                   className="inline-flex min-h-9 max-w-full items-center gap-2 rounded-xl border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-default/60 md:min-h-8 md:text-xs"
                 >
                   <ResourceTypeIcon type={res.type} />

@@ -118,6 +118,10 @@ export const api = {
       { method: "POST", body: JSON.stringify({ port }) },
     ),
 
+  /** Whether a web page allows being shown in the resource viewer (its frame headers, checked server-side). */
+  frameCheck: (url: string) =>
+    requestJson<{ embeddable: boolean; reason?: string }>(`/api/frame-check?url=${encodeURIComponent(url)}`),
+
   // ---- External automation ----
   listAutomationCredentials: () =>
     requestJson<{ credentials: AutomationCredentialSummary[] }>("/api/automation/credentials"),

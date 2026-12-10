@@ -520,10 +520,16 @@ function checkClerkAndZeroViewers(srcFiles: readonly string[]): CheckResult {
     { label: "legacy OAuth table 'private_oauth_transactions'", regex: /\bprivate_oauth_transactions\b/ },
   ];
 
+  // Resources open by URL: the resource viewer (one sandboxed <iframe>) or a browser tab. No bespoke
+  // per-type viewers (code editors, diff viewers …), and no frames anywhere else in the UI.
+  const RESOURCE_VIEWER_FILE = path.normalize(path.join(SRC_DIR, "web", "components", "ResourceViewer.tsx"));
   const bannedViewerRules: readonly { label: string; regex: RegExp; webOnly?: boolean }[] = [
-    { label: "integrated viewer symbol 'ResourceViewer'", regex: /\bResourceViewer\b/ },
     { label: "legacy inspection metadata helper 'defaultInspectionForType'", regex: /\bdefaultInspectionForType\b/ },
-    { label: "embedded <iframe> element in src/web/", regex: /<iframe\b/i, webOnly: true },
+    {
+      label: "embedded <iframe> outside the resource viewer (src/web/components/ResourceViewer.tsx)",
+      regex: /<iframe\b/i,
+      webOnly: true,
+    },
   ];
 
   for (const file of srcFiles) {
@@ -539,6 +545,12 @@ function checkClerkAndZeroViewers(srcFiles: readonly string[]): CheckResult {
     }
     for (const rule of bannedViewerRules) {
       if (rule.webOnly && !isWebFile) continue;
+      if (normalized === RESOURCE_VIEWER_FILE && /iframe/.test(rule.label)) {
+        if (/<iframe\b/i.test(cleaned) && !/\bsandbox=/.test(cleaned)) {
+          violations.push(`${relative}: the resource viewer's <iframe> must set a sandbox attribute`);
+        }
+        continue;
+      }
       if (rule.regex.test(cleaned)) {
         violations.push(`${relative}: disallowed ${rule.label}`);
       }

@@ -166,6 +166,63 @@ export function resolveResourceDestinationUrl(
   return `${base}/resources/${encodeURIComponent(threadId)}/${encodeURIComponent(resource.id)}`;
 }
 
+/**
+ * Hosts that always refuse to be shown inside another site's frame (X-Frame-Options / CSP
+ * frame-ancestors), so their resources open in a browser tab without asking the server.
+ */
+const NEVER_FRAMED_HOSTS: readonly RegExp[] = [/(^|\.)github\.com$/i];
+
+/** True when `url` is on a host known to refuse framing (e.g. github.com). */
+export function isKnownUnframeableUrl(url: string): boolean {
+  try {
+    const { hostname, protocol } = new URL(url);
+    if (protocol !== "https:" && protocol !== "http:") return true;
+    return NEVER_FRAMED_HOSTS.some((host) => host.test(hostname));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a page with these response headers may be framed by `embedderOrigin`.
+ * `X-Frame-Options` DENY / SAMEORIGIN (the embedder is always another origin here) and any
+ * `frame-ancestors` that does not name the embedder (or `*`) refuse it.
+ */
+export function allowsFraming(
+  headers: { readonly xFrameOptions?: string | null; readonly contentSecurityPolicy?: string | null },
+  embedderOrigin: string,
+): boolean {
+  const csp = headers.contentSecurityPolicy ?? "";
+  const directive = csp
+    .split(",")
+    .flatMap((policy) => policy.split(";"))
+    .map((d) => d.trim())
+    .find((d) => /^frame-ancestors\b/i.test(d));
+  if (directive) {
+    // frame-ancestors overrides X-Frame-Options in every current browser.
+    const sources = directive.split(/\s+/).slice(1).map((source) => source.replace(/^'|'$/g, "").toLowerCase());
+    if (sources.includes("none")) return false;
+    if (sources.includes("*")) return true;
+    let embedder: URL;
+    try {
+      embedder = new URL(embedderOrigin);
+    } catch {
+      return false;
+    }
+    return sources.some((source) => {
+      if (source === "self") return false;
+      if (source === `${embedder.protocol}` || source === embedder.protocol.replace(/:$/, "")) return true;
+      const pattern = source.replace(/\/$/, "");
+      if (pattern === embedder.origin.toLowerCase()) return true;
+      const host = pattern.replace(/^[a-z]+:\/\//, "");
+      if (host.startsWith("*.")) return embedder.hostname.endsWith(host.slice(1));
+      return host === embedder.host.toLowerCase();
+    });
+  }
+  const xfo = (headers.xFrameOptions ?? "").trim().toLowerCase();
+  return !(xfo === "deny" || xfo === "sameorigin" || xfo.startsWith("allow-from"));
+}
+
 export function derivePullRequestResolution(params: {
   state: "open" | "closed";
   merged: boolean;

@@ -19,6 +19,39 @@ test.describe("Conversation flow (desktop)", () => {
     test.skip(testInfo.project.name !== "desktop-chromium", "one viewport is enough for conversation semantics");
   });
 
+  test("clicking a resource opens its URL in the viewer; ⌘/Ctrl-click opens a browser tab", async ({ page, context }, testInfo) => {
+    await signInAs(page, `e2e-viewer-${testInfo.project.name}`);
+    const main = page.locator('main[aria-label="Thread"]');
+    await send(page, "/exec echo viewer-resource");
+    await expect(main.getByText(/viewer-resource/).first()).toBeVisible({ timeout: 30_000 });
+
+    const resources = page.locator('aside[aria-label="Resources"]');
+    const workspace = resources.getByRole("link", { name: /Workspace/ }).first();
+    await expect(workspace).toBeVisible();
+
+    // Plain click: the resource page loads in the viewer beside the conversation.
+    await workspace.click();
+    const viewer = page.getByRole("region", { name: "Viewer: Workspace" });
+    await expect(viewer).toBeVisible();
+    const frame = page.frameLocator('iframe[title="Workspace"]');
+    await expect(frame.getByText("Resource ID:")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator("iframe")).toHaveAttribute("sandbox", /allow-same-origin/);
+    await expect(main).toBeVisible();
+
+    // Esc (focus in the viewer chrome) or the close button dismisses it.
+    await viewer.getByRole("button", { name: "Close viewer" }).click();
+    await expect(viewer).toHaveCount(0);
+
+    // Command/Ctrl-click: a new browser tab, no viewer.
+    const popup = context.waitForEvent("page");
+    await workspace.click({ modifiers: ["ControlOrMeta"] });
+    const tab = await popup;
+    await tab.waitForLoadState();
+    expect(tab.url()).toContain("/resources/");
+    await expect(viewer).toHaveCount(0);
+    await tab.close();
+  });
+
   test("steps collapse into one quiet line and the assistant has no persona byline", async ({ page }, testInfo) => {
     await signInAs(page, `e2e-steps-${testInfo.project.name}`);
     const main = page.locator('main[aria-label="Thread"]');

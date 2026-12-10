@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { resolveResourceDestinationUrl } from "../domain/resources.ts";
+import { allowsFraming, isKnownUnframeableUrl, resolveResourceDestinationUrl } from "../domain/resources.ts";
 import {
   AuthorizationError,
   constantTimeEqual,
@@ -70,7 +70,10 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     await next();
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Referrer-Policy", "same-origin");
-    if (!c.req.path.startsWith("/preview/")) {
+    if (c.req.path.startsWith("/resources/")) {
+      // Standalone resource pages are shown in the IDE's resource viewer (same origin only).
+      c.header("X-Frame-Options", "SAMEORIGIN");
+    } else if (!c.req.path.startsWith("/preview/")) {
       c.header("X-Frame-Options", "DENY");
     }
   });
@@ -421,11 +424,21 @@ export function createStarlingApp(cp: StarlingControlPlane) {
           content: details,
         }),
         200,
-        { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'" },
+        { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'" },
       );
     } catch (err) {
       return mapDomainError(c, err);
     }
+  });
+
+  // ---------- Resource viewer: can this URL be shown in a frame? ----------
+
+  app.get("/api/frame-check", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    const parsed = z.string().url().max(2048).safeParse(c.req.query("url"));
+    if (!parsed.success) return c.json({ error: "A valid http(s) url is required" }, 400);
+    return c.json(await checkFrameable(parsed.data, cp.appOrigin), 200, { "cache-control": "private, max-age=600" });
   });
 
   // ---------- Usage, External Discovery & Privileged Controls ----------
@@ -859,4 +872,66 @@ function renderStandaloneResourceHtml(params: {
   <main><pre>${escapeHtml(params.content)}</pre></main>
 </body>
 </html>`;
+}
+
+
+const FRAME_CHECK_TTL_MS = 10 * 60 * 1000;
+const FRAME_CHECK_TIMEOUT_MS = 5_000;
+const frameCheckCache = new Map<string, { result: FrameCheckResult; expiresAtMs: number }>();
+
+export interface FrameCheckResult {
+  readonly embeddable: boolean;
+  /** Why it can't be framed, in words a person understands. */
+  readonly reason?: string;
+}
+
+/**
+ * Asks the page itself (its X-Frame-Options and CSP frame-ancestors headers, after redirects) whether
+ * the app origin may frame it. Cached per URL for a few minutes. Only http(s) URLs are fetched, and
+ * only response headers are read.
+ */
+export async function checkFrameable(url: string, appOrigin: string, fetchImpl: typeof fetch = fetch): Promise<FrameCheckResult> {
+  let target: URL;
+  try {
+    target = new URL(url);
+  } catch {
+    return { embeddable: false, reason: "Not a valid link" };
+  }
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    return { embeddable: false, reason: "Only web pages can be shown here" };
+  }
+  if (isKnownUnframeableUrl(url)) {
+    return { embeddable: false, reason: `${target.hostname} doesn't allow being shown inside other sites` };
+  }
+  const now = Date.now();
+  const cached = frameCheckCache.get(url);
+  if (cached && cached.expiresAtMs > now) return cached.result;
+
+  let result: FrameCheckResult;
+  try {
+    const res = await fetchImpl(url, {
+      method: "GET",
+      redirect: "follow",
+      headers: { accept: "text/html,*/*;q=0.8" },
+      signal: AbortSignal.timeout(FRAME_CHECK_TIMEOUT_MS),
+    });
+    await res.body?.cancel().catch(() => undefined);
+    const embeddable = allowsFraming(
+      {
+        xFrameOptions: res.headers.get("x-frame-options"),
+        contentSecurityPolicy: res.headers.get("content-security-policy"),
+      },
+      appOrigin,
+    );
+    result = embeddable
+      ? { embeddable: true }
+      : { embeddable: false, reason: `${new URL(res.url || url).hostname} doesn't allow being shown inside other sites` };
+  } catch {
+    // Unreachable from the server (private network, timeout …): let the browser try; the viewer
+    // always offers "Open in new tab".
+    result = { embeddable: true };
+  }
+  frameCheckCache.set(url, { result, expiresAtMs: now + FRAME_CHECK_TTL_MS });
+  if (frameCheckCache.size > 500) frameCheckCache.delete(frameCheckCache.keys().next().value!);
+  return result;
 }

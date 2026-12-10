@@ -285,7 +285,7 @@ export const ACTION_GROUP_ORDER: readonly ActionGroup[] = [
 export const LIST_SHORTCUTS: readonly { readonly keys: string; readonly label: string }[] = [
   { keys: "↑ ↓ / J K", label: "Move through rows" },
   { keys: "Home / End", label: "First / last row" },
-  { keys: "Enter", label: "Open (Threads: open + focus composer, Resources: open in new tab)" },
+  { keys: "Enter", label: "Open (Threads: open + focus composer, Resources: open in the viewer; ⌘Enter opens a new tab)" },
   { keys: "Space", label: "Peek thread without leaving the list" },
   { keys: "← →", label: "Collapse / expand a section" },
   { keys: "E", label: "Settle or reopen the focused thread" },

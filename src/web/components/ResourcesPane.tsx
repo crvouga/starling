@@ -8,6 +8,7 @@ import {
   CircleCheck,
   Copy,
   ExternalLink,
+  PanelRight,
   GitMerge,
   Moon,
   MoreHorizontal,
@@ -29,6 +30,7 @@ import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { getThreadSandbox } from "../../sync/queries.ts";
 import { useQuery } from "../../sync/react.tsx";
 import { api, type SimulateWebhookParams } from "../api.ts";
+import { resourceLinkClick, useResourceOpener } from "../resource-opener.ts";
 import {
   humanizeState,
   ICON_BUTTON_CLASS,
@@ -99,6 +101,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
 
   const asideRef = useRef<HTMLElement | null>(null);
   const menu = useMenu();
+  const opener = useResourceOpener();
   useRovingTabindex(asideRef);
 
   const toggleSection = (key: ResourceSection) => {
@@ -117,27 +120,6 @@ export function ResourcesPane(props: ResourcesPaneProps) {
           : "Workspace is busy — try again when the agent is idle",
       );
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  /** Previews are served from signed, short-lived URLs minted per click and opened in a NEW tab. */
-  const openPreview = async (resource: ResourceAssociation) => {
-    const port = resource.metadata.port;
-    if (!thread || !port) return;
-    // Open synchronously so the browser attributes the tab to the user's click.
-    const tab = window.open("about:blank", "_blank");
-    if (tab) tab.opener = null;
-    setBusy(true);
-    setNotice(null);
-    try {
-      const { url } = await api.createThreadPreview(thread.id, port);
-      if (tab) tab.location.href = url;
-      else window.open(url, "_blank", "noopener,noreferrer");
-    } catch (err) {
-      tab?.close();
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -176,16 +158,22 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     const entries: MenuEntry[] = [
       {
         id: "open",
-        label: "Open in new tab",
-        icon: <ExternalLink />,
+        label: "Open",
+        icon: <PanelRight />,
         shortcut: "enter",
         hotkey: "o",
         onSelect: () => {
-          if (resource.type === "preview" && !resource.url && resource.metadata.port) {
-            void openPreview(resource);
-          } else {
-            window.open(href, "_blank", "noopener,noreferrer");
-          }
+          if (thread) opener.open(resource, thread.id);
+        },
+      },
+      {
+        id: "open_tab",
+        label: "Open in new tab",
+        icon: <ExternalLink />,
+        shortcut: "mod+enter",
+        hotkey: "t",
+        onSelect: () => {
+          if (thread) opener.open(resource, thread.id, { newTab: true });
         },
       },
       {
@@ -420,7 +408,6 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     <ul aria-label="Associated resources" className="space-y-0.5">
       {items.map((resource) => {
         const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
-        const isSignedPreview = resource.type === "preview" && !resource.url && Boolean(resource.metadata.port);
         const sandboxDetails: string[] = [];
         if (resource.type === "sandbox" && threadSandbox) {
           if (threadSandbox.computeKind === "own_machine") {
@@ -461,14 +448,8 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               rel="noopener noreferrer"
               data-kb-item=""
               data-resource-id={resource.id}
-              onClick={
-                isSignedPreview
-                  ? (event) => {
-                      event.preventDefault();
-                      void openPreview(resource);
-                    }
-                  : undefined
-              }
+              // Click / Enter: open in the viewer. ⌘/Ctrl/Shift-click, middle-click, ⌘Enter: new tab.
+              onClick={thread ? resourceLinkClick(opener, resource, thread.id) : undefined}
               className="flex min-h-14 min-w-0 flex-1 items-center gap-3 py-2 text-left md:min-h-12"
             >
               <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
