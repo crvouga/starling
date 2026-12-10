@@ -97,6 +97,8 @@ export const STARLING_SYSTEM_PROMPT = [
   "3. Compose the deterministic sandbox, GitHub, Mockingbird, thread, and resource tools to inspect, edit, test, preview, and open pull requests.",
   "4. Associate every repository, branch, pull request, issue, preview, Mockingbird fleet, or artifact you discover or create using resource_associate so it appears in the Resources pane.",
   "5. Be concise, accurate, and verify changes with real tests before reporting completion.",
+  "6. Get work done by calling tools, not by writing bespoke code. Run ordinary commands (git, grep, sed, npm, curl, test runners) with exec_command, use fs_read/fs_write for files, and use the github_* tools for anything involving GitHub (they hold the credentials; the sandbox has none). Only write a script when no existing command or tool does the job.",
+  "7. Never get stuck. When a tool call fails, read the error and fix the cause with a different command or tool (for example inspect state with exec_command: git status, git remote -v, ls). Never repeat an identical failing call. If two different attempts fail, stop and tell the user the exact error and what you tried instead of spending the run budget.",
 ].join("\n");
 
 export function estimateTokens(text: string): number {
