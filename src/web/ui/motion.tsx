@@ -1,43 +1,142 @@
-import { Component, useState, type ReactNode, type RefObject } from "react";
+import { Component, useEffect, useRef, useState, type HTMLAttributes, type ReactNode, type RefObject } from "react";
 import { ChevronRight } from "lucide-react";
 
 /*
- * Motion primitives for the sidebars and conversation accordions.
+ * Motion primitives for the sidebars and conversation accordions. The rule is "calm": things fold
+ * open and closed in place and neighbours slide to make room. Nothing flies across the screen,
+ * flashes, or bounces.
  *
- * - <Collapse>: height + fade accordion (CSS grid 0fr → 1fr). Closed content is `inert` and hidden from
- *   keyboard navigation, so collapsed rows never steal focus.
+ * - <Collapse>: height + fade accordion (CSS grid 0fr → 1fr). Closed content is `inert`, so collapsed
+ *   rows never steal focus. With `appear`, it mounts closed and unfolds.
+ * - usePresence(): keeps removed list items around (closed) long enough to fold away.
  * - <DisclosureChevron>: a single chevron that rotates instead of swapping icons.
- * - <AnimatedCount>: a section count that bumps when it changes (never on first paint).
- * - <FlipLayer>: FLIP animations for rows that change state — a thread moving between sections glides
- *   to its new spot, flies out of / into collapsed sections, and new rows fade in.
+ * - <AnimatedCount>: a section count that gives a small nudge when it changes (never on first paint).
+ * - <FlipLayer>: rows that change order within the same list glide to their new spot.
+ * - <Swap>: a soft cross-fade when a short piece of text changes in place.
  */
 
 const EASE_OUT = "cubic-bezier(0.22, 1, 0.36, 1)";
-const MOVE_MS = 320;
+const MOVE_MS = 280;
+/** Matches the `.collapse-grid` transition in theme.css, plus a little slack. */
+export const FOLD_MS = 280;
 
 export function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 }
 
-export function Collapse(props: {
+export function Collapse({
+  open,
+  children,
+  className,
+  lazy,
+  appear,
+  ...rest
+}: {
   readonly open: boolean;
   readonly children: ReactNode;
   readonly className?: string;
   /** Mount the content only once it is first opened (then keep it for the close animation). */
   readonly lazy?: boolean;
-}) {
-  const [everOpened, setEverOpened] = useState(props.open);
-  if (props.open && !everOpened) setEverOpened(true);
-  const mounted = !props.lazy || everOpened;
+  /** Start closed and unfold on mount (for items added to a list after it first rendered). */
+  readonly appear?: boolean;
+} & Omit<HTMLAttributes<HTMLDivElement>, "children" | "className">) {
+  const [entered, setEntered] = useState(() => !appear || prefersReducedMotion());
+  useEffect(() => {
+    if (entered) return;
+    // Two frames: let the browser paint the closed state first so the unfold actually transitions.
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setEntered(true));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [entered]);
+
+  const isOpen = open && entered;
+  const [everOpened, setEverOpened] = useState(open);
+  if (open && !everOpened) setEverOpened(true);
+  const mounted = !lazy || everOpened;
   return (
     <div
-      className={`collapse-grid${props.className ? ` ${props.className}` : ""}`}
-      data-open={props.open ? "true" : "false"}
-      inert={!props.open}
+      {...rest}
+      className={`collapse-grid${className ? ` ${className}` : ""}`}
+      data-open={isOpen ? "true" : "false"}
+      inert={!isOpen}
     >
-      <div className="collapse-grid__inner">{mounted ? props.children : null}</div>
+      <div className="collapse-grid__inner">{mounted ? children : null}</div>
     </div>
   );
+}
+
+export interface PresenceEntry<T> {
+  readonly key: string;
+  readonly item: T;
+  /** False while the item is folding away after it was removed from the list. */
+  readonly present: boolean;
+}
+
+/**
+ * Returns `items` plus recently removed ones (with `present: false`) at the position they left, kept
+ * for `exitMs` so they can fold closed instead of vanishing. `animateEnter` is false on the first
+ * render so an initial list does not unfold all at once.
+ */
+export function usePresence<T>(
+  items: readonly T[],
+  keyOf: (item: T) => string,
+  exitMs: number = FOLD_MS,
+): {
+  readonly entries: readonly PresenceEntry<T>[];
+  readonly animateEnter: boolean;
+} {
+  const previous = useRef<readonly PresenceEntry<T>[]>([]);
+  const leaving = useRef(new Map<string, { item: T; index: number; until: number }>());
+  const [hasRendered, setHasRendered] = useState(false);
+  const [, setTick] = useState(0);
+  const reduced = prefersReducedMotion();
+  const now = Date.now();
+
+  const current = new Map(items.map((item) => [keyOf(item), item]));
+  if (!reduced) {
+    previous.current.forEach((entry, index) => {
+      if (!current.has(entry.key) && !leaving.current.has(entry.key)) {
+        leaving.current.set(entry.key, {
+          item: entry.item,
+          index,
+          until: now + exitMs,
+        });
+      }
+    });
+  }
+  for (const [key, gone] of leaving.current) {
+    if (current.has(key) || gone.until <= now || reduced) leaving.current.delete(key);
+  }
+
+  const entries: PresenceEntry<T>[] = items.map((item) => ({
+    key: keyOf(item),
+    item,
+    present: true,
+  }));
+  const leftovers = [...leaving.current].sort((a, b) => a[1].index - b[1].index);
+  for (const [key, gone] of leftovers) {
+    entries.splice(Math.min(gone.index, entries.length), 0, {
+      key,
+      item: gone.item,
+      present: false,
+    });
+  }
+  previous.current = entries;
+
+  const nextExpiry = Math.min(...[...leaving.current.values()].map((gone) => gone.until));
+  useEffect(() => {
+    if (!hasRendered) setHasRendered(true);
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => setTick((n) => n + 1), Math.max(0, nextExpiry - Date.now()) + 16);
+    return () => clearTimeout(timer);
+  });
+
+  return { entries, animateEnter: hasRendered };
 }
 
 export function DisclosureChevron(props: { readonly open: boolean; readonly className?: string }) {
@@ -72,190 +171,67 @@ interface RowSnapshot {
   readonly visible: boolean;
 }
 
-interface LayerSnapshot {
-  readonly rows: Map<string, RowSnapshot>;
-  readonly headers: Map<string, DOMRect>;
-}
-
-/** Rows opt in with `data-flip-id` + `data-flip-group`; group headers with `data-flip-header="<group>"`. */
+/** Rows opt in with `data-flip-id` + `data-flip-group`. */
 function isShown(el: HTMLElement): boolean {
   return el.closest("[inert]") === null && el.getClientRects().length > 0;
 }
 
-function measure(container: HTMLElement): LayerSnapshot {
+function measure(container: HTMLElement): Map<string, RowSnapshot> {
   const rows = new Map<string, RowSnapshot>();
   for (const el of container.querySelectorAll<HTMLElement>("[data-flip-id]")) {
     const id = el.dataset.flipId!;
     const visible = isShown(el);
-    // When a row is rendered twice, the visible copy wins.
     if (rows.get(id)?.visible && !visible) continue;
-    rows.set(id, { el, rect: el.getBoundingClientRect(), group: el.dataset.flipGroup ?? "", visible });
+    rows.set(id, {
+      el,
+      rect: el.getBoundingClientRect(),
+      group: el.dataset.flipGroup ?? "",
+      visible,
+    });
   }
-  const headers = new Map<string, DOMRect>();
-  for (const el of container.querySelectorAll<HTMLElement>("[data-flip-header]")) {
-    headers.set(el.dataset.flipHeader!, el.getBoundingClientRect());
-  }
-  return { rows, headers };
-}
-
-function pulse(el: HTMLElement | null | undefined): void {
-  el?.animate(
-    [
-      { backgroundColor: "color-mix(in oklch, var(--accent) 18%, transparent)" },
-      { backgroundColor: "transparent" },
-    ],
-    { duration: 900, easing: "ease-out" },
-  );
-}
-
-/** A detached copy of a row, fixed on top of the page so scroll containers never clip it. */
-function makeGhost(source: HTMLElement, at: DOMRect): HTMLElement {
-  const ghost = source.cloneNode(true) as HTMLElement;
-  for (const node of [ghost, ...ghost.querySelectorAll<HTMLElement>("*")]) {
-    for (const attr of ["data-flip-id", "data-thread-id", "data-resource-id", "data-kb-item", "aria-current", "id"]) {
-      node.removeAttribute(attr);
-    }
-  }
-  ghost.setAttribute("aria-hidden", "true");
-  ghost.tabIndex = -1;
-  Object.assign(ghost.style, {
-    position: "fixed",
-    left: `${at.left}px`,
-    top: `${at.top}px`,
-    width: `${at.width}px`,
-    height: `${at.height}px`,
-    margin: "0",
-    pointerEvents: "none",
-    zIndex: "60",
-    transformOrigin: "left center",
-  });
-  document.body.appendChild(ghost);
-  return ghost;
-}
-
-function removeWhenDone(ghost: HTMLElement, animation: Animation): void {
-  const cleanup = () => ghost.remove();
-  animation.onfinish = cleanup;
-  animation.oncancel = cleanup;
-}
-
-/** The real row is gone or hidden: fly a copy into `to` (a collapsed section's header) or fade it out in place. */
-function flyAway(source: HTMLElement, from: DOMRect, to: DOMRect | null): void {
-  const ghost = makeGhost(source, from);
-  const end = to
-    ? `translate(${to.left - from.left}px, ${to.top + to.height / 2 - (from.top + from.height / 2)}px) scale(0.6)`
-    : "translateX(-12px) scale(0.96)";
-  const animation = ghost.animate(
-    [
-      { transform: "none", opacity: 1 },
-      { transform: end, opacity: 0 },
-    ],
-    { duration: to ? 420 : 240, easing: to ? "cubic-bezier(0.55, 0, 0.45, 1)" : "ease-in" },
-  );
-  removeWhenDone(ghost, animation);
-}
-
-/**
- * A row moved to another section (possibly another scroll container): a copy of its new self glides
- * from the old spot to the new one above everything, while the real row waits invisibly underneath.
- */
-function flyBetween(target: HTMLElement, from: DOMRect, to: DOMRect, fromHeader: boolean): void {
-  const ghost = makeGhost(target, to);
-  const dx = from.left - to.left;
-  const dy = fromHeader ? from.top + from.height / 2 - (to.top + to.height / 2) : from.top - to.top;
-  const animation = ghost.animate(
-    [
-      {
-        transform: `translate(${dx}px, ${dy}px)${fromHeader ? " scale(0.6)" : ""}`,
-        opacity: fromHeader ? 0 : 1,
-        boxShadow: "0 8px 24px -8px color-mix(in oklch, var(--foreground) 25%, transparent)",
-      },
-      { transform: "none", opacity: 1, boxShadow: "0 0 0 0 transparent" },
-    ],
-    { duration: 380, easing: EASE_OUT },
-  );
-  removeWhenDone(ghost, animation);
-  target.animate([{ opacity: 0 }, { opacity: 0 }], { duration: 380 });
-  target.animate(
-    [
-      { boxShadow: "inset 0 0 0 1.5px color-mix(in oklch, var(--accent) 55%, transparent)" },
-      { boxShadow: "inset 0 0 0 1.5px transparent" },
-    ],
-    { duration: 1100, delay: 380, easing: "ease-out" },
-  );
+  return rows;
 }
 
 /**
  * Animates rows inside `containerRef` across renders. Measures right before React commits DOM changes
  * (getSnapshotBeforeUpdate), so scroll position and in-flight accordion transitions are accounted for.
+ *
+ * Only two things move: a row re-sorted within its own list glides to its new place, and a brand-new
+ * row fades in. Moves between lists are left to <Collapse>/usePresence (fold out here, unfold there).
  */
 export class FlipLayer extends Component<{
   readonly containerRef: RefObject<HTMLElement | null>;
   readonly children: ReactNode;
 }> {
-  override getSnapshotBeforeUpdate(): LayerSnapshot | null {
+  override getSnapshotBeforeUpdate(): Map<string, RowSnapshot> | null {
     const container = this.props.containerRef.current;
     if (!container || prefersReducedMotion()) return null;
     return measure(container);
   }
 
-  override componentDidUpdate(_prevProps: unknown, _prevState: unknown, before: LayerSnapshot | null): void {
+  override componentDidUpdate(_prevProps: unknown, _prevState: unknown, before: Map<string, RowSnapshot> | null): void {
     const container = this.props.containerRef.current;
     // Skip the very first data load so the whole list doesn't animate in at once.
-    if (!before || !container || before.rows.size === 0) return;
-    const after = measure(container);
-    const header = (group: string) =>
-      container.querySelector<HTMLElement>(`[data-flip-header="${CSS.escape(group)}"]`);
+    if (!before || !container || before.size === 0) return;
 
-    for (const [id, now] of after.rows) {
-      const prev = before.rows.get(id);
-      if (!now.visible) {
-        // Was on screen, now tucked into a collapsed section elsewhere → fly into that section's header.
-        if (prev?.visible && prev.group !== now.group) {
-          flyAway(prev.el, prev.rect, after.headers.get(now.group) ?? null);
-          pulse(header(now.group));
-        } else if (!prev || prev.group !== now.group) {
-          pulse(header(now.group));
-        }
-        continue;
-      }
-
+    for (const [id, now] of measure(container)) {
+      if (!now.visible) continue;
+      const prev = before.get(id);
       if (!prev) {
-        // Brand-new row (new thread / resource).
-        now.el.animate(
-          [
-            { opacity: 0, transform: "translateY(-6px) scale(0.98)" },
-            { opacity: 1, transform: "none" },
-          ],
-          { duration: 260, easing: EASE_OUT },
-        );
+        now.el.animate([{ opacity: 0 }, { opacity: 1 }], {
+          duration: 220,
+          easing: "ease-out",
+        });
         continue;
       }
-
-      const changedGroup = prev.group !== now.group;
-      // Hidden → shown within the same group is just the accordion opening; CSS handles that.
-      if (!prev.visible && !changedGroup) continue;
-
-      const from = prev.visible ? prev.rect : (before.headers.get(prev.group) ?? null);
-      if (!from) continue;
-      const dx = from.left - now.rect.left;
-      const dy = from.top - now.rect.top;
-      if (changedGroup) {
-        flyBetween(now.el, from, now.rect, !prev.visible);
-        pulse(header(now.group));
-        continue;
-      }
+      if (!prev.visible || prev.group !== now.group) continue;
+      const dx = prev.rect.left - now.rect.left;
+      const dy = prev.rect.top - now.rect.top;
       if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue;
-      // Same section, new position (re-sorted): a plain FLIP inside its own list.
       now.el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
         duration: MOVE_MS,
         easing: EASE_OUT,
       });
-    }
-
-    // Rows that left the list entirely (deleted, archived) fade out where they were.
-    for (const [id, prev] of before.rows) {
-      if (prev.visible && !after.rows.has(id)) flyAway(prev.el, prev.rect, null);
     }
   }
 
@@ -264,15 +240,12 @@ export class FlipLayer extends Component<{
   }
 }
 
-/** Re-renders `children` with a soft fade-in whenever `value` changes (e.g. a thread's status line). */
+/** Re-renders `children` with a soft fade whenever `value` changes (e.g. a thread's status line). */
 export function Swap(props: { readonly value: string; readonly className?: string; readonly children: ReactNode }) {
   const [seen, setSeen] = useState({ value: props.value, generation: 0 });
   if (seen.value !== props.value) setSeen({ value: props.value, generation: seen.generation + 1 });
   return (
-    <span
-      key={seen.generation}
-      className={`${seen.generation > 0 ? "swap-in " : ""}${props.className ?? ""}`}
-    >
+    <span key={seen.generation} className={`${seen.generation > 0 ? "swap-in " : ""}${props.className ?? ""}`}>
       {props.children}
     </span>
   );

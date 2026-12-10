@@ -570,7 +570,6 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                 type="button"
                 data-kb-item=""
                 data-section="attention"
-                data-flip-header="attention"
                 onClick={() => toggleSection("attention")}
                 onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
                 aria-expanded={!attentionCollapsed}
@@ -615,7 +614,6 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                     type="button"
                     data-kb-item=""
                     data-section={section.key}
-                    data-flip-header={section.key}
                     onClick={() => toggleSection(section.key)}
                     onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
                     aria-expanded={!isCollapsed}

@@ -29,7 +29,7 @@ import type {
 } from "../../domain/thread.ts";
 import { ApprovalPromptCard, MessageCard } from "#ui-kit";
 import { humanizeToolName, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
-import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer } from "../ui/motion.tsx";
+import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer, usePresence } from "../ui/motion.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { A2uiBlock } from "./A2uiSurface.tsx";
 
@@ -111,6 +111,8 @@ const QUEUE_ACTION_CLASS =
   "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-default hover:text-foreground focus-visible:outline-2 focus-visible:outline-accent";
 
 /** Follow-ups waiting for the active run. Each can be sent now, edited, or removed. */
+const queuedKey = (command: QueuedCommand) => command.id;
+
 function QueuedCommands(props: {
   readonly commands: readonly QueuedCommand[];
   readonly onCancel?: (command: QueuedCommand) => void;
@@ -119,6 +121,8 @@ function QueuedCommands(props: {
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const count = props.commands.length;
+  // Removed or sent messages fold out of the list instead of vanishing.
+  const { entries, animateEnter } = usePresence(props.commands, queuedKey);
   return (
     <Collapse open={count > 0}>
       <div
@@ -142,56 +146,65 @@ function QueuedCommands(props: {
           )}
         </div>
         <FlipLayer containerRef={listRef}>
-          <ul className="space-y-px">
-            {props.commands.map((cmd, index) => (
-              <li
-                key={cmd.id}
-                data-flip-id={cmd.id}
+          <div role="list">
+            {entries.map(({ key, item: cmd, present }) => (
+              <Collapse
+                key={key}
+                open={present}
+                appear={animateEnter}
+                data-flip-id={present ? cmd.id : undefined}
                 data-flip-group="queued"
-                className="group flex min-h-8 items-center gap-2 rounded-lg pr-0.5 pl-1 transition-colors hover:bg-default/50"
               >
-                <span className="w-4 shrink-0 text-center tabular-nums text-muted/70">{index + 1}</span>
-                <span title={cmd.text} className="min-w-0 flex-1 truncate text-foreground/85">
-                  {cmd.text}
-                </span>
-                <span className="flex shrink-0 items-center opacity-100 transition-opacity md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100">
-                  {props.onSendNow && (
-                    <button
-                      type="button"
-                      aria-label={`Send now: ${cmd.text}`}
-                      title="Send now (steer the current run)"
-                      onClick={() => props.onSendNow?.(cmd)}
-                      className={QUEUE_ACTION_CLASS}
-                    >
-                      <ArrowUp aria-hidden="true" className="size-3.5" />
-                    </button>
-                  )}
-                  {props.onEdit && (
-                    <button
-                      type="button"
-                      aria-label={`Edit queued message: ${cmd.text}`}
-                      title="Edit (move back to the composer)"
-                      onClick={() => props.onEdit?.(cmd)}
-                      className={QUEUE_ACTION_CLASS}
-                    >
-                      <Pencil aria-hidden="true" className="size-3.5" />
-                    </button>
-                  )}
-                  {props.onCancel && (
-                    <button
-                      type="button"
-                      aria-label={`Remove queued message: ${cmd.text}`}
-                      title="Remove from queue"
-                      onClick={() => props.onCancel?.(cmd)}
-                      className={QUEUE_ACTION_CLASS}
-                    >
-                      <X aria-hidden="true" className="size-3.5" />
-                    </button>
-                  )}
-                </span>
-              </li>
+                <div
+                  role={present ? "listitem" : undefined}
+                  aria-hidden={present ? undefined : true}
+                  className="group flex min-h-8 items-center gap-2 rounded-lg pr-0.5 pl-1 transition-colors hover:bg-default/50"
+                >
+                  <span className="w-4 shrink-0 text-center tabular-nums text-muted/70">
+                    {present ? props.commands.indexOf(cmd) + 1 : ""}
+                  </span>
+                  <span title={cmd.text} className="min-w-0 flex-1 truncate text-foreground/85">
+                    {cmd.text}
+                  </span>
+                  <span className="flex shrink-0 items-center opacity-100 transition-opacity md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100">
+                    {props.onSendNow && (
+                      <button
+                        type="button"
+                        aria-label={`Send now: ${cmd.text}`}
+                        title="Send now (steer the current run)"
+                        onClick={() => props.onSendNow?.(cmd)}
+                        className={QUEUE_ACTION_CLASS}
+                      >
+                        <ArrowUp aria-hidden="true" className="size-3.5" />
+                      </button>
+                    )}
+                    {props.onEdit && (
+                      <button
+                        type="button"
+                        aria-label={`Edit queued message: ${cmd.text}`}
+                        title="Edit (move back to the composer)"
+                        onClick={() => props.onEdit?.(cmd)}
+                        className={QUEUE_ACTION_CLASS}
+                      >
+                        <Pencil aria-hidden="true" className="size-3.5" />
+                      </button>
+                    )}
+                    {props.onCancel && (
+                      <button
+                        type="button"
+                        aria-label={`Remove queued message: ${cmd.text}`}
+                        title="Remove from queue"
+                        onClick={() => props.onCancel?.(cmd)}
+                        className={QUEUE_ACTION_CLASS}
+                      >
+                        <X aria-hidden="true" className="size-3.5" />
+                      </button>
+                    )}
+                  </span>
+                </div>
+              </Collapse>
             ))}
-          </ul>
+          </div>
         </FlipLayer>
       </div>
     </Collapse>

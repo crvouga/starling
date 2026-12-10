@@ -7,7 +7,15 @@ import type { ThreadsBySectionResult } from "../../sync/queries.ts";
 import { useActionShortcut } from "../keyboard/keyboard-context.ts";
 import { useRovingTabindex, usePaneKeyHandler } from "../keyboard/list-navigation.ts";
 import { IconButton, SectionIcon } from "../ui/icons.tsx";
-import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer, Swap } from "../ui/motion.tsx";
+import {
+  AnimatedCount,
+  Collapse,
+  DisclosureChevron,
+  FlipLayer,
+  Swap,
+  prefersReducedMotion,
+  usePresence,
+} from "../ui/motion.tsx";
 import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
 
 interface ThreadsPaneProps {
@@ -45,6 +53,81 @@ const NEUTRAL_DOCK_SECTIONS = SECTIONS.slice(1);
 
 const ALL_SECTION_KEYS: readonly ThreadSection[] = ["attention", "working", "snoozed", "settled"];
 
+/** How long a thread must stay in a new section before the sidebar moves it there. */
+const SECTION_SETTLE_MS = 450;
+
+type SectionLists = Record<ThreadSection, ThreadSummary[]>;
+
+interface Placement {
+  readonly section: ThreadSection;
+  readonly pending?: { readonly section: ThreadSection; readonly since: number };
+}
+
+/**
+ * Threads grouped by section, with section changes held back until they have been stable for
+ * SECTION_SETTLE_MS. A run that flips Working → Attention → Working within a second only updates the
+ * row's status text instead of bouncing the row between sections. New threads appear immediately,
+ * and rows always carry the latest data.
+ */
+function useSettledSections(threads: ThreadsBySectionResult): SectionLists {
+  const placements = useRef(new Map<string, Placement>());
+  const lastOrder = useRef<Record<ThreadSection, readonly string[]>>({
+    attention: [],
+    working: [],
+    snoozed: [],
+    settled: [],
+  });
+  const [, setTick] = useState(0);
+  const now = Date.now();
+  const reduced = prefersReducedMotion();
+
+  const shown: SectionLists = { attention: [], working: [], snoozed: [], settled: [] };
+  const held: { thread: ThreadSummary; section: ThreadSection }[] = [];
+  const seen = new Set<string>();
+  let nextDue = Number.POSITIVE_INFINITY;
+  for (const key of ALL_SECTION_KEYS) {
+    for (const thread of threads[key]) {
+      seen.add(thread.id);
+      const placed = placements.current.get(thread.id);
+      if (!placed || placed.section === key || reduced) {
+        placements.current.set(thread.id, { section: key });
+        shown[key].push(thread);
+        continue;
+      }
+      const since = placed.pending?.section === key ? placed.pending.since : now;
+      if (now - since >= SECTION_SETTLE_MS) {
+        placements.current.set(thread.id, { section: key });
+        shown[key].push(thread);
+      } else {
+        placements.current.set(thread.id, { section: placed.section, pending: { section: key, since } });
+        held.push({ thread, section: placed.section });
+        nextDue = Math.min(nextDue, since + SECTION_SETTLE_MS);
+      }
+    }
+  }
+  for (const id of placements.current.keys()) if (!seen.has(id)) placements.current.delete(id);
+  // A held row keeps its old spot in its old section.
+  for (const { thread, section } of held) {
+    const list = shown[section];
+    const index = lastOrder.current[section].indexOf(thread.id);
+    list.splice(index < 0 ? list.length : Math.min(index, list.length), 0, thread);
+  }
+  lastOrder.current = {
+    attention: shown.attention.map((t) => t.id),
+    working: shown.working.map((t) => t.id),
+    snoozed: shown.snoozed.map((t) => t.id),
+    settled: shown.settled.map((t) => t.id),
+  };
+
+  useEffect(() => {
+    if (!Number.isFinite(nextDue)) return;
+    const timer = setTimeout(() => setTick((n) => n + 1), Math.max(0, nextDue - Date.now()) + 16);
+    return () => clearTimeout(timer);
+  });
+
+  return shown;
+}
+
 export function ThreadsPane(props: ThreadsPaneProps) {
   // Only Attention is expanded by default; Working, Snoozed, and Settled are collapsed by default.
   const [collapsed, setCollapsed] = useState<Record<ThreadSection, boolean>>({
@@ -75,13 +158,14 @@ export function ThreadsPane(props: ThreadsPaneProps) {
     });
   };
 
-  const allThreads = ALL_SECTION_KEYS.flatMap((key) => props.threads[key]);
+  const sections = useSettledSections(props.threads);
+  const allThreads = ALL_SECTION_KEYS.flatMap((key) => sections[key]);
 
   // Keyboard navigation can select a thread that lives in a collapsed section. It peeks out of the
   // collapsed section (see SectionRows), so just keep it in view.
   const selectedSectionRef = useRef<ThreadSection | null>(null);
   selectedSectionRef.current =
-    ALL_SECTION_KEYS.find((key) => props.threads[key].some((t) => t.id === props.selectedThreadId)) ?? null;
+    ALL_SECTION_KEYS.find((key) => sections[key].some((t) => t.id === props.selectedThreadId)) ?? null;
   useEffect(() => {
     const key = selectedSectionRef.current;
     if (!props.revealSeq || !props.selectedThreadId || !key) return;
@@ -140,7 +224,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
       // Jump back to the section header of this row.
       e.preventDefault();
       asideRef.current
-        ?.querySelector<HTMLElement>(`[data-section="${thread.section}"]`)
+        ?.querySelector<HTMLElement>(`[data-section="${item.dataset.rowSection ?? thread.section}"]`)
         ?.focus();
       return;
     }
@@ -158,7 +242,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
     }
   });
 
-  const attentionItems = props.threads.attention;
+  const attentionItems = sections.attention;
   const attentionCollapsed = collapsed.attention;
   const rowMenu = (thread: ThreadSummary) => (e: React.MouseEvent<HTMLButtonElement>) =>
     menu.openFromEvent(e, props.getThreadMenu(thread), "Thread actions");
@@ -203,7 +287,6 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                 type="button"
                 data-kb-item=""
                 data-section="attention"
-                data-flip-header="attention"
                 onClick={() => toggleSection("attention")}
                 onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
                 aria-expanded={!attentionCollapsed}
@@ -240,7 +323,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
           <Separator />
           <div className={`${props.footer ? "" : "safe-bottom "}shrink-0 space-y-0.5 px-2 py-2`}>
             {NEUTRAL_DOCK_SECTIONS.map((section) => {
-              const items = props.threads[section.key];
+              const items = sections[section.key];
               const isCollapsed = collapsed[section.key];
               const peeking = isCollapsed && items.some((t) => t.id === props.selectedThreadId);
 
@@ -250,7 +333,6 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                     type="button"
                     data-kb-item=""
                     data-section={section.key}
-                    data-flip-header={section.key}
                     onClick={() => toggleSection(section.key)}
                     onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
                     aria-expanded={!isCollapsed}
@@ -311,20 +393,29 @@ function SectionRows(props: {
   readonly onSelect: (threadId: string) => void;
   readonly onContextMenu: (thread: ThreadSummary) => (e: React.MouseEvent<HTMLButtonElement>) => void;
 }) {
+  // Rows that leave (moved to another section, deleted) fold closed in place; arriving rows unfold.
+  const { entries, animateEnter } = usePresence(props.items, threadKey);
   return (
     <>
       <Collapse open={!props.collapsed && props.items.length === 0}>
         <p className="px-3 py-2 text-sm text-muted md:text-xs">{props.emptyText}</p>
       </Collapse>
-      {props.items.map((thread) => {
+      {entries.map(({ key, item: thread, present }) => {
         const selected = thread.id === props.selectedThreadId;
         return (
-          <Collapse key={thread.id} open={!props.collapsed || selected}>
-            <div className="pb-0.5">
+          <Collapse
+            key={key}
+            open={present && (!props.collapsed || selected)}
+            appear={animateEnter}
+            data-flip-id={present ? thread.id : undefined}
+            data-flip-group={props.section}
+          >
+            <div className="pb-0.5" aria-hidden={present ? undefined : true}>
               <ThreadRow
                 thread={thread}
                 section={props.section}
                 selected={selected}
+                leaving={!present}
                 peeking={props.collapsed && selected}
                 colored={props.colored}
                 onSelect={() => props.onSelect(thread.id)}
@@ -338,10 +429,14 @@ function SectionRows(props: {
   );
 }
 
+const threadKey = (thread: ThreadSummary) => thread.id;
+
 function ThreadRow(props: {
   thread: ThreadSummary;
   section: ThreadSection;
   selected: boolean;
+  /** A copy folding away after the thread left this section: not focusable or addressable. */
+  leaving: boolean;
   /** Shown under a collapsed section header because it is the open thread. */
   peeking: boolean;
   colored: boolean;
@@ -357,14 +452,14 @@ function ThreadRow(props: {
   return (
     <button
       type="button"
-      data-kb-item=""
-      data-thread-id={thread.id}
-      data-flip-id={thread.id}
-      data-flip-group={props.section}
+      data-kb-item={props.leaving ? undefined : ""}
+      data-thread-id={props.leaving ? undefined : thread.id}
+      data-row-section={props.section}
       data-peeking={props.peeking ? "true" : undefined}
-      onClick={props.onSelect}
-      onContextMenu={props.onContextMenu}
-      aria-current={selected ? "page" : undefined}
+      tabIndex={props.leaving ? -1 : undefined}
+      onClick={props.leaving ? undefined : props.onSelect}
+      onContextMenu={props.leaving ? undefined : props.onContextMenu}
+      aria-current={selected && !props.leaving ? "page" : undefined}
       className={`group w-full rounded-xl px-3 py-2.5 text-left transition-colors md:py-2 ${
         selected
           ? "bg-default text-foreground"
