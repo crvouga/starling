@@ -344,7 +344,7 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
 };
 
 /**
- * Identical normalized SQLite schema applied to BOTH the authoritative UserDO SQLite
+ * Identical normalized SQLite schema applied to BOTH the authoritative User SQLite
  * database and each client's local SQLite WASM replica.
  */
 const REPLICATED_DDL_ALL = `

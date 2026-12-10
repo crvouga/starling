@@ -2,7 +2,7 @@
 
 Starling is a thread-first, agent-native IDE on Cloudflare. The product model is three panes (**Threads | Thread | Resources**) and four thread statuses (**Attention, Working, Snoozed, Settled**). Everything below the UI is built from the smallest set of primitives that satisfies it:
 
-- **Two app-owned Durable Object types**: `UserDO` (the per-user relational database) and `ThreadDO` (one conversation each). A third class, `ComputeHost`, is the Cloudflare Containers host for managed sandboxes; it owns no application data.
+- **Two app-owned Durable Object types**: `User` (the per-user relational database) and `Thread` (one conversation each). A third class, `ComputeHost`, is the Cloudflare Containers host for managed sandboxes; it owns no application data.
 - **One browser database**: a reactive SQLite (WASM, OPFS) replica per user, fed by one sync protocol with independent per-source revisions.
 - **Logical sandboxes** (one per thread, lazily provisioned) that run on one of exactly two interchangeable compute backends.
 - **Portable checkpoints** in R2 that let a sandbox move between any two machines.
@@ -15,13 +15,13 @@ Starling is a thread-first, agent-native IDE on Cloudflare. The product model is
 
 | Concern | Owner | Notes |
 | --- | --- | --- |
-| Threads, hierarchy, lifecycle/status, snooze | `UserDO` | Relational source of truth; status derived deterministically from thread + resource state (no LLM). |
-| Resources and associations, deliverables | `UserDO` | Resolution of `@`-mentions and webhook state merges live here. |
-| Sandboxes (logical), machines, leases, checkpoint refs | `UserDO` | Scheduling and fencing authority. |
-| Preferences, usage, monthly budget, concurrency limits | `UserDO` | Spend is reserved here **before** inference or compute is allocated. |
-| Automation credentials, enrollment tokens, pending ops | `UserDO` | Hashes only; secrets are shown once. |
-| Messages, tool calls/timeline, runs, approvals, queued commands | `ThreadDO` | Plus agent context/compaction, execution history, cancellation/recovery, token streaming. |
-| Agent loop, token streaming | `ThreadDO` | `UserDO` never runs an agent loop or a token stream (enforced by `arch:check`). |
+| Threads, hierarchy, lifecycle/status, snooze | `User` | Relational source of truth; status derived deterministically from thread + resource state (no LLM). |
+| Resources and associations, deliverables | `User` | Resolution of `@`-mentions and webhook state merges live here. |
+| Sandboxes (logical), machines, leases, checkpoint refs | `User` | Scheduling and fencing authority. |
+| Preferences, usage, monthly budget, concurrency limits | `User` | Spend is reserved here **before** inference or compute is allocated. |
+| Automation credentials, enrollment tokens, pending ops | `User` | Hashes only; secrets are shown once. |
+| Messages, tool calls/timeline, runs, approvals, queued commands | `Thread` | Plus agent context/compaction, execution history, cancellation/recovery, token streaming. |
+| Agent loop, token streaming | `Thread` | `User` never runs an agent loop or a token stream (enforced by `arch:check`). |
 | Physical compute (containers) | `ComputeHost` or a user machine | Holds no application state; identity is the logical sandbox id. |
 | Checkpoint bytes | R2 (`STORAGE`) | Tenant-prefixed keys; content-addressed layers. |
 
@@ -32,7 +32,7 @@ Source layout:
 | `src/domain/` | Pure types and rules (lifecycle, scheduling `selectCompute`, cost, checkpoint format, security, the User↔Thread op protocol). No I/O. |
 | `src/worker/user-runtime.ts`, `user-store.ts` | Host-agnostic User DO logic over a SQL port. |
 | `src/worker/thread-runtime.ts`, `thread-store.ts`, `agent-runtime.ts`, `sandbox-session.ts` | Host-agnostic Thread DO logic, the agent tool registry, and the lease/checkpoint-aware sandbox session. |
-| `src/worker/user-do.ts`, `thread-do.ts`, `compute-host.ts`, `index.ts`, `app.ts` | Thin Cloudflare adapters (DO classes, Hono routes, preview/webhook entry). |
+| `src/worker/user.ts`, `thread.ts`, `compute-host.ts`, `index.ts`, `app.ts` | Thin Cloudflare adapters (DO classes, Hono routes, preview/webhook entry). |
 | `src/compute/` | The execution port, the Cloudflare and OpenSandbox backends, bounded-output helpers. |
 | `src/sync/` | Schema allowlists, typed queries/mutations, the replica engine, SQLite WASM worker, React hooks. |
 | `src/local/` | `World`: an in-process harness that runs the production runtimes over `node:sqlite`, in-memory R2, per-environment temp dirs, a scripted AI and a virtual clock. Used by tests, benchmarks and local development. |
@@ -49,13 +49,13 @@ flowchart LR
   Tab["Resource / preview tab"] -->|"signed ticket"| Worker
   GH["GitHub webhooks"] --> Worker
   Auto["External automation (bearer)"] --> Worker
-  Worker --> UserDO
-  Worker --> ThreadDO
-  ThreadDO <-->|"idempotent ops / commands"| UserDO
-  ThreadDO -->|"env.AI"| AI["Workers AI"]
-  ThreadDO -->|"ExecutionPort"| CH["ComputeHost container"]
-  ThreadDO -->|"ExecutionPort via Tunnel + Access"| M["User machine (OpenSandbox)"]
-  ThreadDO --> R2[("R2: checkpoints")]
+  Worker --> User
+  Worker --> Thread
+  Thread <-->|"idempotent ops / commands"| User
+  Thread -->|"env.AI"| AI["Workers AI"]
+  Thread -->|"ExecutionPort"| CH["ComputeHost container"]
+  Thread -->|"ExecutionPort via Tunnel + Access"| M["User machine (OpenSandbox)"]
+  Thread --> R2[("R2: checkpoints")]
 ```
 
 There is one deployment: a single Worker (`starling`, plus `starling-staging`) with the bindings `USERS`, `THREADS`, `COMPUTE`, `STORAGE`, `AI`. No D1, KV, Queues or Hyperdrive.
@@ -66,7 +66,7 @@ There is one deployment: a single Worker (`starling`, plus `starling-staging`) w
 
 The browser keeps **one** SQLite database per user. It is not a cache in front of a second store: UI state comes from typed queries over it (`useQuery`) and changes go through typed mutations (`useMutation`); there are no other client stores.
 
-- **Sources.** Rows belong to a source: `user` (`user_profile`, `threads`, `resources`, `deliverables`, `sandboxes`, `machines`; served by `UserDO`) or `thread:<id>` (`messages`, `timeline_items`, `runs`, `queued_commands`, `approvals`; served by that `ThreadDO`). Each source has its own monotonic revision (`rev:user`, `rev:thread:<id>`), so threads advance independently and never serialize on the User DO.
+- **Sources.** Rows belong to a source: `user` (`user_profile`, `threads`, `resources`, `deliverables`, `sandboxes`, `machines`; served by `User`) or `thread:<id>` (`messages`, `timeline_items`, `runs`, `queued_commands`, `approvals`; served by that `Thread` Durable Object). Each source has its own monotonic revision (`rev:user`, `rev:thread:<id>`), so threads advance independently and never serialize on the User DO.
 - **Startup.** The client opens the `user` source only. A thread source is subscribed on demand when a thread is opened (`useThreadSubscription`) and unsubscribed when it is not needed; conversations are never bulk-downloaded.
 - **Protocol.** `GET /api/sync/user/{snapshot,pull,ws}` and `GET /api/sync/threads/:id/{snapshot,pull,ws}`. Patches are row diffs against a revision; `pull(sinceRev)` returns incremental patches when the server still has the range and a snapshot otherwise. The WebSocket is hibernating, so an idle connection costs nothing. Streaming assistant text is sent as ephemeral `stream_delta` frames (batched, about every 50 ms) that never touch SQLite; only the final message is a row.
 - **Mutations.** `POST /api/sync/mutate` (or over the socket) with `mutationId`, `name`, `input`. Each mutation declares its target source (`mutationTarget`); the Worker routes it to the owning DO, which applies it idempotently (`_server_processed_mutations`) and returns the patch.
@@ -156,7 +156,7 @@ Authentication: `POST /api/threads/:id/preview` (Clerk-authenticated) returns a 
 
 ## Agent runtime
 
-Workers AI (`env.AI`, default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`) is the only model provider. The agent loop runs in the `ThreadDO`, never inside a sandbox. Tools (`exec_command`, process and file tools, `sandbox_provision`, `thread_*`, `resource_*`, `github_*`, Mockingbird) are Zod-validated and tenant-authorized. Execution tools go through `SandboxSession.use`, which acquires/renews a lease and restores a checkpoint on demand, and relocates the sandbox transparently if its environment disappears. User metadata changes go through `ThreadToUserOp`s.
+Workers AI (`env.AI`, default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`) is the only model provider. The agent loop runs in the `Thread` Durable Object, never inside a sandbox. Tools (`exec_command`, process and file tools, `sandbox_provision`, `thread_*`, `resource_*`, `github_*`, Mockingbird) are Zod-validated and tenant-authorized. Execution tools go through `SandboxSession.use`, which acquires/renews a lease and restores a checkpoint on demand, and relocates the sandbox transparently if its environment disappears. User metadata changes go through `ThreadToUserOp`s.
 
 **Brokered Git.** Sandboxes never hold GitHub credentials. Clone downloads a tarball with the user's token inside the Worker and unpacks it into the sandbox; push reads changed files from the sandbox and commits through the GitHub Git Data API (`src/worker/git-broker.ts`; at most 300 files and 5 MiB per file per push).
 
@@ -179,7 +179,7 @@ An existing HTTP API triggers threads: `POST /api/automation/threads` with `Auth
 3. raw colors outside the theme; competing database/queue/state/AI dependencies;
 4. exclusive Workers AI and Clerk usage; no integrated viewers;
 5. replication-boundary exports and the canonical vocabulary/glossary;
-6. any Durable Object class beyond `UserDO`, `ThreadDO`, `ComputeHost`, any wrangler binding/migration for others, and D1/KV/Hyperdrive/Queues/Vectorize/etc. bindings;
+6. any Durable Object class beyond `User`, `Thread`, `ComputeHost`, any wrangler binding/migration for others, and D1/KV/Hyperdrive/Queues/Vectorize/etc. bindings;
 7. Cloudflare/HTTP-framework imports inside the host-agnostic runtimes and stores, and the User DO importing agent or sandbox-session code.
 
 ---

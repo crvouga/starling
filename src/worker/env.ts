@@ -1,8 +1,8 @@
 import type { ClerkAuthConfig } from "../integrations/clerk/auth.ts";
 import type { WorkersAiBinding } from "../integrations/workers-ai/agent.ts";
 import type { ComputeHost } from "./compute-host.ts";
-import type { ThreadDO } from "./thread-do.ts";
-import type { UserDO } from "./user-do.ts";
+import type { Thread } from "./thread.ts";
+import type { User } from "./user.ts";
 
 /** Everything the Worker and its two app-owned Durable Objects can see. One deployment, one config. */
 export interface StarlingWorkerEnv {
@@ -10,9 +10,9 @@ export interface StarlingWorkerEnv {
   AI: WorkersAiBinding;
   STORAGE: R2Bucket;
   /** The one authoritative relational database per user. */
-  USERS: DurableObjectNamespace<UserDO>;
+  USERS: DurableObjectNamespace<User>;
   /** One per thread: conversation, agent loop, streaming, execution history. */
-  THREADS: DurableObjectNamespace<ThreadDO>;
+  THREADS: DurableObjectNamespace<Thread>;
   /** Cloudflare-native container coordination objects (managed compute backend). */
   COMPUTE: DurableObjectNamespace<ComputeHost>;
 

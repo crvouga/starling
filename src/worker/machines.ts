@@ -3,7 +3,7 @@
  *
  * Flow: Settings -> Connect Machine -> `UserStore.beginEnrollment` with the hash from
  * `createEnrollmentCredential` -> user runs `buildEnrollCommand(...)` on a Docker host -> the
- * unauthenticated `GET /enroll/:token` (`handleEnrollRequest`) reaches the owning UserDO, which
+ * unauthenticated `GET /enroll/:token` (`handleEnrollRequest`) reaches the owning User Durable Object, which
  * calls `redeemAndProvision` -> the response IS the compose file (served exactly once).
  *
  * The machine only ever receives a tunnel token and an OpenSandbox API key. Cloudflare account
@@ -79,7 +79,7 @@ export interface EnrollmentCredential {
 
 /**
  * Token = `ste_<base64url(userId)>.<base64url(32 random bytes)>`. The userId prefix only routes
- * the unauthenticated request to the right UserDO; it grants nothing without the secret.
+ * the unauthenticated request to the right User Durable Object; it grants nothing without the secret.
  */
 export async function createEnrollmentCredential(
   userId: string,
@@ -304,7 +304,7 @@ export async function redeemAndProvision(
 // /enroll/:token (framework-free)
 // ===========================================================================
 
-/** Stub-like handle for the owning UserDO: `enroll` = `redeemAndProvision` with its configured deps. */
+/** Stub-like handle for the owning User Durable Object: `enroll` = `redeemAndProvision` with its configured deps. */
 export interface EnrollmentUser {
   enroll(tokenHash: string): Promise<string | null>;
 }

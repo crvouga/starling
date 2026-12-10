@@ -30,8 +30,8 @@
   ],
   "durable_objects": {
     "bindings": [
-      { "name": "USERS", "class_name": "UserDO" },
-      { "name": "THREADS", "class_name": "ThreadDO" },
+      { "name": "USERS", "class_name": "User" },
+      { "name": "THREADS", "class_name": "Thread" },
       { "name": "COMPUTE", "class_name": "ComputeHost" }
     ]
   },
@@ -44,6 +44,13 @@
       "tag": "v2",
       "new_sqlite_classes": ["ThreadDO", "ComputeHost"],
       "deleted_classes": ["SandboxDO"]
+    },
+    {
+      "tag": "v3",
+      "renamed_classes": [
+        { "from": "UserDO", "to": "User" },
+        { "from": "ThreadDO", "to": "Thread" }
+      ]
     }
   ],
   "containers": [
@@ -101,8 +108,8 @@
       },
       "durable_objects": {
         "bindings": [
-          { "name": "USERS", "class_name": "UserDO" },
-          { "name": "THREADS", "class_name": "ThreadDO" },
+          { "name": "USERS", "class_name": "User" },
+          { "name": "THREADS", "class_name": "Thread" },
           { "name": "COMPUTE", "class_name": "ComputeHost" }
         ]
       },
@@ -115,6 +122,13 @@
           "tag": "v2",
           "new_sqlite_classes": ["ThreadDO", "ComputeHost"],
           "deleted_classes": ["SandboxDO"]
+        },
+        {
+          "tag": "v3",
+          "renamed_classes": [
+            { "from": "UserDO", "to": "User" },
+            { "from": "ThreadDO", "to": "Thread" }
+          ]
         }
       ],
       "containers": [

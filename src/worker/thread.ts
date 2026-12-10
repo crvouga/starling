@@ -13,7 +13,7 @@ import { ThreadStore } from "./thread-store.ts";
  * (conversation, agent loop, streaming, recovery) lives in the runtime so the local host and the
  * simulation tests exercise exactly the same code. Hibernating WebSockets cost nothing while idle.
  */
-export class ThreadDO extends DurableObject<StarlingWorkerEnv> {
+export class Thread extends DurableObject<StarlingWorkerEnv> {
   readonly #runtime: ThreadRuntime;
 
   constructor(ctx: DurableObjectState, env: StarlingWorkerEnv) {

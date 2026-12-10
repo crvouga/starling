@@ -76,8 +76,8 @@ Until delegation propagates, the Worker is reachable at its `workers.dev` URL. `
 | --- | --- | --- |
 | Worker | `starling` | `starling-staging` |
 | Routes | `starling.codes/*`, `*.preview.starling.codes/*` | `staging.starling.codes/*`, `*.preview-staging.starling.codes/*` |
-| Durable Objects | `USERS`=`UserDO`, `THREADS`=`ThreadDO`, `COMPUTE`=`ComputeHost` (container-backed) | same, isolated namespaces |
-| Migrations | `v1` (`UserDO`, `SandboxDO`), `v2` (+`ThreadDO`, `ComputeHost`; deletes `SandboxDO`) | same |
+| Durable Objects | `USERS`=`User`, `THREADS`=`Thread`, `COMPUTE`=`ComputeHost` (container-backed) | same, isolated namespaces |
+| Migrations | `v1` (`UserDO`, `SandboxDO`), `v2` (+`ThreadDO`, `ComputeHost`; deletes `SandboxDO`), `v3` (renames `UserDO` -> `User`, `ThreadDO` -> `Thread`; data preserved) | same |
 | R2 (`STORAGE`) | `starling-storage` | `starling-storage-staging` |
 | `MACHINES_DOMAIN` | `machines.starling.codes` | `machines-staging.starling.codes` |
 | Cron | `0 3 * * *` (R2 retention sweep) | same |
@@ -100,10 +100,10 @@ User-facing description: [`MACHINES.md`](./MACHINES.md). Control-plane behavior 
 
 1. Settings -> Compute -> Connect Machine creates a pending machine and a credential `ste_<base64url(userId)>.<32 random bytes>`; only the SHA-256 of the secret is stored. Valid 15 minutes, single use.
 2. The user runs `curl -fsSL https://<origin>/enroll/<token> | docker compose -f - up -d`.
-3. `/enroll/:token` (unauthenticated; invalid, expired and used tokens all return an identical 404) redeems the token inside the owning `UserDO`, then creates a Cloudflare Tunnel (remotely managed), ingress `<machine>.<MACHINES_DOMAIN>` -> `http://opensandbox:8080` (plus the mandatory 404 catch-all), a proxied CNAME to `<tunnel-id>.cfargotunnel.com`, and a random per-machine OpenSandbox API key. It stores endpoint, tunnel id and key in the `UserDO` private tables and returns the Compose file once (`Cache-Control: no-store`, never logged).
+3. `/enroll/:token` (unauthenticated; invalid, expired and used tokens all return an identical 404) redeems the token inside the owning `User` Durable Object, then creates a Cloudflare Tunnel (remotely managed), ingress `<machine>.<MACHINES_DOMAIN>` -> `http://opensandbox:8080` (plus the mandatory 404 catch-all), a proxied CNAME to `<tunnel-id>.cfargotunnel.com`, and a random per-machine OpenSandbox API key. It stores endpoint, tunnel id and key in the `User` Durable Object private tables and returns the Compose file once (`Cache-Control: no-store`, never logged).
 4. If provisioning fails, created tunnel/DNS are deleted, the pending machine is revoked, and the user generates a new command.
 5. The machine's `cloudflared` connects outbound; the control plane probes `GET /v1/sandboxes?pageSize=1` with the API key and the Access service-token headers, then marks the machine online.
-6. Revocation: disconnect connectors, delete the tunnel, delete the DNS record (404s tolerated), and delete the machine's secrets and fence its leases in the `UserDO`.
+6. Revocation: disconnect connectors, delete the tunnel, delete the DNS record (404s tolerated), and delete the machine's secrets and fence its leases in the `User` Durable Object.
 
 The Worker calls the machine hostname with `CF-Access-Client-Id` / `CF-Access-Client-Secret` plus `OPEN-SANDBOX-API-KEY`: Cloudflare Access gates the hostname, OpenSandbox's API key gates the API.
 
@@ -145,7 +145,7 @@ test "$(status "${BASE_URL}/")" = "200"
 
 - **Automatic**: if the smoke step fails, `main.yml` runs `wrangler rollback --yes` (no version id = previous deployment). No version id has to be captured beforehand.
 - **Manual**: dispatch `rollback.yml` with the environment, an optional version id (`npx wrangler deployments list`), and a reason. Or locally: `npx wrangler rollback [<VERSION_ID>] [--env staging] --yes`.
-- **What rollback does not undo**: Durable Object migrations and SQLite data. The `v2` migration deleted `SandboxDO`; a version that still expects it cannot be rolled back to. Keep `UserDO` / `ThreadDO` schema changes additive, bump `SYNC_SCHEMA_VERSION` for breaking replica layout changes, and note that R2 checkpoints are immutable per id (the User DO keeps the latest 3 per sandbox). Rollback of container image changes is UNVERIFIED; the runtime image digest is a Worker var, so it follows the Worker version.
+- **What rollback does not undo**: Durable Object migrations and SQLite data. The `v2` migration deleted `SandboxDO`; a version that still expects it cannot be rolled back to. Keep `User` / `Thread` schema changes additive, bump `SYNC_SCHEMA_VERSION` for breaking replica layout changes, and note that R2 checkpoints are immutable per id (the User DO keeps the latest 3 per sandbox). Rollback of container image changes is UNVERIFIED; the runtime image digest is a Worker var, so it follows the Worker version.
 
 ---
 
