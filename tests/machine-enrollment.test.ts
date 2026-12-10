@@ -3,7 +3,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ThreadToUserOp } from "../src/domain/ops.ts";
 import { wrapNodeSqlite } from "../src/local/sqlite.ts";
 import { ManualClock } from "../src/local/world.ts";
-import { handleEnrollRequest, parseEnrollmentToken, sha256Hex } from "../src/worker/machines.ts";
+import {
+  handleEnrollRequest,
+  isMachinesNotConfiguredMessage,
+  MachinesNotConfiguredError,
+  parseEnrollmentToken,
+  sha256Hex,
+} from "../src/worker/machines.ts";
 import type { CloudflareApi } from "../src/worker/machines.ts";
 import { UserRuntime } from "../src/worker/user-runtime.ts";
 import { UserStore } from "../src/worker/user-store.ts";
@@ -55,7 +61,9 @@ function recordingApi(options: { failAt?: string } = {}) {
   return { api: api as unknown as CloudflareApi, calls, live };
 }
 
-function harness(options: { failAt?: string } = {}) {
+function harness(
+  options: { failAt?: string; cloudflareApi?: () => CloudflareApi | null; imageRefs?: Partial<typeof IMAGES> } = {},
+) {
   const clock = new ManualClock(Date.parse("2026-03-01T00:00:00Z"));
   const store = new UserStore(wrapNodeSqlite(new DatabaseSync(":memory:")), { clock });
   store.ensureProfile({ userId: USER, login: "alice" });
@@ -69,8 +77,8 @@ function harness(options: { failAt?: string } = {}) {
     broadcast: () => undefined,
     setAlarm: async () => undefined,
     keepAlive: () => undefined,
-    cloudflareApi: () => cf.api,
-    config: { appOrigin: ORIGIN, imageRefs: IMAGES, accessClientId: "access-id", accessClientSecret: "access-secret" },
+    cloudflareApi: options.cloudflareApi ?? (() => cf.api),
+    config: { appOrigin: ORIGIN, imageRefs: { ...IMAGES, ...options.imageRefs }, accessClientId: "access-id", accessClientSecret: "access-secret" },
     clock,
   });
   const enroll = (token: string, method = "GET") =>
@@ -252,6 +260,27 @@ describe("machine enrollment (Settings → Compute → Connect Machine)", () => 
     expect(machineRow(h, machineId)!.status).toBe("revoked");
     // The consumed credential cannot be replayed to retry.
     expect((await h.enroll(tokenOf(command))).status).toBe(404);
+  });
+
+  it("refuses to hand out a command when the deployment cannot provision machines", async () => {
+    const unconfigured = harness({
+      cloudflareApi: () => {
+        throw new MachinesNotConfiguredError(["MACHINES_CF_API_TOKEN", "MACHINES_CF_ZONE_ID"]);
+      },
+      imageRefs: { runtime: "" },
+    });
+    const err = await unconfigured.runtime.beginMachineEnrollment({ name: "Laptop" }).then(
+      () => new Error("expected enrollment to be refused"),
+      (e: unknown) => e as Error,
+    );
+    expect(err).toBeInstanceOf(MachinesNotConfiguredError);
+    expect(isMachinesNotConfiguredMessage(err.message)).toBe(true);
+    expect(err.message).toContain("MACHINES_CF_API_TOKEN, MACHINES_CF_ZONE_ID, RUNTIME_IMAGE_REF");
+    // No pending machine or token was created.
+    expect(unconfigured.store.getSnapshot().tables.machines ?? []).toEqual([]);
+
+    const noApi = harness({ cloudflareApi: () => null });
+    await expect(noApi.runtime.beginMachineEnrollment({ name: "x" })).rejects.toBeInstanceOf(MachinesNotConfiguredError);
   });
 
   it("hashes are all the control plane keeps of an enrollment token", async () => {

@@ -9,6 +9,8 @@ import type { SyncServerMessage, SyncSnapshot } from "../sync/schema.ts";
 import {
   buildEnrollCommand,
   createEnrollmentCredential,
+  isDigestPinnedRef,
+  MachinesNotConfiguredError,
   redeemAndProvision,
   revokeMachineInfra,
   sha256Hex,
@@ -25,7 +27,10 @@ export interface UserRuntimePorts {
   readonly broadcast: (message: SyncServerMessage) => void;
   readonly setAlarm: (atMs: number | null) => Promise<void>;
   readonly keepAlive: (promise: Promise<unknown>) => void;
-  /** Cloudflare API client for machine tunnels; null when user-owned machines are not configured. */
+  /**
+   * Cloudflare API client for machine tunnels; null (or a thrown `MachinesNotConfiguredError` naming
+   * what is missing) when user-owned machines are not configured.
+   */
   readonly cloudflareApi: () => CloudflareApi | null;
   readonly config: {
     readonly appOrigin: string;
@@ -161,6 +166,7 @@ export class UserRuntime {
 
   /** Settings → Compute → Connect Machine. The secret leaves this object exactly once, inside the command. */
   async beginMachineEnrollment(params: { name: string }): Promise<{ machineId: string; command: string; expiresAtMs: number }> {
+    this.#assertMachinesConfigured();
     const credential = await createEnrollmentCredential(this.#store.getProfile().userId, this.#clock.now());
     const machineId = this.#ids.next("mach");
     this.#store.beginEnrollment({
@@ -243,9 +249,25 @@ export class UserRuntime {
 
   #cloudflareApi(): CloudflareApi {
     const api = this.#p.cloudflareApi();
-    if (!api) throw new Error("User-owned machines are not configured for this deployment");
+    if (!api) throw new MachinesNotConfiguredError([]);
     return api;
   }
+
+  /** Fails before a token is minted, so Settings never shows a command whose `/enroll` can only 404. */
+  #assertMachinesConfigured(): void {
+    const missing: string[] = [];
+    try {
+      if (!this.#p.cloudflareApi()) missing.push("Cloudflare API config");
+    } catch (error) {
+      if (!(error instanceof MachinesNotConfiguredError)) throw error;
+      missing.push(...error.missing);
+    }
+    for (const key of ["cloudflared", "opensandbox", "runtime"] as const) {
+      if (!isDigestPinnedRef(this.#p.config.imageRefs[key])) missing.push(`${key.toUpperCase()}_IMAGE_REF`);
+    }
+    if (missing.length > 0) throw new MachinesNotConfiguredError(missing);
+  }
+
 
   // ---------------------------------------------------------------------------
   // Automation credentials (external systems trigger threads through the existing API)
