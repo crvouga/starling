@@ -85,8 +85,8 @@
     "DEFAULT_MAX_CONCURRENT_SANDBOXES": "2",
     "DEFAULT_MONTHLY_BUDGET_USD": "10",
     "MAX_MONTHLY_BUDGET_USD": "10",
-    "MAX_AGENT_STEPS": "12",
-    "MAX_RUN_TOKENS": "64000"
+    "MAX_AGENT_STEPS": "40",
+    "MAX_RUN_TOKENS": "1000000"
   },
   "observability": {
     "enabled": true,
@@ -159,8 +159,8 @@
         "DEFAULT_MAX_CONCURRENT_SANDBOXES": "2",
         "DEFAULT_MONTHLY_BUDGET_USD": "10",
         "MAX_MONTHLY_BUDGET_USD": "10",
-        "MAX_AGENT_STEPS": "12",
-        "MAX_RUN_TOKENS": "64000"
+        "MAX_AGENT_STEPS": "40",
+        "MAX_RUN_TOKENS": "1000000"
       },
       "r2_buckets": [
         {
