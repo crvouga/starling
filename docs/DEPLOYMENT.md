@@ -9,7 +9,7 @@ Everything except the one-time external bootstrap below is automated by GitHub A
 | [`rollback.yml`](../.github/workflows/rollback.yml) | manual | `wrangler rollback` (previous deployment, or a given version id) + smoke test. |
 | [`nightly.yml`](../.github/workflows/nightly.yml) | cron, manual | High-iteration property/simulation tests, Playwright e2e, benchmarks (artifact), and an optional real-Cloudflare tunnel/DNS lifecycle check (skipped when credentials are absent). |
 
-Target budgets: PR checks 1-2 minutes, `main` (verify + image + deploy) 5-10 minutes, nightly 45-60 minutes. Property tests run with `FAST_CHECK_NUM_RUNS` = 50 by default and 5000 nightly (`npm run test:nightly` reproduces it locally). These are targets, not measurements: no workflow has been run yet.
+Target budgets: PR checks 1-2 minutes, `main` (verify + image + deploy) 5-10 minutes, nightly 45-60 minutes. Property tests run with `FAST_CHECK_NUM_RUNS` = 50 by default and 5000 nightly (`npm run test:nightly` reproduces it locally); expensive properties cap their nightly runs and scale their timeouts with the run count (`tests/helpers/property-budget.ts`). These are targets, not measurements: no workflow has been run yet.
 
 ---
 
