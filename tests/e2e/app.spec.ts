@@ -60,7 +60,6 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
   }) => {
     await signInViaBlockingModal(page);
 
-    const topBar = page.locator('header[aria-label="Workspace"]');
     const mainPane = page.locator('main[aria-label="Thread"]');
     const centerHeader = mainPane.locator("> header");
     const threadsAside = page.locator('aside[aria-label="Threads"]');
@@ -70,16 +69,9 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     await expect(mainPane.locator("h1")).toHaveText("New thread");
     await expect(mainPane.getByRole("heading", { name: "What are we working on?" })).toBeVisible();
 
-    // Global top bar: brand left; command palette, theme toggle, settings right; no sidebar toggles.
-    await expect(topBar.getByText("Starling", { exact: true })).toBeVisible();
-    const paletteBtn = topBar.getByRole("button", { name: "Open command palette" });
-    const themeBtn = topBar.getByRole("button", { name: /Switch to (dark|light) mode/i });
-    const settingsBtn = topBar.getByRole("button", { name: "Settings and usage" });
-    await expect(paletteBtn).toBeVisible();
-    await expect(paletteBtn).toContainText(/(⌘K|CtrlK)/);
-    await expect(themeBtn).toBeVisible();
-    await expect(settingsBtn).toBeVisible();
-    await expect(topBar.getByRole("button", { name: /threads|resources/i })).toHaveCount(0);
+    // No top bar, no status bar and no product branding in the workspace chrome.
+    await expect(page.locator('header[aria-label="Workspace"]')).toHaveCount(0);
+    await expect(page.getByText("Starling", { exact: true })).toHaveCount(0);
 
     // Thread header: Threads toggle left, Resources toggle right; header, timeline, composer only.
     const threadsToggle = centerHeader.getByRole("button", { name: "Toggle threads sidebar" });
@@ -104,6 +96,21 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
       expect(Math.abs(threadsBox.y - centerBox.y)).toBeLessThanOrEqual(2);
       expect(Math.abs(threadsBox.y - resourcesBox.y)).toBeLessThanOrEqual(2);
       await expect(resourcesAside.getByText(/Agent Actions/i)).toHaveCount(0);
+
+      // Account, usage, settings and theme are icon buttons in the Threads pane's bottom-left corner.
+      const threadsBox2 = (await threadsAside.boundingBox())!;
+      for (const name of ["Account", "Usage and budget", "Settings", /Switch to (dark|light) mode/]) {
+        const btn = threadsAside.getByRole("button", { name });
+        await expect(btn).toBeVisible();
+        const box = (await btn.boundingBox())!;
+        expect(box.y).toBeGreaterThan(threadsBox2.y + threadsBox2.height - 80);
+      }
+
+      // Resources: Attention and Settled only.
+      const resourceSections = resourcesAside.getByRole("navigation", { name: "Resource sections" });
+      await expect(resourceSections.getByRole("region", { name: "Working" })).toHaveCount(0);
+      await expect(resourceSections.getByRole("region", { name: "Snoozed" })).toHaveCount(0);
+      await expect(resourceSections.getByRole("region", { name: "Settled" })).toHaveCount(1);
     } else {
       // Both panes start closed on mobile and open as drawers from their own edge.
       await expect(threadsAside).toBeHidden();
@@ -172,11 +179,11 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
       await resourcesToggle.click();
       await expect(resourcesAside).toBeVisible();
     }
-    const resSettled = resourcesAside.getByRole("navigation", { name: "Resource sections" }).getByRole("region", { name: "Settled" });
-    const resSettledToggle = resSettled.getByRole("button", { name: /Settled/i }).first();
-    if ((await resSettledToggle.getAttribute("aria-expanded")) === "false") await resSettledToggle.click();
-    // The sandbox appears as an ordinary "Workspace" resource; infrastructure stays out of the UI.
-    await expect(resSettled.getByText("Workspace")).toBeVisible();
+    // The sandbox appears as an ordinary "Workspace" resource and, while associated, stays in Attention.
+    const resAttention = resourcesAside
+      .getByRole("navigation", { name: "Resource sections" })
+      .getByRole("region", { name: "Attention" });
+    await expect(resAttention.getByText("Workspace")).toBeVisible();
     await expect(page.locator("iframe")).toHaveCount(0);
     if (isMobile) await resourcesAside.getByRole("button", { name: "Close resources pane" }).click();
 

@@ -18,6 +18,7 @@ export function MessageCard(props: {
   streaming?: boolean;
   timestamp: string;
   footer?: ReactNode;
+  children?: ReactNode;
 }) {
   return (
     <ChatMessage
@@ -25,7 +26,8 @@ export function MessageCard(props: {
       variant={props.role === "user" ? "bubble" : "flat"}
     >
       <ChatMessage.Content>
-        <Markdown>{props.text}</Markdown>
+        {props.text.trim().length > 0 && <Markdown>{props.text}</Markdown>}
+        {props.children}
         {props.footer && <div className="mt-2 flex flex-wrap gap-2">{props.footer}</div>}
       </ChatMessage.Content>
     </ChatMessage>

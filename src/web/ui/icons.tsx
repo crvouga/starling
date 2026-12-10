@@ -27,8 +27,8 @@ import type { ResourceAssociation } from "../../domain/resources.ts";
  * Shared, semantic icon vocabulary. One glyph per domain concept, used everywhere
  * (panes, palette, composer, chips) so the same thing always looks the same.
  *
- * Color discipline: icons are neutral (`text-muted`) by default. Only Attention
- * (accent) and genuine failure (danger) carry color.
+ * Color discipline: icons are neutral (`text-muted`) by default. Only genuine failure
+ * (danger) carries color; section glyphs in the sidebars are always neutral.
  */
 export type IconComponent = ComponentType<LucideProps>;
 
@@ -62,6 +62,7 @@ export function IconButton(props: {
   readonly className?: string;
   /** Keyboard action id (see keyboard/catalog.ts): shown as a badge while the modifier key is held. */
   readonly shortcutId?: string;
+  readonly testId?: string;
 }) {
   const Icon = props.icon;
   const canHover = useCanHover();
@@ -73,6 +74,7 @@ export function IconButton(props: {
         isIconOnly
         aria-label={props.label}
         data-shortcut={props.shortcutId}
+        data-testid={props.testId}
         isDisabled={props.isDisabled}
         onPress={props.onPress}
         className={`relative rounded-xl ${props.active ? "text-foreground" : "text-muted"} hover:text-foreground ${props.className ?? ""}`}

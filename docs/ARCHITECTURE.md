@@ -88,7 +88,7 @@ Ops that need an answer before the thread can proceed (`acquire_lease`, `renew_l
 
 Typical flow for `sendMessage`: the browser's mutation lands in the Thread DO (message + run row, one SQLite transaction) → the runner calls `reserve_run` (denied ⇒ the run fails **before any inference** with a budget/concurrency code) → tokens stream to subscribers → on completion the run and a `settle_run` (token counts) are committed and `report_state` updates the thread's status in the User DO, which re-derives `Attention/Working/Snoozed/Settled`.
 
-Hierarchy and resource resolution are User DO concerns: a child thread is created by `create_child_thread`, and `send_to_thread` resolves the target in the User DO and delivers a `deliver_message` command to the target's Thread DO.
+Hierarchy and resource resolution are User DO concerns: a child thread is created by `create_child_thread`, and `send_to_thread` resolves the target in the User DO and delivers a `deliver_message` command to the target's Thread DO. Sub-agents close the loop: when a child thread finishes a run (completed or failed), its Thread DO sends the result back to the parent through the same durable path (`send_to_thread` with `origin: "child_thread"`), wrapped in a `<sub_agent_result>` message, and the parent agent continues from there — no polling.
 
 ---
 

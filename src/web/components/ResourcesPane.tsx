@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { Chip, ScrollShadow, Separator, Surface } from "@heroui/react";
+import { ScrollShadow, Separator, Surface } from "@heroui/react";
 import {
   ChevronDown,
   ChevronLeft,
@@ -66,12 +66,6 @@ const RESOURCE_SECTIONS: readonly {
     placement: "primary",
   },
   {
-    key: "working",
-    label: "Working",
-    emptyText: "No active resources",
-    placement: "dock",
-  },
-  {
     key: "settled",
     label: "Settled",
     emptyText: "No settled resources",
@@ -83,9 +77,9 @@ const ATTENTION_SECTION = RESOURCE_SECTIONS[0]!;
 const NEUTRAL_DOCK_SECTIONS = RESOURCE_SECTIONS.slice(1);
 
 /**
- * Compact stateful Resources sidebar — exact right-hand mirror of ThreadsPane:
- * - Upper scrollable `Attention` section (blue, expanded by default)
- * - Bottom-anchored neutral dock (`Working`, `Settled` — collapsed by default)
+ * Compact stateful Resources sidebar — right-hand mirror of ThreadsPane, two sections only:
+ * - `Attention`: everything live (running sandbox, open PR/issue, preview, repo…), expanded
+ * - `Settled`: terminal resources (merged, closed, passed), collapsed at the bottom
  * - Clicking any resource opens its destination directly in a new browser tab.
  */
 export function ResourcesPane(props: ResourcesPaneProps) {
@@ -95,10 +89,9 @@ export function ResourcesPane(props: ResourcesPaneProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Mirror ThreadsPane: only Attention is expanded by default; Working & Settled are neutral and collapsed at bottom.
+  // Mirror ThreadsPane: Attention is expanded by default; Settled is collapsed at the bottom.
   const [collapsed, setCollapsed] = useState<Record<ResourceSection, boolean>>({
     attention: false,
-    working: true,
     settled: true,
   });
 
@@ -362,12 +355,12 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     {
       id: "expand-all",
       label: "Expand all sections",
-      onSelect: () => setCollapsed({ attention: false, working: false, settled: false }),
+      onSelect: () => setCollapsed({ attention: false, settled: false }),
     },
     {
       id: "collapse-all",
       label: "Collapse all sections",
-      onSelect: () => setCollapsed({ attention: true, working: true, settled: true }),
+      onSelect: () => setCollapsed({ attention: true, settled: true }),
     },
   ];
 
@@ -406,11 +399,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     if (!resource) return;
     if (e.key === "ArrowLeft") {
       e.preventDefault();
-      const section = grouped.attention.includes(resource)
-        ? "attention"
-        : grouped.working.includes(resource)
-          ? "working"
-          : "settled";
+      const section = grouped.attention.includes(resource) ? "attention" : "settled";
       asideRef.current?.querySelector<HTMLElement>(`[data-section="${section}"]`)?.focus();
       return;
     }
@@ -566,7 +555,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         </Surface>
       )}
 
-      {/* Attention (colored, top) | Working & Settled (neutral, bottom dock) */}
+      {/* Attention (top) | Settled (bottom dock) */}
       <nav
         aria-label="Resource sections"
         onContextMenu={(e) => menu.openFromEvent(e, addMenu(), "Add resource options")}
@@ -584,22 +573,13 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
             >
               <span className="inline-flex min-w-0 items-center gap-2.5">
-                <SectionIcon section="attention" className="size-5 md:size-4" />
+                <SectionIcon section="attention" tone="muted" className="size-5 md:size-4" />
                 <span className="truncate text-base font-semibold text-foreground md:text-sm">
                   {ATTENTION_SECTION.label}
                 </span>
               </span>
-              <span className="inline-flex shrink-0 items-center gap-2">
-                {attentionItems.length > 0 && (
-                  <Chip
-                    size="sm"
-                    variant="soft"
-                    color="accent"
-                    className="h-5 min-w-5 justify-center px-1.5 text-xs font-semibold tabular-nums"
-                  >
-                    {attentionItems.length}
-                  </Chip>
-                )}
+              <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                <span className="text-sm text-muted md:text-xs">{attentionItems.length}</span>
                 {attentionCollapsed ? (
                   <ChevronRight className="size-4 shrink-0 text-muted" />
                 ) : (
@@ -622,7 +602,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
           </section>
         </ScrollShadow>
 
-        {/* Bottom-anchored strictly neutral dock: Working & Settled (collapsed by default) */}
+        {/* Bottom-anchored dock: Settled (collapsed by default) */}
         <Separator />
         <div className="safe-bottom shrink-0 space-y-0.5 px-2 py-2">
           {NEUTRAL_DOCK_SECTIONS.map((section) => {

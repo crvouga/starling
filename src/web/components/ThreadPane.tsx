@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert,
   Button,
-  Card,
   Checkbox,
   EmptyState,
   Modal,
@@ -17,10 +15,9 @@ import {
   AlarmClockOff,
   ArrowUp,
   Copy,
-  ArrowUpRight,
   AtSign,
-  CircleAlert,
   CircleCheck,
+  CornerLeftUp,
   Cpu,
   Gauge,
   ListPlus,
@@ -42,23 +39,13 @@ import {
   parseMessageMentions,
   type MentionKind,
 } from "../../domain/mentions.ts";
-import {
-  resolveResourceDestinationUrl,
-  type ResourceAssociation,
-} from "../../domain/resources.ts";
-import type { ThreadSnapshot } from "../../domain/thread.ts";
+import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { useThreadSubscription } from "../../sync/react.tsx";
-import { ApprovalPromptCard, MessageCard, ToolStepCard } from "#ui-kit";
+import { ConversationFeed } from "./ConversationFeed.tsx";
 import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
 import { snoozeEntries } from "./thread-menu.tsx";
-import {
-  ICON_BUTTON_CLASS,
-  IconButton,
-  ResourceStateGlyph,
-  ResourceTypeIcon,
-  SectionIcon,
-} from "../ui/icons.tsx";
+import { ICON_BUTTON_CLASS, IconButton, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
 
 interface ThreadPaneProps {
   readonly thread: ThreadSnapshot | null;
@@ -82,6 +69,11 @@ interface ThreadPaneProps {
   readonly onOpenUsage?: () => void;
   /** Context-menu entries for the thread as a whole (right-click on the conversation background). */
   readonly contextMenuItems?: readonly MenuEntry[];
+  /** Every thread summary by id (sub-agent titles and status, parent links). */
+  readonly threadsById: ReadonlyMap<string, ThreadSummary>;
+  readonly onSelectThread?: (threadId: string) => void;
+  /** Sends a message into this thread on the user's behalf (A2UI actions). */
+  readonly onSendText: (text: string) => void;
 }
 
 interface MentionSuggestion {
@@ -283,7 +275,20 @@ export function ThreadPane(props: ThreadPaneProps) {
         />
 
         <div className="flex min-w-0 flex-1 items-center gap-2.5 px-1">
-          {thread && <SectionIcon section={threadSection} className="size-5 md:size-4" />}
+          {thread?.parentThreadId && (
+            <button
+              type="button"
+              onClick={() => props.onSelectThread?.(thread.parentThreadId!)}
+              title="Open parent thread"
+              className="inline-flex max-w-[40%] shrink-0 items-center gap-1 rounded-lg px-1.5 py-1 text-xs text-muted transition-colors hover:bg-default/60 hover:text-foreground"
+            >
+              <CornerLeftUp aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="truncate">
+                {props.threadsById.get(thread.parentThreadId)?.title ?? "Parent thread"}
+              </span>
+            </button>
+          )}
+          {thread && <SectionIcon section={threadSection} tone="muted" className="size-5 md:size-4" />}
           <h1 className="truncate text-base font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
             {thread ? thread.title : "New thread"}
           </h1>
@@ -406,188 +411,51 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           ) : (
             <>
-              {thread.providerFailure && (
-                <Alert status="danger" className="rounded-2xl">
-                  <Alert.Indicator>
-                    <CircleAlert className="size-5" />
-                  </Alert.Indicator>
-                  <Alert.Content>
-                    <Alert.Title className="text-sm font-semibold">
-                      Workers AI issue ({thread.providerFailure.code})
-                    </Alert.Title>
-                    <Alert.Description className="text-sm">
-                      {thread.providerFailure.message}
-                    </Alert.Description>
-                    {(thread.providerFailure.kind === "quota" ||
-                      thread.providerFailure.code === "MONTHLY_BUDGET_EXCEEDED") &&
-                      props.onOpenUsage && (
-                        <div className="pt-2">
-                          <Button size="sm" variant="secondary" onPress={props.onOpenUsage}>
-                            View usage &amp; limits
-                          </Button>
-                        </div>
-                      )}
-                  </Alert.Content>
-                </Alert>
-              )}
-
-              {thread.executionFailure && !thread.executionFailure.recovered && (
-                <Alert status="warning" className="rounded-2xl">
-                  <Alert.Indicator>
-                    <CircleAlert className="size-5" />
-                  </Alert.Indicator>
-                  <Alert.Content>
-                    <Alert.Title className="text-sm font-semibold">
-                      Execution interrupted ({thread.executionFailure.code})
-                    </Alert.Title>
-                    <Alert.Description className="text-sm">
-                      {thread.executionFailure.message}
-                    </Alert.Description>
-                  </Alert.Content>
-                </Alert>
-              )}
-
-              {thread.messages.map((msg) => {
-                const inlineResources = (msg.inlineResourceIds ?? [])
-                  .map((id) => thread.resources.find((r) => r.id === id))
-                  .filter((r): r is ResourceAssociation => r !== undefined);
-
-                return (
-                  <div
-                    key={msg.id}
-                    data-message-id={msg.id}
-                    onContextMenu={(e) =>
-                      menu.openFromEvent(
-                        e,
-                        [
-                          {
-                            id: "copy-message",
-                            label: "Copy message",
-                            icon: <Copy className="size-3.5" />,
-                            hotkey: "c",
-                            onSelect: () => {
-                              void navigator.clipboard?.writeText(msg.text).catch(() => {});
-                            },
-                          },
-                          {
-                            id: "quote-message",
-                            label: "Quote in composer",
-                            icon: <Quote className="size-3.5" />,
-                            hotkey: "q",
-                            onSelect: () => {
-                              const quoted = msg.text
-                                .split("\n")
-                                .map((line) => `> ${line}`)
-                                .join("\n");
-                              const current = props.draft;
-                              const spacer = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
-                              props.onDraftChange(`${current}${spacer}${quoted}\n\n`);
-                              focusComposerAtEnd();
-                            },
-                          },
-                          ...(props.contextMenuItems && props.contextMenuItems.length > 0
-                            ? ([{ id: "sep-thread", type: "separator" }, ...props.contextMenuItems] as MenuEntry[])
-                            : []),
-                        ],
-                        "Message actions",
-                      )
-                    }
-                  >
-                  <MessageCard
-                    role={msg.role}
-                    text={msg.text}
-                    streaming={msg.streaming}
-                    timestamp={new Date(msg.createdAtMs).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
-                    footer={
-                      inlineResources.length > 0 ? (
-                        <>
-                          {inlineResources.map((res) => (
-                            <a
-                              key={res.id}
-                              href={resolveResourceDestinationUrl(res, thread.id)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex min-h-10 max-w-full items-center gap-2 rounded-xl border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-default/60 md:min-h-8 md:text-xs"
-                            >
-                              <ResourceTypeIcon type={res.type} />
-                              <span className="truncate">{res.displayName}</span>
-                              <ResourceStateGlyph resource={res} />
-                              <ArrowUpRight aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
-                            </a>
-                          ))}
-                        </>
-                      ) : undefined
-                    }
-                  />
-                  </div>
-                );
-              })}
-
-              {thread.timeline.length > 0 && (
-                <div className="space-y-0.5">
-                  {thread.timeline.map((item) => {
-                    const linkedRes = item.resourceId
-                      ? thread.resources.find((r) => r.id === item.resourceId)
-                      : undefined;
-                    return (
-                      <ToolStepCard
-                        key={item.id}
-                        title={item.title}
-                        status={item.status}
-                        summary={item.summary}
-                        output={item.output}
-                        diff={item.diff}
-                        action={
-                          linkedRes ? (
-                            <a
-                              href={resolveResourceDestinationUrl(linkedRes, thread.id)}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              aria-label={`Open ${linkedRes.displayName}`}
-                              className="inline-flex size-11 items-center justify-center rounded-xl text-muted transition-colors hover:bg-default hover:text-foreground md:size-8"
-                            >
-                              <ArrowUpRight className="size-5 md:size-4" />
-                            </a>
-                          ) : undefined
-                        }
-                      />
-                    );
-                  })}
-                </div>
-              )}
-
-              {thread.approvals.map((approval) => (
-                <ApprovalPromptCard
-                  key={approval.id}
-                  title={approval.title}
-                  description={approval.description}
-                  command={approval.command}
-                  status={approval.status}
-                  busy={props.sending}
-                  onApprove={() => props.onResolveApproval(approval.id, "approved")}
-                  onDeny={() => props.onResolveApproval(approval.id, "denied")}
-                />
-              ))}
-
-              {thread.queuedCommands.length > 0 && (
-                <Card variant="secondary" className="border border-border/80">
-                  <Card.Content className="space-y-1.5 px-4 py-3 text-sm text-muted">
-                    <div className="flex items-center gap-2 font-medium text-foreground">
-                      <ListPlus className="size-4 text-muted" />
-                      <span>Queued</span>
-                      <span className="tabular-nums text-muted">{thread.queuedCommands.length}</span>
-                    </div>
-                    {thread.queuedCommands.map((cmd) => (
-                      <div key={cmd.id} className="truncate">
-                        {cmd.text}
-                      </div>
-                    ))}
-                  </Card.Content>
-                </Card>
-              )}
+              <ConversationFeed
+                thread={thread}
+                threadsById={props.threadsById}
+                sending={props.sending}
+                onResolveApproval={props.onResolveApproval}
+                onOpenUsage={props.onOpenUsage}
+                onSelectThread={props.onSelectThread}
+                onSendText={props.onSendText}
+                onMessageContextMenu={(e, msg) =>
+                  menu.openFromEvent(
+                    e,
+                    [
+                      {
+                        id: "copy-message",
+                        label: "Copy message",
+                        icon: <Copy className="size-3.5" />,
+                        hotkey: "c",
+                        onSelect: () => {
+                          void navigator.clipboard?.writeText(msg.text).catch(() => {});
+                        },
+                      },
+                      {
+                        id: "quote-message",
+                        label: "Quote in composer",
+                        icon: <Quote className="size-3.5" />,
+                        hotkey: "q",
+                        onSelect: () => {
+                          const quoted = msg.text
+                            .split("\n")
+                            .map((line) => `> ${line}`)
+                            .join("\n");
+                          const current = props.draft;
+                          const spacer = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
+                          props.onDraftChange(`${current}${spacer}${quoted}\n\n`);
+                          focusComposerAtEnd();
+                        },
+                      },
+                      ...(props.contextMenuItems && props.contextMenuItems.length > 0
+                        ? ([{ id: "sep-thread", type: "separator" }, ...props.contextMenuItems] as MenuEntry[])
+                        : []),
+                    ],
+                    "Message actions",
+                  )
+                }
+              />
             </>
           )}
         </div>
