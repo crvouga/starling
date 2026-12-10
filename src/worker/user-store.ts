@@ -1412,7 +1412,7 @@ export class UserStore {
           threadId: op.targetThreadId,
           messageId: `msg_${op.opId}`,
           text: op.text,
-          origin: "parent_thread",
+          origin: op.origin ?? "parent_thread",
           fromThreadId: op.fromThreadId,
         });
         this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });

@@ -34,6 +34,8 @@ const DIRECT_OPS = new Set<ThreadToUserOp["kind"]>([
 ]);
 
 const STREAM_BATCH_MS = 50;
+/** Upper bound on a sub-agent's result relayed to its parent thread. */
+const MAX_CHILD_REPORT_CHARS = 12_000;
 const WATCHDOG_MS = 60_000;
 
 export interface UserApi {
@@ -46,6 +48,7 @@ export interface UserApi {
     effort: ReasoningEffort;
     section: string;
     reasonCode: string;
+    parentThreadId?: string | null;
   } | null>;
 }
 
@@ -98,6 +101,7 @@ export class ThreadRuntime {
   readonly #ids = createRandomIdGenerator();
   #session: SandboxSession | null = null;
   #runner: Promise<void> | null = null;
+  #handoff: RunNext | null = null;
   #abort: AbortController | null = null;
   #holdDepth = 0;
   #held: SyncPatch[] = [];
@@ -445,16 +449,32 @@ export class ThreadRuntime {
   }
 
   #startRunner(first: RunNext): void {
-    if (this.#runner) return; // The active loop picks the next queued run itself.
+    if (this.#runner) {
+      // The active loop picks queued runs itself. A run started while the loop is winding down
+      // (its last run already finished, post-turn work still in flight) is handed over explicitly,
+      // otherwise it would stay "running" with no runner until the watchdog fails it.
+      this.#handoff = first;
+      return;
+    }
     const loop = (async () => {
       let current: RunNext | null = first;
-      while (current) current = await this.#runOne(current);
+      while (current) {
+        current = await this.#runOne(current);
+        if (!current && this.#handoff && !this.#crashed) {
+          current = this.#handoff;
+          this.#handoff = null;
+        }
+      }
     })()
       .catch(() => undefined)
       .finally(() => {
         this.#runner = null;
         this.#abort = null;
-        void this.#armAlarm();
+        // A hand-off that raced the loop's exit (between its last check and this cleanup).
+        const pending = this.#handoff;
+        this.#handoff = null;
+        if (pending && !this.#crashed) this.#startRunner(pending);
+        else void this.#armAlarm();
       });
     this.#runner = loop;
     this.#p.keepAlive(loop);
@@ -635,7 +655,47 @@ export class ThreadRuntime {
       await session.checkpointIfDirty().catch(() => undefined);
       await this.#flushOutbox();
     }
+
+    if (result.status !== "cancelled") {
+      await this.#reportToParent(
+        run.runId,
+        result.status === "completed"
+          ? { ok: true, text: result.finalText || accumulated || "Done." }
+          : { ok: false, text: result.errorMessage ?? "The sub-agent run failed." },
+      );
+    }
     return next;
+  }
+
+  /**
+   * Sub-agents: a child thread relays the outcome of every finished run back to the thread that
+   * spawned it (durably, through the outbox), so the parent agent continues with the result.
+   */
+  async #reportToParent(runId: string, outcome: { ok: boolean; text: string }): Promise<void> {
+    const meta = this.#store.getMeta();
+    if (!meta || this.#crashed) return;
+    let authoritative: Awaited<ReturnType<UserApi["getThreadMeta"]>> = null;
+    try {
+      authoritative = await this.#p.user(meta.ownerUserId).getThreadMeta(meta.threadId);
+    } catch {
+      return;
+    }
+    const parentThreadId = authoritative?.parentThreadId;
+    if (!parentThreadId) return;
+    const body =
+      outcome.text.length > MAX_CHILD_REPORT_CHARS
+        ? `${outcome.text.slice(0, MAX_CHILD_REPORT_CHARS)}…[truncated]`
+        : outcome.text;
+    const title = authoritative?.title ?? meta.title;
+    this.#store.enqueueOp({
+      kind: "send_to_thread",
+      opId: `child_report:${runId}`,
+      fromThreadId: meta.threadId,
+      targetThreadId: parentThreadId,
+      origin: "child_thread",
+      text: `<sub_agent_result thread_id="${meta.threadId}" title="${title.replace(/"/g, "'")}" status="${outcome.ok ? "completed" : "failed"}">\n${body}\n</sub_agent_result>`,
+    });
+    await this.#flushOutbox();
   }
 
   #finishNow(runId: string, outcome: { status: "completed" | "failed"; errorCode?: string; errorMessage?: string }): RunNext | null {

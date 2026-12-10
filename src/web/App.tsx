@@ -10,7 +10,7 @@ import {
 } from "@clerk/react";
 import { Button, Drawer, Modal, Spinner } from "@heroui/react";
 import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
-import { Bird, CircleAlert, Gauge, GitBranch, Moon, Search, Settings, Sun } from "lucide-react";
+import { Bird, CircleAlert, Gauge, GitBranch, Moon, Settings, Sun, UserRound } from "lucide-react";
 import { formatUsd } from "../domain/cost.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../domain/lifecycle.ts";
 import type { ResourceRole } from "../domain/resources.ts";
@@ -42,10 +42,9 @@ import { SyncProvider, useMutation, useQuery, useSyncClient } from "../sync/reac
 import type { UserProfile } from "../worker/user-store.ts";
 import { api, setAuthTokenProvider, type MeResponse } from "./api.ts";
 import { CommandPalette } from "./components/CommandPalette.tsx";
-import { MenuProvider, useMenu, type MenuEntry } from "./components/ContextMenu.tsx";
+import { MenuProvider, type MenuEntry } from "./components/ContextMenu.tsx";
 import { ResourcesPane } from "./components/ResourcesPane.tsx";
 import { SettingsModal } from "./components/SettingsModal.tsx";
-import { StatusBar, type FocusZone } from "./components/StatusBar.tsx";
 import { ThreadPane } from "./components/ThreadPane.tsx";
 import { ThreadsPane } from "./components/ThreadsPane.tsx";
 import { UsageDrawer } from "./components/UsageDrawer.tsx";
@@ -57,7 +56,6 @@ import {
   type ActionHandlers,
 } from "./keyboard/keyboard-context.ts";
 import { KeyboardProvider } from "./keyboard/KeyboardProvider.tsx";
-import { ShortcutKeycaps } from "./keyboard/Keycaps.tsx";
 import { focusPaneItem } from "./keyboard/list-navigation.ts";
 import { IconButton } from "./ui/icons.tsx";
 
@@ -644,7 +642,6 @@ function WorkspaceShell(props: WorkspaceProps) {
   const syncClient = useSyncClient();
   const keyboard = useKeyboard();
   const settingsShortcut = useActionShortcut("app.settings");
-  const menu = useMenu();
   const isDesktopSidebars = useMediaQuery("(min-width: 768px)");
 
   // ---- Pure Local-First Reactive SQLite Queries (Zero REST Domain Fetching!) ----
@@ -668,7 +665,6 @@ function WorkspaceShell(props: WorkspaceProps) {
   const [usageOpen, setUsageOpen] = useState(false);
   const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
   const [repoAuthError, setRepoAuthError] = useState<string | null>(props.githubAuthError ?? null);
-  const [focusZone, setFocusZone] = useState<FocusZone>(null);
   const [pendingSettleId, setPendingSettleId] = useState<string | null>(null);
   const [revealSeq, setRevealSeq] = useState(0);
   const zenRestoreRef = useRef<{ left: boolean; right: boolean } | null>(null);
@@ -885,6 +881,11 @@ function WorkspaceShell(props: WorkspaceProps) {
   const orderedThreads = useMemo<readonly ThreadSummary[]>(
     () => [...threads.attention, ...threads.working, ...threads.snoozed, ...threads.settled],
     [threads],
+  );
+
+  const threadsById = useMemo(
+    () => new Map(orderedThreads.map((t) => [t.id, t] as const)),
+    [orderedThreads],
   );
 
   const handleSelectThread = useCallback((threadId: string) => {
@@ -1181,32 +1182,6 @@ function WorkspaceShell(props: WorkspaceProps) {
   // The signed-out shell is an inert backdrop for the sign-in dialog: no workspace shortcuts.
   useActionHandlers(signedOut ? {} : actionHandlers);
 
-  // Track which pane owns keyboard focus so the status bar can show contextual shortcuts.
-  useEffect(() => {
-    const compute = () => {
-      const el = document.activeElement as HTMLElement | null;
-      if (!el || el === document.body) {
-        setFocusZone(null);
-        return;
-      }
-      if (el.tagName === "TEXTAREA" && el.getAttribute("aria-label") === "Message composer") {
-        setFocusZone("composer");
-        return;
-      }
-      const zone = el.closest<HTMLElement>("[data-zone]")?.dataset.zone;
-      setFocusZone(
-        zone === "threads" ? "threads" : zone === "resources" ? "resources" : zone === "thread" ? "conversation" : null,
-      );
-    };
-    const onFocusOut = () => window.setTimeout(compute, 0);
-    document.addEventListener("focusin", compute);
-    document.addEventListener("focusout", onFocusOut);
-    return () => {
-      document.removeEventListener("focusin", compute);
-      document.removeEventListener("focusout", onFocusOut);
-    };
-  }, []);
-
   const handleAddMentionPrefix = useCallback(
     (prefix: string) => {
       setDrafts((prev) => {
@@ -1285,93 +1260,45 @@ function WorkspaceShell(props: WorkspaceProps) {
   const spentUsd = usageSummary?.committedUsd ?? 0;
   const capUsd = usageSummary?.monthlyBudgetUsd ?? profile.preferences.monthlyBudgetUsd;
   const usagePct = capUsd > 0 ? Math.min(Math.round((spentUsd / capUsd) * 100), 100) : 0;
-  const meterTone =
-    budgetStatus === "exceeded"
-      ? "bg-danger-soft/30 text-danger hover:bg-danger-soft/50"
-      : budgetStatus === "warning"
-        ? "bg-warning-soft/30 text-warning hover:bg-warning-soft/50"
-        : "text-muted hover:bg-default/60 hover:text-foreground";
-  const meterBarTone =
-    budgetStatus === "exceeded"
-      ? "bg-danger"
-      : budgetStatus === "warning"
-        ? "bg-warning"
-        : "bg-foreground/75";
+  const usageTone =
+    budgetStatus === "exceeded" ? "text-danger!" : budgetStatus === "warning" ? "text-warning!" : "";
+
+  // Bottom-left corner of the Threads pane: account, usage, settings, theme. No top bar, no status bar.
+  const workspaceControls = signedOut ? null : (
+    <>
+      {props.renderAccountControl ? (
+        <div className="flex size-10 items-center justify-center">{props.renderAccountControl()}</div>
+      ) : (
+        <IconButton label="Account" icon={UserRound} tooltip="Account" onPress={() => setSettingsOpen(true)} />
+      )}
+      <IconButton
+        label="Usage and budget"
+        testId="usage-button"
+        icon={Gauge}
+        shortcutId="app.usage"
+        tooltip={`${formatUsd(spentUsd, { compact: true })} of ${formatUsd(capUsd, { decimals: 2 })} this month (${usagePct}%)`}
+        className={usageTone}
+        onPress={() => setUsageOpen(true)}
+      />
+      <IconButton
+        label="Settings"
+        tooltip={`Settings (${settingsShortcut})`}
+        icon={Settings}
+        shortcutId="app.settings"
+        onPress={() => setSettingsOpen(true)}
+      />
+      <IconButton
+        label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+        tooltip={resolvedTheme === "dark" ? "Light mode" : "Dark mode"}
+        icon={resolvedTheme === "dark" ? Sun : Moon}
+        shortcutId="view.theme"
+        onPress={handleToggleTheme}
+      />
+    </>
+  );
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Global top bar: brand left; usage meter, palette, theme, settings, account right */}
-      <header
-        aria-label="Workspace"
-        onContextMenu={(e) => menu.openFromEvent(e, viewMenuEntries(), "Workspace actions")}
-        className="safe-top flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-surface pr-2 pl-4 select-none md:h-12"
-      >
-        <div className="flex min-w-0 items-center gap-2.5">
-          <Bird className="size-6 shrink-0 text-foreground md:size-5" />
-          <span className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
-            Starling
-          </span>
-        </div>
-
-        <div className="flex shrink-0 items-center">
-          <Button
-            size="lg"
-            variant="ghost"
-            aria-label="Usage and budget"
-            data-testid="topbar-usage-meter"
-            data-shortcut="app.usage"
-            onPress={() => setUsageOpen(true)}
-            className={`shrink-0 gap-1.5 rounded-xl px-2 text-xs font-medium whitespace-nowrap tabular-nums md:px-2.5 ${meterTone}`}
-          >
-            <Gauge className="size-4 shrink-0" aria-hidden="true" />
-            <span>
-              {formatUsd(spentUsd, { compact: true })} / {formatUsd(capUsd, { decimals: 2 })}
-            </span>
-            <span
-              aria-hidden="true"
-              className="hidden h-1.5 w-10 overflow-hidden rounded-full bg-default sm:block"
-            >
-              <span
-                className={`block h-full rounded-full transition-all duration-300 ${meterBarTone}`}
-                style={{ width: `${usagePct}%` }}
-              />
-            </span>
-          </Button>
-
-          <Button
-            size="lg"
-            variant="ghost"
-            aria-label="Open command palette"
-            data-shortcut="palette.open"
-            onPress={() => openCommandPalette("")}
-            className="gap-2 rounded-xl px-3 text-muted hover:text-foreground max-md:size-11 max-md:min-w-0 max-md:px-0"
-          >
-            <Search />
-            <ShortcutKeycaps shortcut="mod+k" className="max-md:hidden" />
-          </Button>
-
-          <IconButton
-            label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-            tooltip={resolvedTheme === "dark" ? "Light mode" : "Dark mode"}
-            icon={resolvedTheme === "dark" ? Sun : Moon}
-            shortcutId="view.theme"
-            onPress={handleToggleTheme}
-          />
-
-          <IconButton
-            label="Settings and usage"
-            tooltip={`Settings (${settingsShortcut})`}
-            icon={Settings}
-            shortcutId="app.settings"
-            onPress={() => setSettingsOpen(true)}
-          />
-
-          {props.renderAccountControl && (
-            <div className="ml-1 flex items-center">{props.renderAccountControl()}</div>
-          )}
-        </div>
-      </header>
-
       {/* GitHub authorization revoked, expired, or missing scopes — needs the user */}
       {(effectiveGitHubError || (props.missingGitHubScopes?.length ?? 0) > 0) && (
         <div
@@ -1456,6 +1383,7 @@ function WorkspaceShell(props: WorkspaceProps) {
                 getThreadMenu={getThreadMenu}
                 onExit={focusComposer}
                 revealSeq={revealSeq}
+                footer={workspaceControls}
               />
             </div>
             <ResizeHandle
@@ -1490,6 +1418,7 @@ function WorkspaceShell(props: WorkspaceProps) {
                     getThreadMenu={getThreadMenu}
                     onExit={focusComposer}
                     revealSeq={revealSeq}
+                    footer={workspaceControls}
                   />
                 </Drawer.Dialog>
               </Drawer.Content>
@@ -1559,6 +1488,9 @@ function WorkspaceShell(props: WorkspaceProps) {
           composerFocusSeq={composerFocusSeq}
           onOpenUsage={() => setUsageOpen(true)}
           contextMenuItems={threadContextMenu}
+          threadsById={threadsById}
+          onSelectThread={navigateToThread}
+          onSendText={(text) => void handleSendMessage("send", text)}
         />
 
         {/* Pane 3: Resources (Desktop resizable column — exact right-hand mirror of Threads sidebar) */}
@@ -1648,14 +1580,6 @@ function WorkspaceShell(props: WorkspaceProps) {
           </Drawer>
         )}
       </div>
-
-      <StatusBar
-        zone={focusZone}
-        threadSection={activeSection}
-        model={props.workersAiModel}
-        usage={usageSummary}
-        onOpenUsage={() => setUsageOpen(true)}
-      />
 
       {/* Command Palette (⌘K / ⌘P) */}
       <CommandPalette

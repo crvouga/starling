@@ -126,7 +126,7 @@ describe("automation credentials", () => {
     const { id, secret } = await world.user(ALICE).createAutomationCredential({ label: "ci" });
     expect(parseAutomationSecretUserId(secret)).toBe(ALICE);
     expect(await world.user(ALICE).verifyAutomationSecret(secret)).toBe(true);
-    expect(await world.user(ALICE).verifyAutomationSecret(secret.slice(0, -1) + "0")).toBe(false);
+    expect(await world.user(ALICE).verifyAutomationSecret(secret.slice(0, -1) + (secret.endsWith("0") ? "1" : "0"))).toBe(false);
     // The same secret presented to another user's object is meaningless.
     expect(await world.user("user_bob").verifyAutomationSecret(secret)).toBe(false);
     world.user(ALICE).revokeAutomationCredential(id);

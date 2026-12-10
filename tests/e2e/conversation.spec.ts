@@ -1,0 +1,88 @@
+import { expect, test, type Page } from "@playwright/test";
+
+async function signInAs(page: Page, login: string) {
+  const res = await page.request.post("/auth/local", { data: { login } });
+  expect(res.ok()).toBe(true);
+  const userSocket = page.waitForEvent("websocket", (ws) => ws.url().includes("/api/sync/user/ws"));
+  await page.goto("/");
+  await userSocket;
+  await expect(page.getByLabel("Message composer")).toBeVisible();
+}
+
+async function send(page: Page, text: string) {
+  await page.getByLabel("Message composer").fill(text);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+}
+
+test.describe("Conversation flow (desktop)", () => {
+  test.beforeEach(({}, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-chromium", "one viewport is enough for conversation semantics");
+  });
+
+  test("steps collapse into one quiet line and the assistant has no persona byline", async ({ page }, testInfo) => {
+    await signInAs(page, `e2e-steps-${testInfo.project.name}`);
+    const main = page.locator('main[aria-label="Thread"]');
+    await send(page, "/exec echo collapsed-step-output");
+    await expect(main.getByText(/Command finished/).first()).toBeVisible({ timeout: 30_000 });
+
+    const group = main.getByRole("button", { name: "1 step" });
+    await expect(group).toHaveAttribute("aria-expanded", "false");
+    await expect(main.getByText("Exec command")).toHaveCount(0);
+    await group.click();
+    await expect(main.getByText("Exec command")).toBeVisible();
+    await expect(main.getByText("Starling", { exact: true })).toHaveCount(0);
+  });
+
+  test("a sub-agent runs in a child thread and reports back to its parent", async ({ page }, testInfo) => {
+    await signInAs(page, `e2e-subagent-${testInfo.project.name}`);
+    const main = page.locator('main[aria-label="Thread"]');
+    await send(page, "/delegate summarize the repo layout");
+    await expect(main.getByText(/sub-agent reported back/i)).toBeVisible({ timeout: 30_000 });
+    await expect(main.getByText(/Sub-agent finished/)).toBeVisible();
+
+    await main.getByRole("button", { name: /^Sub-agent\s/ }).first().click();
+    await expect(main.locator("h1")).toHaveText("summarize the repo layout");
+    await expect(main.getByText("Simulated reply: summarize the repo layout")).toBeVisible();
+    await main.getByRole("button", { name: /delegate summarize/ }).click();
+    await expect(main.locator("h1")).toHaveText("/delegate summarize the repo layout");
+  });
+
+  test("A2UI surfaces render interactively and send the user's action back to the agent", async ({ page }, testInfo) => {
+    await signInAs(page, `e2e-a2ui-${testInfo.project.name}`);
+    const main = page.locator('main[aria-label="Thread"]');
+    await send(page, "/ui");
+    const surface = main.locator('[data-a2ui-surface="deploy"]');
+    await expect(surface).toBeVisible({ timeout: 20_000 });
+    await expect(surface.getByText("Deploy preview")).toBeVisible();
+    await expect(main.getByText('"surfaceUpdate"')).toHaveCount(0);
+
+    await surface.getByRole("button", { name: "Production" }).click();
+    await surface.getByLabel("Release notes").fill("ship it");
+    await surface.getByRole("button", { name: /^Deploy/ }).click();
+    await expect(main.getByText(/Received your choice/)).toBeVisible({ timeout: 20_000 });
+    await expect(main.getByText(/"name":"deploy"/)).toBeVisible();
+    await expect(main.getByText(/"notes":"ship it"/)).toBeVisible();
+  });
+
+  test("a failed run shows its error inline, the thread keeps flowing, and dismissal sticks", async ({ page }, testInfo) => {
+    await signInAs(page, `e2e-errors-${testInfo.project.name}`);
+    const main = page.locator('main[aria-label="Thread"]');
+    await send(page, "/fail");
+    const error = main.locator("[data-feed-error]");
+    await expect(error).toBeVisible({ timeout: 20_000 });
+    await expect(error).toContainText("Simulated model failure");
+
+    await send(page, "after the failure");
+    await expect(main.getByText("Simulated reply: after the failure")).toBeVisible({ timeout: 20_000 });
+    // Chronological: the error sits between the failed turn and the next one.
+    const errorBox = (await error.boundingBox())!;
+    const replyBox = (await main.getByText("Simulated reply: after the failure").boundingBox())!;
+    expect(errorBox.y).toBeLessThan(replyBox.y);
+
+    await main.getByRole("button", { name: "Dismiss error" }).click();
+    await expect(error).toHaveCount(0);
+    await page.reload();
+    await expect(main.getByText("Simulated reply: after the failure")).toBeVisible({ timeout: 20_000 });
+    await expect(main.locator("[data-feed-error]")).toHaveCount(0);
+  });
+});

@@ -1379,28 +1379,49 @@ describe("Thread lifecycle derivation", () => {
     });
   });
 
-  describe("Resource section derivation (Attention | Working | Settled)", () => {
-    it("maps every resource resolution deterministically to Attention, Working, or Settled", () => {
-      const cases: readonly { resolution: ResourceResolution; expected: "attention" | "working" | "settled" }[] = [
-        { resolution: "unresolved", expected: "attention" },
-        { resolution: "failed", expected: "attention" },
-        { resolution: "stale", expected: "attention" },
-        { resolution: "unknown", expected: "attention" },
-        { resolution: "in_progress", expected: "working" },
-        { resolution: "resolved", expected: "settled" },
+  describe("Resource section derivation (Attention | Settled)", () => {
+    it("keeps every live resource in Attention whatever its resolution", () => {
+      const resolutions: readonly ResourceResolution[] = [
+        "unresolved",
+        "failed",
+        "stale",
+        "unknown",
+        "in_progress",
+        "resolved",
       ];
-
-      for (const { resolution, expected } of cases) {
+      for (const resolution of resolutions) {
         const resource = makeResource({
           id: `res:${resolution}`,
           resolution,
+          state: "open",
           lastSyncedAtMs: BASE_TIME,
         });
-        expect(deriveResourceSection(resource, BASE_TIME)).toBe(expected);
+        expect(deriveResourceSection(resource, BASE_TIME)).toBe("attention");
       }
     });
 
-    it("promotes a stale blocking in_progress resource to Attention", () => {
+    it("keeps a running sandbox, an open PR, an open issue and a cloned repo in Attention", () => {
+      const live = [
+        makeResource({ id: "sandbox:1", type: "sandbox", state: "ready", resolution: "resolved", role: "informational" }),
+        makeResource({ id: "pr:1", type: "github_pr", state: "open_ready_for_review", resolution: "unresolved" }),
+        makeResource({ id: "issue:1", type: "github_issue", state: "open", resolution: "unresolved" }),
+        makeResource({ id: "repo:1", type: "github_repo", state: "active", resolution: "resolved", role: "informational" }),
+      ];
+      for (const resource of live) expect(deriveResourceSection(resource, BASE_TIME)).toBe("attention");
+    });
+
+    it("settles only terminal resources", () => {
+      const terminal = [
+        makeResource({ id: "pr:merged", type: "github_pr", state: "merged", resolution: "resolved" }),
+        makeResource({ id: "pr:closed", type: "github_pr", state: "closed_unmerged", resolution: "failed" }),
+        makeResource({ id: "issue:closed", type: "github_issue", state: "closed_completed", resolution: "resolved" }),
+        makeResource({ id: "ci:ok", type: "github_check", state: "success", resolution: "resolved" }),
+        makeResource({ id: "rel:1", type: "github_release", state: "published", resolution: "resolved" }),
+      ];
+      for (const resource of terminal) expect(deriveResourceSection(resource, BASE_TIME)).toBe("settled");
+    });
+
+    it("promotes a stale blocking resource to Attention", () => {
       const staleCheck = makeResource({
         id: "github:check:acme/app@abc:ci",
         type: "github_check",
@@ -1413,25 +1434,16 @@ describe("Thread lifecycle derivation", () => {
       expect(deriveResourceSection(staleCheck, BASE_TIME)).toBe("attention");
     });
 
-    it("groups resources cleanly across Attention, Working, and Settled preserving order", () => {
-      const prAttention = makeResource({ id: "pr:1", resolution: "unresolved" });
-      const ciWorking = makeResource({ id: "ci:1", type: "github_check", resolution: "in_progress" });
-      const emulatorSettled = makeResource({
-        id: "emulator:1",
-        type: "mockingbird_fleet",
-        resolution: "resolved",
-        role: "informational",
-      });
-      const failedCi = makeResource({ id: "ci:2", type: "github_check", resolution: "failed" });
+    it("groups resources into Attention and Settled preserving order", () => {
+      const prAttention = makeResource({ id: "pr:1", state: "open", resolution: "unresolved" });
+      const ciRunning = makeResource({ id: "ci:1", type: "github_check", state: "in_progress", resolution: "in_progress" });
+      const prMerged = makeResource({ id: "pr:2", type: "github_pr", state: "merged", resolution: "resolved" });
+      const failedCi = makeResource({ id: "ci:2", type: "github_check", state: "failure", resolution: "failed" });
 
-      const grouped = groupResourcesBySection(
-        [prAttention, ciWorking, emulatorSettled, failedCi],
-        BASE_TIME,
-      );
+      const grouped = groupResourcesBySection([prAttention, ciRunning, prMerged, failedCi], BASE_TIME);
 
-      expect(grouped.attention.map((r) => r.id)).toEqual(["pr:1", "ci:2"]);
-      expect(grouped.working.map((r) => r.id)).toEqual(["ci:1"]);
-      expect(grouped.settled.map((r) => r.id)).toEqual(["emulator:1"]);
+      expect(grouped.attention.map((r) => r.id)).toEqual(["pr:1", "ci:1", "ci:2"]);
+      expect(grouped.settled.map((r) => r.id)).toEqual(["pr:2"]);
     });
   });
 });

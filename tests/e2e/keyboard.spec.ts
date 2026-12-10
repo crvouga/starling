@@ -44,9 +44,9 @@ test.describe("Keyboard-first workspace (desktop)", () => {
 
     await page.keyboard.down("Control");
     await expect(hints).toBeVisible();
-    // Palette button, new-thread, pane titles … all get a badge.
+    // New-thread, settings, usage, pane titles … all get a badge.
     await expect(hints.locator("kbd")).not.toHaveCount(0);
-    await expect(hints).toContainText("K");
+    await expect(hints).toContainText("N");
 
     await page.keyboard.up("Control");
     await expect(hints).toHaveCount(0);
