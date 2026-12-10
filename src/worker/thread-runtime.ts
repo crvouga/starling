@@ -203,6 +203,13 @@ export class ThreadRuntime {
           await this.#flushOutbox();
           return { deduplicated: false, patch: out.patch, result: { cancelled: out.cancelledRunIds } };
         }
+        case "cancelQueuedCommand": {
+          const input = MUTATION_REGISTRY.cancelQueuedCommand.inputSchema.parse(params.input);
+          this.#assertThread(meta, input.threadId);
+          const out = this.#store.cancelQueued(params.mutationId, input.queuedId);
+          await this.#flushOutbox();
+          return { deduplicated: false, patch: out.patch, result: { cancelled: out.cancelled } };
+        }
         case "resolveApproval": {
           const input = MUTATION_REGISTRY.resolveApproval.inputSchema.parse(params.input);
           this.#assertThread(meta, input.threadId);

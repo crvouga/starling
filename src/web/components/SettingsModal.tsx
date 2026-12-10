@@ -29,7 +29,7 @@ import { useQuery, useSyncStatus } from "../../sync/react.tsx";
 import type { UserProfile } from "../../worker/user-store.ts";
 import { api, type AutomationCredentialSummary, type MachineEnrollment } from "../api.ts";
 import { IconButton } from "../ui/icons.tsx";
-import { UsageOverview } from "./UsageDrawer.tsx";
+import { UsageOverview } from "./UsageOverview.tsx";
 
 const NO_PARAMS: Record<string, never> = {};
 const NO_MACHINES: MachineView[] = [];
@@ -420,9 +420,16 @@ function AutomationPanel() {
   );
 }
 
+export type SettingsTab = "account" | "preferences" | "compute" | "automation" | "usage";
+
+const SETTINGS_TABS: readonly SettingsTab[] = ["account", "preferences", "compute", "automation", "usage"];
+
 interface SettingsModalProps {
   readonly isOpen: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  /** Which tab is showing; the corner Usage button opens Settings straight on "usage". */
+  readonly tab: SettingsTab;
+  readonly onTabChange: (tab: SettingsTab) => void;
   readonly profile: UserProfile;
   readonly authMode: "clerk" | "local_dev" | "unconfigured";
   readonly workersAiModel?: string;
@@ -508,7 +515,13 @@ export function SettingsModal(props: SettingsModalProps) {
                 </div>
               )}
 
-              <Tabs defaultSelectedKey="account">
+              <Tabs
+                selectedKey={props.tab}
+                onSelectionChange={(key) => {
+                  const next = SETTINGS_TABS.find((t) => t === String(key));
+                  if (next) props.onTabChange(next);
+                }}
+              >
                 <Tabs.ListContainer>
                   <Tabs.List aria-label="Settings tabs" className="w-full">
                     <Tabs.Tab id="account" className="min-h-11 flex-1 px-2 text-sm md:min-h-9">

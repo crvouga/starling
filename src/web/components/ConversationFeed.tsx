@@ -1,13 +1,14 @@
-import { useCallback, useMemo, useState, type MouseEvent } from "react";
+import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Button, Spinner } from "@heroui/react";
 import {
+  ArrowUp,
   ArrowUpRight,
-  ChevronRight,
   CircleAlert,
   CircleCheck,
   CornerDownRight,
   ListPlus,
   MousePointerClick,
+  Pencil,
   X,
 } from "lucide-react";
 import { formatUserActionMessage, parseUserActionMessage, splitA2uiSegments } from "../../domain/a2ui.ts";
@@ -19,9 +20,16 @@ import {
   type SubAgentResult,
 } from "../../domain/conversation-feed.ts";
 import { resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
-import type { ThreadMessage, ThreadSnapshot, ThreadSummary, TimelineItem } from "../../domain/thread.ts";
+import type {
+  QueuedCommand,
+  ThreadMessage,
+  ThreadSnapshot,
+  ThreadSummary,
+  TimelineItem,
+} from "../../domain/thread.ts";
 import { ApprovalPromptCard, MessageCard } from "#ui-kit";
 import { humanizeToolName, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
+import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer } from "../ui/motion.tsx";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { A2uiBlock } from "./A2uiSurface.tsx";
 
@@ -72,6 +80,10 @@ export interface ConversationFeedProps {
   /** Sends a message on the user's behalf (A2UI actions). */
   readonly onSendText: (text: string) => void;
   readonly onMessageContextMenu?: (e: MouseEvent<HTMLElement>, message: ThreadMessage) => void;
+  /** Queued follow-ups: drop one, pull it back into the composer, or send it right now (steers the active run). */
+  readonly onCancelQueued?: (command: QueuedCommand) => void;
+  readonly onEditQueued?: (command: QueuedCommand) => void;
+  readonly onSendQueuedNow?: (command: QueuedCommand) => void;
 }
 
 export function ConversationFeed(props: ConversationFeedProps) {
@@ -85,21 +97,104 @@ export function ConversationFeed(props: ConversationFeedProps) {
         <FeedRow key={entry.key} entry={entry} {...props} onDismiss={dismiss} />
       ))}
 
-      {thread.queuedCommands.length > 0 && (
-        <div className="space-y-1 rounded-xl border border-border/70 px-3 py-2 text-xs text-muted">
-          <div className="flex items-center gap-1.5 font-medium text-foreground/80">
-            <ListPlus className="size-3.5" />
-            <span>Queued</span>
-            <span className="tabular-nums">{thread.queuedCommands.length}</span>
-          </div>
-          {thread.queuedCommands.map((cmd) => (
-            <div key={cmd.id} className="truncate">
-              {cmd.text}
-            </div>
-          ))}
-        </div>
-      )}
+      <QueuedCommands
+        commands={thread.queuedCommands}
+        onCancel={props.onCancelQueued}
+        onEdit={props.onEditQueued}
+        onSendNow={props.onSendQueuedNow}
+      />
     </>
+  );
+}
+
+const QUEUE_ACTION_CLASS =
+  "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-default hover:text-foreground focus-visible:outline-2 focus-visible:outline-accent";
+
+/** Follow-ups waiting for the active run. Each can be sent now, edited, or removed. */
+function QueuedCommands(props: {
+  readonly commands: readonly QueuedCommand[];
+  readonly onCancel?: (command: QueuedCommand) => void;
+  readonly onEdit?: (command: QueuedCommand) => void;
+  readonly onSendNow?: (command: QueuedCommand) => void;
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const count = props.commands.length;
+  return (
+    <Collapse open={count > 0}>
+      <div
+        ref={listRef}
+        aria-label="Queued messages"
+        role="region"
+        className="rounded-xl border border-border/70 px-2 py-1.5 text-xs text-muted"
+      >
+        <div className="flex min-h-7 items-center gap-1.5 px-1 font-medium text-foreground/80">
+          <ListPlus aria-hidden="true" className="size-3.5" />
+          <span>Queued</span>
+          <AnimatedCount value={count} className="tabular-nums" />
+          {count > 1 && props.onCancel && (
+            <button
+              type="button"
+              onClick={() => props.commands.forEach((cmd) => props.onCancel?.(cmd))}
+              className="ml-auto rounded-md px-1.5 py-0.5 font-normal text-muted transition-colors hover:bg-default hover:text-foreground"
+            >
+              Clear all
+            </button>
+          )}
+        </div>
+        <FlipLayer containerRef={listRef}>
+          <ul className="space-y-px">
+            {props.commands.map((cmd, index) => (
+              <li
+                key={cmd.id}
+                data-flip-id={cmd.id}
+                data-flip-group="queued"
+                className="group flex min-h-8 items-center gap-2 rounded-lg pr-0.5 pl-1 transition-colors hover:bg-default/50"
+              >
+                <span className="w-4 shrink-0 text-center tabular-nums text-muted/70">{index + 1}</span>
+                <span title={cmd.text} className="min-w-0 flex-1 truncate text-foreground/85">
+                  {cmd.text}
+                </span>
+                <span className="flex shrink-0 items-center opacity-100 transition-opacity md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100">
+                  {props.onSendNow && (
+                    <button
+                      type="button"
+                      aria-label={`Send now: ${cmd.text}`}
+                      title="Send now (steer the current run)"
+                      onClick={() => props.onSendNow?.(cmd)}
+                      className={QUEUE_ACTION_CLASS}
+                    >
+                      <ArrowUp aria-hidden="true" className="size-3.5" />
+                    </button>
+                  )}
+                  {props.onEdit && (
+                    <button
+                      type="button"
+                      aria-label={`Edit queued message: ${cmd.text}`}
+                      title="Edit (move back to the composer)"
+                      onClick={() => props.onEdit?.(cmd)}
+                      className={QUEUE_ACTION_CLASS}
+                    >
+                      <Pencil aria-hidden="true" className="size-3.5" />
+                    </button>
+                  )}
+                  {props.onCancel && (
+                    <button
+                      type="button"
+                      aria-label={`Remove queued message: ${cmd.text}`}
+                      title="Remove from queue"
+                      onClick={() => props.onCancel?.(cmd)}
+                      className={QUEUE_ACTION_CLASS}
+                    >
+                      <X aria-hidden="true" className="size-3.5" />
+                    </button>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </FlipLayer>
+      </div>
+    </Collapse>
   );
 }
 
@@ -280,10 +375,7 @@ function SubAgentResultCard(props: {
           onClick={() => setOpen((v) => !v)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left text-muted hover:text-foreground"
         >
-          <ChevronRight
-            aria-hidden="true"
-            className={`size-3.5 shrink-0 transition-transform duration-150 ${open ? "rotate-90" : ""}`}
-          />
+          <DisclosureChevron open={open} className="size-3.5" />
           {failed ? (
             <CircleAlert aria-hidden="true" className="size-3.5 shrink-0 text-danger" />
           ) : (
@@ -303,11 +395,11 @@ function SubAgentResultCard(props: {
           </button>
         )}
       </div>
-      {open && (
+      <Collapse open={open} lazy>
         <div className="mt-2 border-t border-border/60 pt-2">
           <MarkdownView text={props.result.body} />
         </div>
-      )}
+      </Collapse>
     </div>
   );
 }
@@ -351,10 +443,7 @@ function StepsGroup(props: {
         onClick={() => setOpen((v) => !v)}
         className="flex min-h-7 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left text-xs text-muted transition-colors hover:bg-default/60 hover:text-foreground"
       >
-        <ChevronRight
-          aria-hidden="true"
-          className={`size-3.5 shrink-0 transition-transform duration-150 ${open ? "rotate-90" : ""}`}
-        />
+        <DisclosureChevron open={open} className="size-3.5" />
         {current ? <Spinner size="sm" className="size-3" /> : null}
         <span className="truncate">
           {current
@@ -364,7 +453,7 @@ function StepsGroup(props: {
         {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
       </button>
 
-      {open && (
+      <Collapse open={open} lazy>
         <ul className="mt-0.5 ml-3.5 space-y-px border-l border-border/70 pl-2">
           {props.items.map((item) => {
             const hasDetail = Boolean(item.summary || item.output || item.diff);
@@ -381,7 +470,7 @@ function StepsGroup(props: {
                   <StepStatusGlyph status={item.status} />
                   <span className="truncate">{humanizeToolName(item.title)}</span>
                 </button>
-                {expanded && (
+                <Collapse open={expanded} lazy>
                   <div className="my-1 ml-5 space-y-1">
                     {item.summary && <p className="text-xs text-muted">{item.summary}</p>}
                     {(item.output || item.diff) && (
@@ -390,12 +479,12 @@ function StepsGroup(props: {
                       </pre>
                     )}
                   </div>
-                )}
+                </Collapse>
               </li>
             );
           })}
         </ul>
-      )}
+      </Collapse>
 
       {children.length > 0 && (
         <div className="mt-0.5 space-y-px">

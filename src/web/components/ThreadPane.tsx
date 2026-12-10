@@ -74,6 +74,10 @@ interface ThreadPaneProps {
   readonly onSelectThread?: (threadId: string) => void;
   /** Sends a message into this thread on the user's behalf (A2UI actions). */
   readonly onSendText: (text: string) => void;
+  /** Removes a queued follow-up before the agent picks it up. */
+  readonly onCancelQueued: (queuedId: string) => void;
+  /** Sends a queued follow-up immediately (steers the active run) instead of waiting. */
+  readonly onSendQueuedNow: (queuedId: string, text: string) => void;
 }
 
 interface MentionSuggestion {
@@ -419,6 +423,15 @@ export function ThreadPane(props: ThreadPaneProps) {
                 onOpenUsage={props.onOpenUsage}
                 onSelectThread={props.onSelectThread}
                 onSendText={props.onSendText}
+                onCancelQueued={(cmd) => props.onCancelQueued(cmd.id)}
+                onSendQueuedNow={(cmd) => props.onSendQueuedNow(cmd.id, cmd.text)}
+                onEditQueued={(cmd) => {
+                  props.onCancelQueued(cmd.id);
+                  const current = props.draft.trim();
+                  const next = current ? `${cmd.text}\n\n${current}` : cmd.text;
+                  props.onDraftChange(next);
+                  focusComposerAtEnd(next);
+                }}
                 onMessageContextMenu={(e, msg) =>
                   menu.openFromEvent(
                     e,

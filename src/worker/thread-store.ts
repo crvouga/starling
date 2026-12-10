@@ -8,7 +8,7 @@ import {
   type IdGenerator,
   type ReasoningEffort,
 } from "../domain/types.ts";
-import { interpretUserMessage, MUTATION_REGISTRY } from "../sync/mutations.ts";
+import { findQueuedMessageId, interpretUserMessage, MUTATION_REGISTRY } from "../sync/mutations.ts";
 import {
   REPLICATED_TABLE_SCHEMAS,
   sanitizeRowForReplication,
@@ -513,6 +513,33 @@ export class ThreadStore {
     });
     if (active.length > 0) this.enqueueOp(this.buildStateReport({ awaitingUserFeedback: true }));
     return { patch, cancelledRunIds: active };
+  }
+
+  /**
+   * Drops one queued follow-up and its transcript message, so the agent never sees it.
+   * A no-op (still acked) if the runner already promoted it.
+   */
+  cancelQueued(mutationId: string, queuedId: string): { patch: SyncPatch | null; cancelled: boolean } {
+    const meta = this.getMeta();
+    const queued = this.#sql
+      .exec<{ text: string; created_at_ms: number }>(
+        "SELECT text, created_at_ms FROM queued_commands WHERE id = ?",
+        queuedId,
+      )
+      .toArray()[0];
+    const exists = queued !== undefined;
+    const { patch } = this.#commit(mutationId, () => {
+      if (!queued || !meta) return;
+      const messageId = findQueuedMessageId(this.#sql, meta.threadId, queued);
+      if (messageId) {
+        this.#sql.exec("DELETE FROM messages WHERE id = ?", messageId);
+        this.#touch("messages", messageId);
+      }
+      this.#sql.exec("DELETE FROM queued_commands WHERE id = ?", queuedId);
+      this.#touch("queued_commands", queuedId);
+    });
+    if (exists) this.enqueueOp(this.buildStateReport());
+    return { patch, cancelled: exists };
   }
 
   resolveApproval(

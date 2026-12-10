@@ -21,6 +21,7 @@ import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import {
   createThreadMutation,
   interruptRunMutation,
+  cancelQueuedCommandMutation,
   reactivateThreadMutation,
   removeResourceMutation,
   resolveApprovalMutation,
@@ -44,10 +45,9 @@ import { api, setAuthTokenProvider, type MeResponse } from "./api.ts";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { MenuProvider, type MenuEntry } from "./components/ContextMenu.tsx";
 import { ResourcesPane } from "./components/ResourcesPane.tsx";
-import { SettingsModal } from "./components/SettingsModal.tsx";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
 import { ThreadPane } from "./components/ThreadPane.tsx";
 import { ThreadsPane } from "./components/ThreadsPane.tsx";
-import { UsageDrawer } from "./components/UsageDrawer.tsx";
 import { buildThreadMenu } from "./components/thread-menu.tsx";
 import {
   useActionHandlers,
@@ -662,7 +662,12 @@ function WorkspaceShell(props: WorkspaceProps) {
   const [settleRequestSeq, setSettleRequestSeq] = useState(0);
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [usageOpen, setUsageOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
+  /** Usage lives in Settings → Usage; every usage entry point is a quick link to that tab. */
+  const openSettings = useCallback((tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
   const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
   const [repoAuthError, setRepoAuthError] = useState<string | null>(props.githubAuthError ?? null);
   const [pendingSettleId, setPendingSettleId] = useState<string | null>(null);
@@ -699,6 +704,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   const createThreadMut = useMutation(createThreadMutation);
   const sendMessageMut = useMutation(sendMessageMutation);
   const interruptMut = useMutation(interruptRunMutation);
+  const cancelQueuedMut = useMutation(cancelQueuedCommandMutation);
   const resolveApprovalMut = useMutation(resolveApprovalMutation);
   const snoozeMut = useMutation(snoozeThreadMutation);
   const unsnoozeMut = useMutation(unsnoozeThreadMutation);
@@ -1048,8 +1054,8 @@ function WorkspaceShell(props: WorkspaceProps) {
       { id: "sep-view", type: "separator" },
       { id: "theme", label: "Toggle Light/Dark theme", shortcut: "mod+shift+l", onSelect: handleToggleTheme },
       { id: "shortcuts", label: "Keyboard shortcuts", shortcut: "?", onSelect: () => keyboard.setSheetOpen(true) },
-      { id: "usage", label: "Usage & limits", shortcut: "mod+shift+u", onSelect: () => setUsageOpen(true) },
-      { id: "settings", label: "Open Settings", shortcut: "mod+,", onSelect: () => setSettingsOpen(true) },
+      { id: "usage", label: "Usage & limits", shortcut: "mod+shift+u", onSelect: () => openSettings("usage") },
+      { id: "settings", label: "Open Settings", shortcut: "mod+,", onSelect: () => openSettings("account") },
     ],
     [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleZenMode, handleToggleTheme, keyboard],
   );
@@ -1166,15 +1172,13 @@ function WorkspaceShell(props: WorkspaceProps) {
     "app.usage": {
       run: () => {
         setPaletteOpen(false);
-        setSettingsOpen(false);
-        setUsageOpen(true);
+        openSettings("usage");
       },
     },
     "app.settings": {
       run: () => {
         setPaletteOpen(false);
-        setUsageOpen(false);
-        setSettingsOpen(true);
+        openSettings("account");
       },
     },
     "app.shortcuts": { run: () => keyboard.setSheetOpen(!keyboard.sheetOpen) },
@@ -1269,7 +1273,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       {props.renderAccountControl ? (
         <div className="flex size-10 items-center justify-center">{props.renderAccountControl()}</div>
       ) : (
-        <IconButton label="Account" icon={UserRound} tooltip="Account" onPress={() => setSettingsOpen(true)} />
+        <IconButton label="Account" icon={UserRound} tooltip="Account" onPress={() => openSettings("account")} />
       )}
       <IconButton
         label="Usage and budget"
@@ -1278,14 +1282,14 @@ function WorkspaceShell(props: WorkspaceProps) {
         shortcutId="app.usage"
         tooltip={`${formatUsd(spentUsd, { compact: true })} of ${formatUsd(capUsd, { decimals: 2 })} this month (${usagePct}%)`}
         className={usageTone}
-        onPress={() => setUsageOpen(true)}
+        onPress={() => openSettings("usage")}
       />
       <IconButton
         label="Settings"
         tooltip={`Settings (${settingsShortcut})`}
         icon={Settings}
         shortcutId="app.settings"
-        onPress={() => setSettingsOpen(true)}
+        onPress={() => openSettings("account")}
       />
       <IconButton
         label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
@@ -1352,7 +1356,7 @@ function WorkspaceShell(props: WorkspaceProps) {
           <Button
             size="sm"
             variant="secondary"
-            onPress={() => setUsageOpen(true)}
+            onPress={() => openSettings("usage")}
             className="shrink-0"
           >
             View usage &amp; limits
@@ -1486,11 +1490,25 @@ function WorkspaceShell(props: WorkspaceProps) {
           onToggleResourcesPane={handleToggleResourcesSidebar}
           settleRequestSeq={settleRequestSeq}
           composerFocusSeq={composerFocusSeq}
-          onOpenUsage={() => setUsageOpen(true)}
+          onOpenUsage={() => openSettings("usage")}
           contextMenuItems={threadContextMenu}
           threadsById={threadsById}
           onSelectThread={navigateToThread}
           onSendText={(text) => void handleSendMessage("send", text)}
+          onCancelQueued={(queuedId) => {
+            if (!selectedThreadId) return;
+            void cancelQueuedMut
+              .mutate({ threadId: selectedThreadId, queuedId })
+              .catch((err) => console.error("Could not remove queued message", err));
+          }}
+          onSendQueuedNow={(queuedId, text) => {
+            if (!selectedThreadId) return;
+            const threadId = selectedThreadId;
+            void cancelQueuedMut
+              .mutate({ threadId, queuedId })
+              .then(() => handleSendMessage("steer", text))
+              .catch((err) => console.error("Could not send queued message", err));
+          }}
         />
 
         {/* Pane 3: Resources (Desktop resizable column — exact right-hand mirror of Threads sidebar) */}
@@ -1600,10 +1618,12 @@ function WorkspaceShell(props: WorkspaceProps) {
         }}
       />
 
-      {/* Settings & Usage Modal */}
+      {/* Settings (Usage & limits is its "usage" tab) */}
       <SettingsModal
         isOpen={settingsOpen}
         onOpenChange={setSettingsOpen}
+        tab={settingsTab}
+        onTabChange={setSettingsTab}
         profile={profile}
         authMode={props.authMode}
         workersAiModel={props.workersAiModel}
@@ -1618,17 +1638,6 @@ function WorkspaceShell(props: WorkspaceProps) {
         onLogout={handleFullSignOut}
       />
 
-      {/* First-class Usage & Limits Drawer */}
-      <UsageDrawer
-        isOpen={usageOpen}
-        onOpenChange={setUsageOpen}
-        profile={profile}
-        onUpdatePreferences={handleUpdatePreferences}
-        onSelectThread={(threadId) => {
-          navigateToThread(threadId);
-          setUsageOpen(false);
-        }}
-      />
     </div>
   );
 }

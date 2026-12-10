@@ -116,6 +116,40 @@ describe("cross-object recovery (no fake atomicity)", () => {
   });
 });
 
+describe("queued follow-ups", () => {
+  it("a queued message can be cancelled before the active run finishes, so it never runs", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const ai = createScriptedAi(async () => {
+      await gate;
+      return { text: "done" };
+    });
+    world = new World({ ai });
+    await world.mutate(ALICE, "createThread", { threadId: "thr_q" });
+    await world.send(ALICE, "thr_q", "long task");
+    await new Promise((r) => setTimeout(r, 20));
+    await world.send(ALICE, "thr_q", "keep follow-up", { queuedId: "q_keep" });
+    await world.send(ALICE, "thr_q", "drop follow-up", { queuedId: "q_drop" });
+    const queued = async () => rows((await world.threadSnapshot(ALICE, "thr_q")) as never, "queued_commands").map((r) => r.id);
+    expect(await queued()).toEqual(["q_keep", "q_drop"]);
+
+    await world.mutate(ALICE, "cancelQueuedCommand", { threadId: "thr_q", queuedId: "q_drop" });
+    expect(await queued()).toEqual(["q_keep"]);
+    const texts = rows((await world.threadSnapshot(ALICE, "thr_q")) as never, "messages").map((m) => m.text);
+    expect(texts).toContain("keep follow-up");
+    expect(texts).not.toContain("drop follow-up");
+    // Cancelling something that is already gone is a harmless no-op.
+    await world.mutate(ALICE, "cancelQueuedCommand", { threadId: "thr_q", queuedId: "q_drop" });
+
+    release();
+    await world.settle();
+    expect(await queued()).toEqual([]);
+    const prompts = ai.calls.map((c) => JSON.stringify(c));
+    expect(prompts.some((p) => p.includes("keep follow-up"))).toBe(true);
+    expect(prompts.some((p) => p.includes("drop follow-up"))).toBe(false);
+  });
+});
+
 describe("lifecycle and auto-settlement", () => {
   it("a thread blocked on a pull request settles when the merge webhook arrives, without waking any compute", async () => {
     world = new World();

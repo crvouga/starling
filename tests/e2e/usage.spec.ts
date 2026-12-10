@@ -9,7 +9,7 @@ async function signInAs(page: Page, login: string) {
   await expect(page.getByLabel("Message composer")).toBeVisible();
 }
 
-/** Usage lives in the Threads pane's bottom-left corner (a drawer on mobile). */
+/** The corner usage button is a quick link to Settings → Usage (a drawer on mobile). */
 async function openUsage(page: Page) {
   const threadsAside = page.locator('aside[aria-label="Threads"]');
   if (!(await threadsAside.isVisible())) {
@@ -17,6 +17,10 @@ async function openUsage(page: Page) {
     await expect(threadsAside).toBeVisible();
   }
   await threadsAside.getByTestId("usage-button").click();
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  await expect(settings).toBeVisible();
+  await expect(settings.getByRole("tab", { name: /Usage/ })).toHaveAttribute("aria-selected", "true");
+  return settings;
 }
 
 async function send(page: Page, text: string) {
@@ -63,10 +67,8 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
       await expect(threadPill).toContainText(/tok/);
     }
 
-    // Open the first-class Usage & Limits drawer from the corner usage button.
-    await openUsage(page);
-    const drawer = page.getByRole("dialog", { name: "Usage and limits" });
-    await expect(drawer).toBeVisible();
+    // The corner usage button opens Settings on its Usage tab.
+    const drawer = await openUsage(page);
 
     const budgetCard = drawer.getByTestId("usage-budget-card");
     await expect(budgetCard).toContainText("Platform max: $10.00 / mo");
@@ -89,7 +91,7 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
     const threadsList = drawer.getByTestId("usage-threads-list");
     await expect(threadsList).toContainText("Audit billing costs");
 
-    await drawer.getByRole("button", { name: "Close usage and limits" }).click();
+    await drawer.getByRole("button", { name: "Close settings" }).click();
     await expect(drawer).toBeHidden();
   });
 
@@ -98,10 +100,7 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
   }, testInfo) => {
     await signInAs(page, `e2e-usage-cap-${testInfo.project.name}`);
 
-    await openUsage(page);
-
-    const drawer = page.getByRole("dialog", { name: "Usage and limits" });
-    await expect(drawer).toBeVisible();
+    const drawer = await openUsage(page);
 
     const budgetInput = drawer.getByTestId("usage-budget-cap-input");
     const saveBtn = drawer.getByRole("button", { name: "Save limits" });
@@ -118,7 +117,7 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
     await expect(drawer).toContainText("Budget and concurrency limits saved.");
     await expect(drawer.getByTestId("usage-budget-card")).toContainText("of $5.00 cap");
 
-    await drawer.getByRole("button", { name: "Close usage and limits" }).click();
+    await drawer.getByRole("button", { name: "Close settings" }).click();
     await expect(drawer).toBeHidden();
   });
 });

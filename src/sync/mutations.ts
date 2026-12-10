@@ -423,6 +423,59 @@ export const interruptRunMutation = defineMutation({
   },
 });
 
+/**
+ * The transcript row written in the same transaction as a queued command (sendMessage inserts the user
+ * message immediately and queues the run). Same text, same timestamp; the latest one wins.
+ */
+export function findQueuedMessageId(
+  sql: SqlStoragePort,
+  threadId: string,
+  queued: { readonly text: string; readonly created_at_ms: number },
+): string | null {
+  return (
+    sql
+      .exec<{ id: string }>(
+        `SELECT id FROM messages
+          WHERE thread_id = ? AND role = 'user' AND text = ? AND created_at_ms = ?
+          ORDER BY seq DESC LIMIT 1`,
+        threadId,
+        queued.text,
+        queued.created_at_ms,
+      )
+      .toArray()[0]?.id ?? null
+  );
+}
+
+/** Removes a follow-up (and its transcript message) before the agent picks it up. */
+export const cancelQueuedCommandMutation = defineMutation({
+  name: "cancelQueuedCommand",
+  source: "thread",
+  tables: ["threads", "queued_commands", "messages"],
+  inputSchema: z.object({
+    threadId: z.string().min(1).max(128),
+    queuedId: z.string().min(1).max(128),
+  }),
+  optimistic(sql, input, ctx) {
+    const queued = sql
+      .exec<{ text: string; created_at_ms: number }>(
+        "SELECT text, created_at_ms FROM queued_commands WHERE id = ? AND thread_id = ?",
+        input.queuedId,
+        input.threadId,
+      )
+      .toArray()[0];
+    if (!queued) return;
+    const messageId = findQueuedMessageId(sql, input.threadId, queued);
+    if (messageId) sql.exec("DELETE FROM messages WHERE id = ?", messageId);
+    sql.exec("DELETE FROM queued_commands WHERE id = ? AND thread_id = ?", input.queuedId, input.threadId);
+    sql.exec(
+      "UPDATE threads SET queued_count = MAX(queued_count - 1, 0), updated_at_ms = ? WHERE id = ?",
+      ctx.nowMs,
+      input.threadId,
+    );
+    recomputeThreadLifecycleInSql(sql, input.threadId, ctx.nowMs);
+  },
+});
+
 export const resolveApprovalMutation = defineMutation({
   name: "resolveApproval",
   source: "thread",
@@ -661,6 +714,7 @@ export const MUTATION_REGISTRY = {
   createThread: createThreadMutation,
   sendMessage: sendMessageMutation,
   interruptRun: interruptRunMutation,
+  cancelQueuedCommand: cancelQueuedCommandMutation,
   resolveApproval: resolveApprovalMutation,
   snoozeThread: snoozeThreadMutation,
   unsnoozeThread: unsnoozeThreadMutation,

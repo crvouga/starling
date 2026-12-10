@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Chip, ScrollShadow, Separator } from "@heroui/react";
-import { ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, SquarePen } from "lucide-react";
+import { ChevronLeft, CornerDownRight, SquarePen } from "lucide-react";
 import type { ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
 import { useActionShortcut } from "../keyboard/keyboard-context.ts";
 import { useRovingTabindex, usePaneKeyHandler } from "../keyboard/list-navigation.ts";
 import { IconButton, SectionIcon } from "../ui/icons.tsx";
+import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer, Swap } from "../ui/motion.tsx";
 import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
 
 interface ThreadsPaneProps {
@@ -76,14 +77,14 @@ export function ThreadsPane(props: ThreadsPaneProps) {
 
   const allThreads = ALL_SECTION_KEYS.flatMap((key) => props.threads[key]);
 
-  // Keyboard navigation can select a thread that lives in a collapsed section: reveal it and keep it in view.
+  // Keyboard navigation can select a thread that lives in a collapsed section. It peeks out of the
+  // collapsed section (see SectionRows), so just keep it in view.
   const selectedSectionRef = useRef<ThreadSection | null>(null);
   selectedSectionRef.current =
     ALL_SECTION_KEYS.find((key) => props.threads[key].some((t) => t.id === props.selectedThreadId)) ?? null;
   useEffect(() => {
     const key = selectedSectionRef.current;
     if (!props.revealSeq || !props.selectedThreadId || !key) return;
-    setCollapsed((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
     requestAnimationFrame(() => {
       asideRef.current
         ?.querySelector<HTMLElement>('[aria-current="page"]')
@@ -159,6 +160,8 @@ export function ThreadsPane(props: ThreadsPaneProps) {
 
   const attentionItems = props.threads.attention;
   const attentionCollapsed = collapsed.attention;
+  const rowMenu = (thread: ThreadSummary) => (e: React.MouseEvent<HTMLButtonElement>) =>
+    menu.openFromEvent(e, props.getThreadMenu(thread), "Thread actions");
 
   return (
     <aside
@@ -176,7 +179,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
           >
             Threads
           </span>
-          <span className="text-sm tabular-nums text-muted md:text-xs">{props.threads.total}</span>
+          <AnimatedCount value={props.threads.total} className="text-sm tabular-nums text-muted md:text-xs" />
         </div>
 
         <div className="flex shrink-0 items-center">
@@ -192,128 +195,155 @@ export function ThreadsPane(props: ThreadsPaneProps) {
       </div>
 
       {/* Attention on top; Working/Snoozed/Settled collapsed at the bottom; workspace controls in the corner */}
-      <nav aria-label="Thread sections" className="flex min-h-0 flex-1 flex-col">
-        <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-          <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
-            <button
-              type="button"
-              data-kb-item=""
-              data-section="attention"
-              onClick={() => toggleSection("attention")}
-              onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
-              aria-expanded={!attentionCollapsed}
-              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
-            >
-              <span className="inline-flex min-w-0 items-center gap-2.5">
-                <SectionIcon section="attention" tone="muted" className="size-5 md:size-4" />
-                <span className="truncate text-base font-semibold text-foreground md:text-sm">
-                  {ATTENTION_SECTION.label}
+      <FlipLayer containerRef={asideRef}>
+        <nav aria-label="Thread sections" className="flex min-h-0 flex-1 flex-col">
+          <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+            <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
+              <button
+                type="button"
+                data-kb-item=""
+                data-section="attention"
+                data-flip-header="attention"
+                onClick={() => toggleSection("attention")}
+                onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
+                aria-expanded={!attentionCollapsed}
+                className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
+              >
+                <span className="inline-flex min-w-0 items-center gap-2.5">
+                  <SectionIcon section="attention" tone="muted" className="size-5 md:size-4" />
+                  <span className="truncate text-base font-semibold text-foreground md:text-sm">
+                    {ATTENTION_SECTION.label}
+                  </span>
                 </span>
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
-                <span className="text-sm text-muted md:text-xs">{attentionItems.length}</span>
-                {attentionCollapsed ? (
-                  <ChevronRight className="size-4 shrink-0 text-muted" />
-                ) : (
-                  <ChevronDown className="size-4 shrink-0 text-muted" />
-                )}
-              </span>
-            </button>
+                <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                  <AnimatedCount value={attentionItems.length} className="text-sm text-muted md:text-xs" />
+                  <DisclosureChevron open={!attentionCollapsed} className="size-4 text-muted" />
+                </span>
+              </button>
 
-            {!attentionCollapsed && (
-              <div className="space-y-0.5">
-                {attentionItems.length === 0 ? (
-                  <p className="px-3 py-2 text-sm text-muted md:text-xs">
-                    {ATTENTION_SECTION.emptyText}
-                  </p>
-                ) : (
-                  attentionItems.map((thread) => (
-                    <ThreadRow
-                      key={thread.id}
-                      thread={thread}
-                      selected={thread.id === props.selectedThreadId}
-                      colored
-                      onSelect={() => props.onSelectThread(thread.id)}
-                      onContextMenu={(e) =>
-                        menu.openFromEvent(e, props.getThreadMenu(thread), "Thread actions")
-                      }
-                    />
-                  ))
-                )}
+              <div>
+                <SectionRows
+                  section="attention"
+                  items={attentionItems}
+                  collapsed={attentionCollapsed}
+                  emptyText={ATTENTION_SECTION.emptyText}
+                  selectedThreadId={props.selectedThreadId}
+                  colored
+                  onSelect={props.onSelectThread}
+                  onContextMenu={rowMenu}
+                />
               </div>
-            )}
-          </section>
-        </ScrollShadow>
+            </section>
+          </ScrollShadow>
 
-        {/* Bottom-anchored strictly neutral dock */}
-        <Separator />
-        <div className={`${props.footer ? "" : "safe-bottom "}shrink-0 space-y-0.5 px-2 py-2`}>
-          {NEUTRAL_DOCK_SECTIONS.map((section) => {
-            const items = props.threads[section.key];
-            const isCollapsed = collapsed[section.key];
+          {/* Bottom-anchored strictly neutral dock */}
+          <Separator />
+          <div className={`${props.footer ? "" : "safe-bottom "}shrink-0 space-y-0.5 px-2 py-2`}>
+            {NEUTRAL_DOCK_SECTIONS.map((section) => {
+              const items = props.threads[section.key];
+              const isCollapsed = collapsed[section.key];
+              const peeking = isCollapsed && items.some((t) => t.id === props.selectedThreadId);
 
-            return (
-              <section key={section.key} aria-label={section.label}>
-                <button
-                  type="button"
-                  data-kb-item=""
-                  data-section={section.key}
-                  onClick={() => toggleSection(section.key)}
-                  onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
-                  aria-expanded={!isCollapsed}
-                  className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
-                >
-                  <span className="inline-flex min-w-0 items-center gap-2.5">
-                    <SectionIcon section={section.key} className="size-5 md:size-4" />
-                    <span className="truncate">{section.label}</span>
-                  </span>
-                  <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
-                    <span className="text-sm md:text-xs">{items.length}</span>
-                    {isCollapsed ? (
-                      <ChevronRight className="size-4 shrink-0 opacity-70" />
-                    ) : (
-                      <ChevronDown className="size-4 shrink-0 opacity-70" />
-                    )}
-                  </span>
-                </button>
+              return (
+                <section key={section.key} aria-label={section.label}>
+                  <button
+                    type="button"
+                    data-kb-item=""
+                    data-section={section.key}
+                    data-flip-header={section.key}
+                    onClick={() => toggleSection(section.key)}
+                    onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
+                    aria-expanded={!isCollapsed}
+                    className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2.5">
+                      <SectionIcon section={section.key} className="size-5 md:size-4" />
+                      <span className="truncate">{section.label}</span>
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                      <AnimatedCount value={items.length} className="text-sm md:text-xs" />
+                      <DisclosureChevron open={!isCollapsed} className="size-4 opacity-70" />
+                    </span>
+                  </button>
 
-                {!isCollapsed && (
-                  <div className="mt-0.5 max-h-48 space-y-0.5 overflow-y-auto pb-1">
-                    {items.length === 0 ? (
-                      <p className="px-3 py-2 text-sm text-muted md:text-xs">{section.emptyText}</p>
-                    ) : (
-                      items.map((thread) => (
-                        <ThreadRow
-                          key={thread.id}
-                          thread={thread}
-                          selected={thread.id === props.selectedThreadId}
-                          colored={false}
-                          onSelect={() => props.onSelectThread(thread.id)}
-                          onContextMenu={(e) =>
-                            menu.openFromEvent(e, props.getThreadMenu(thread), "Thread actions")
-                          }
-                        />
-                      ))
-                    )}
+                  <div
+                    className={`max-h-48 overflow-y-auto transition-[margin,padding] duration-200 ${
+                      isCollapsed && !peeking ? "" : "mt-0.5 pb-1"
+                    }`}
+                  >
+                    <SectionRows
+                      section={section.key}
+                      items={items}
+                      collapsed={isCollapsed}
+                      emptyText={section.emptyText}
+                      selectedThreadId={props.selectedThreadId}
+                      colored={false}
+                      onSelect={props.onSelectThread}
+                      onContextMenu={rowMenu}
+                    />
                   </div>
-                )}
-              </section>
-            );
-          })}
-        </div>
-        {props.footer && (
-          <div className="safe-bottom flex shrink-0 items-center gap-0.5 border-t border-border/60 px-2 py-1.5">
-            {props.footer}
+                </section>
+              );
+            })}
           </div>
-        )}
-      </nav>
+          {props.footer && (
+            <div className="safe-bottom flex shrink-0 items-center gap-0.5 border-t border-border/60 px-2 py-1.5">
+              {props.footer}
+            </div>
+          )}
+        </nav>
+      </FlipLayer>
     </aside>
+  );
+}
+
+/**
+ * A section's rows. Each row collapses on its own so that when the section is closed, the open
+ * thread stays put and "peeks" out under the header while every other row folds away around it.
+ */
+function SectionRows(props: {
+  readonly section: ThreadSection;
+  readonly items: readonly ThreadSummary[];
+  readonly collapsed: boolean;
+  readonly emptyText: string;
+  readonly selectedThreadId: string | null;
+  readonly colored: boolean;
+  readonly onSelect: (threadId: string) => void;
+  readonly onContextMenu: (thread: ThreadSummary) => (e: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
+  return (
+    <>
+      <Collapse open={!props.collapsed && props.items.length === 0}>
+        <p className="px-3 py-2 text-sm text-muted md:text-xs">{props.emptyText}</p>
+      </Collapse>
+      {props.items.map((thread) => {
+        const selected = thread.id === props.selectedThreadId;
+        return (
+          <Collapse key={thread.id} open={!props.collapsed || selected}>
+            <div className="pb-0.5">
+              <ThreadRow
+                thread={thread}
+                section={props.section}
+                selected={selected}
+                peeking={props.collapsed && selected}
+                colored={props.colored}
+                onSelect={() => props.onSelect(thread.id)}
+                onContextMenu={props.onContextMenu(thread)}
+              />
+            </div>
+          </Collapse>
+        );
+      })}
+    </>
   );
 }
 
 function ThreadRow(props: {
   thread: ThreadSummary;
+  section: ThreadSection;
   selected: boolean;
+  /** Shown under a collapsed section header because it is the open thread. */
+  peeking: boolean;
   colored: boolean;
   onSelect: () => void;
   onContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => void;
@@ -329,6 +359,9 @@ function ThreadRow(props: {
       type="button"
       data-kb-item=""
       data-thread-id={thread.id}
+      data-flip-id={thread.id}
+      data-flip-group={props.section}
+      data-peeking={props.peeking ? "true" : undefined}
       onClick={props.onSelect}
       onContextMenu={props.onContextMenu}
       aria-current={selected ? "page" : undefined}
@@ -354,7 +387,9 @@ function ThreadRow(props: {
         </span>
       </div>
       <div className="mt-0.5 flex items-center justify-between gap-2">
-        <span className="truncate text-sm text-muted md:text-xs">{secondaryText}</span>
+        <Swap value={secondaryText} className="min-w-0 truncate text-sm text-muted md:text-xs">
+          {secondaryText}
+        </Swap>
         {colored && thread.hasPendingApproval ? (
           <Chip size="sm" variant="soft" color="accent" className="h-5 shrink-0 px-2 text-xs font-medium">
             Approve
