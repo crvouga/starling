@@ -93,6 +93,8 @@ export const ThreadToUserOpSchema = z.discriminatedUnion("kind", [
     fromThreadId: z.string(),
     targetThreadId: z.string(),
     text: z.string().min(1).max(20_000),
+    /** `child_thread` marks a sub-agent reporting its result back to the thread that spawned it. */
+    origin: z.enum(["parent_thread", "child_thread"]).optional(),
   }),
   // Execution leases (fenced compute assignments).
   z.object({ kind: z.literal("acquire_lease"), opId, threadId: z.string() }),
@@ -169,7 +171,7 @@ export const UserToThreadCommandSchema = z.discriminatedUnion("kind", [
     threadId: z.string(),
     messageId: z.string(),
     text: z.string().min(1).max(40_000),
-    origin: z.enum(["automation", "parent_thread", "webhook"]),
+    origin: z.enum(["automation", "parent_thread", "child_thread", "webhook"]),
     effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
     fromThreadId: z.string().optional(),
   }),

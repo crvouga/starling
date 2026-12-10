@@ -50,27 +50,65 @@ export function createScriptedAi(handler: AiHandler): ScriptedAi {
   };
 }
 
+/** Sample A2UI surface the simulated agent renders for `/ui`. */
+const SAMPLE_A2UI = [
+  '{"surfaceUpdate":{"surfaceId":"deploy","components":[',
+  '{"id":"root","component":{"Column":{"children":{"explicitList":["title","env","notes","dry","actions"]}}}},',
+  '{"id":"title","component":{"Text":{"text":{"literalString":"Deploy preview"},"usageHint":"h3"}}},',
+  '{"id":"env","component":{"MultipleChoice":{"selections":{"path":"/form/env"},"maxAllowedSelections":1,"options":[{"label":{"literalString":"Staging"},"value":"staging"},{"label":{"literalString":"Production"},"value":"production"}]}}},',
+  '{"id":"notes","component":{"TextField":{"label":{"literalString":"Release notes"},"text":{"path":"/form/notes"}}}},',
+  '{"id":"dry","component":{"CheckBox":{"label":{"literalString":"Dry run"},"value":{"path":"/form/dry"}}}},',
+  '{"id":"actions","component":{"Row":{"children":{"explicitList":["go","cancel"]}}}},',
+  '{"id":"go","component":{"Button":{"primary":true,"child":"go_label","action":{"name":"deploy","context":[{"key":"env","value":{"path":"/form/env"}},{"key":"notes","value":{"path":"/form/notes"}},{"key":"dry","value":{"path":"/form/dry"}}]}}}},',
+  '{"id":"go_label","component":{"Text":{"text":{"literalString":"Deploy"}}}},',
+  '{"id":"cancel","component":{"Button":{"child":"cancel_label","action":{"name":"cancel"}}}},',
+  '{"id":"cancel_label","component":{"Text":{"text":{"literalString":"Cancel"}}}}]}}',
+  '{"dataModelUpdate":{"surfaceId":"deploy","path":"/form","contents":[{"key":"env","valueString":"staging"},{"key":"notes","valueString":""},{"key":"dry","valueBoolean":true}]}}',
+  '{"beginRendering":{"surfaceId":"deploy","root":"root"}}',
+].join("\n");
+
 /**
  * Local stand-in for Workers AI. It only reasons ("Simulated reply ...") unless the user message
- * starts with `/exec <shell command>` (calls `exec_command` once) or `/pr owner/repo#7` (calls
- * `github_inspect`, which attaches the pull request as a blocking resource), in which case it
- * reports the tool output. That is enough to exercise lazy sandbox provisioning and webhook
- * auto-settlement end to end without a model.
+ * starts with a command:
+ * - `/exec <shell command>` calls `exec_command` once and reports the output;
+ * - `/pr owner/repo#7` calls `github_inspect` (attaches the PR as a blocking resource);
+ * - `/delegate <instruction>` spawns a sub-agent with `thread_create_child`; the child's result
+ *   comes back as a `<sub_agent_result>` message, which is acknowledged;
+ * - `/ui` replies with an interactive A2UI surface; its actions come back as `a2ui-action` messages;
+ * - `/fail` makes the model call fail, so the run fails and its error shows inline.
+ * That is enough to exercise lazy sandbox provisioning, webhook auto-settlement, sub-agents and
+ * A2UI end to end without a model.
  */
 export function createSimulatedAi(): ScriptedAi {
   return createScriptedAi((input) => {
     const last = input.messages[input.messages.length - 1];
     if (last?.role === "tool") {
+      if (last.name === "thread_create_child") return { text: "Delegated to a sub-agent. I will continue when it reports back." };
       return { text: `Command finished.\n\n${String(last.content).slice(0, 2_000)}` };
     }
     const lastUser = [...input.messages].reverse().find((m) => m.role === "user");
     const text = typeof lastUser?.content === "string" ? lastUser.content : "";
-    const exec = /^\/exec\s+(.+)$/s.exec(text.trim());
-    const pr = /^\/pr\s+([\w.-]+)\/([\w.-]+)#(\d+)\b/.exec(text.trim());
+    const trimmed = text.trim();
+    const exec = /^\/exec\s+(.+)$/s.exec(trimmed);
+    const pr = /^\/pr\s+([\w.-]+)\/([\w.-]+)#(\d+)\b/.exec(trimmed);
+    const delegate = /^\/delegate\s+(.+)$/s.exec(trimmed);
     if (pr) {
       return { toolCalls: [{ name: "github_inspect", args: { owner: pr[1]!, repo: pr[2]!, kind: "pull_request", numberOrRef: Number(pr[3]) } }] };
     }
     if (exec) return { toolCalls: [{ name: "exec_command", args: { argv: ["sh", "-c", exec[1]!] } }] };
+    if (delegate) {
+      return { toolCalls: [{ name: "thread_create_child", args: { title: delegate[1]!.slice(0, 60), instruction: delegate[1]! } }] };
+    }
+    if (trimmed.startsWith("<sub_agent_result")) {
+      const body = /<sub_agent_result[^>]*>\n?([\s\S]*?)\n?<\/sub_agent_result>/.exec(trimmed)?.[1] ?? "";
+      return { text: `The sub-agent reported back:\n\n> ${body.slice(0, 400)}` };
+    }
+    if (trimmed === "/fail") throw new Error("Simulated model failure (503 Service Unavailable)");
+    if (trimmed === "/ui") return { text: `Pick where to deploy:\n\n\`\`\`a2ui\n${SAMPLE_A2UI}\n\`\`\`` };
+    if (trimmed.startsWith("```a2ui-action")) {
+      const json = /\n([\s\S]*?)\n```/.exec(trimmed)?.[1] ?? "{}";
+      return { text: `Received your choice:\n\n\`\`\`json\n${json}\n\`\`\`` };
+    }
     return { text: `Simulated reply: ${text.slice(0, 200)}` };
   });
 }

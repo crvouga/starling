@@ -14,9 +14,9 @@ Starling has exactly three primary panes (displayed as resizable side-by-side co
 
 | Pane | Canonical Name | Responsibility |
 | --- | --- | --- |
-| **Pane 1 (Left)** | **Threads** | Minimal, flat, four-section list of all user threads (`Attention` highlighted in blue on top; `Working`, `Snoozed`, `Settled` neutral and collapsed at the bottom) plus the New Thread action (`⌘⇧N`). Search and workspace actions live in the `⌘K` Command Palette (`is:thread`, `is:attention`, etc.). The whole list is keyboard-navigable (`↑↓`/`J K`, `Enter`, `E`, `S`, `M`) with a right-click context menu per thread. |
-| **Pane 2 (Center)** | **Thread** | Primary conversation timeline, inline resource chips, tool execution steps, approval cards, and a minimal `@`-mention composer (`@repo:`, `@pr:`, `@issue:`, `@file:`, `@emulator:`, `@url:` plus execution directives `@model:` and `@effort:`) with `Send`, `Steer`, `Queue`, and `Stop`. |
-| **Pane 3 (Right, toggleable)** | **Resources** | Compact list of every stateful **Resource** associated with the active thread, showing live state badges and contextual actions. **Zero integrated viewers**: clicking any resource opens its native destination directly in a new browser tab. |
+| **Pane 1 (Left)** | **Threads** | Minimal, flat, four-section list of all user threads (`Attention` on top with its count; `Working`, `Snoozed`, `Settled` collapsed at the bottom; all neutral) plus the New Thread action (`⌘⇧N`). Account, usage, settings and theme are icon buttons in the pane's bottom-left corner — there is no top bar and no status bar. Search and workspace actions live in the `⌘K` Command Palette (`is:thread`, `is:attention`, etc.). The whole list is keyboard-navigable (`↑↓`/`J K`, `Enter`, `E`, `S`, `M`) with a right-click context menu per thread. |
+| **Pane 2 (Center)** | **Thread** | One chronological conversation: messages, agent steps (collapsed into a quiet one-line group), sub-agent spawns and results, approval cards, A2UI surfaces, and errors — each where it happened, dismissible inline, never pinned to the top. Then a minimal `@`-mention composer (`@repo:`, `@pr:`, `@issue:`, `@file:`, `@emulator:`, `@url:` plus execution directives `@model:` and `@effort:`) with `Send`, `Steer`, `Queue`, and `Stop`. |
+| **Pane 3 (Right, toggleable)** | **Resources** | Compact list of every stateful **Resource** associated with the active thread in two sections: **Attention** (anything live — a running sandbox, an open PR or issue, a preview, a cloned repo) and **Settled** (only terminal resources: merged, closed, a passed check, a published release). Live state badges and contextual actions. **Zero integrated viewers**: clicking any resource opens its native destination directly in a new browser tab. |
 
 ### Keyboard-First Navigation
 
@@ -80,7 +80,7 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 
 | Status | Meaning | Typical Triggers |
 | --- | --- | --- |
-| **Attention** | Human attention is needed now (the only colored section in the sidebar — blue). | Pending approval, clarification request, provider/quota/auth failure, execution or CI failure, failed/stale/unreviewed blocking resource, or completed work awaiting human feedback. |
+| **Attention** | Human attention is needed now (shown first in the sidebar, with its count). | Pending approval, clarification request, provider/quota/auth failure, execution or CI failure, failed/stale/unreviewed blocking resource, or completed work awaiting human feedback. |
 | **Working** | Autonomous work is actively progressing. | Active or queued agent **Run**, queued user commands, pending CI checks, auto-merge waiting on checks, or an in-progress deliverable. |
 | **Snoozed** | Temporarily deferred while unresolved obligations remain. | Snoozed until a scheduled timestamp (`until_time`) or until a specific event (`until_event`, e.g., CI finishes, PR reviewed/merged, resource reopened). Wakes automatically via a `User` alarm or GitHub webhook. |
 | **Settled** | All obligations are resolved or explicitly acknowledged. | Auto-settled when all blocking resources, deliverables, and runs are resolved; or manually settled after explicitly acknowledging each remaining obligation. Automatically reactivates to **Attention** if a blocking resource reopens or fails. |
@@ -89,7 +89,8 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 
 ## UI Principles
 
-- **Color is reserved for what needs the user.** Everything is neutral except **Attention** (accent blue), approvals (warning), and genuine failures (danger). Resource type, Working, Snoozed, and Settled never carry color.
+- **Color is reserved for what needs the user.** Everything is neutral — including every sidebar section — except approvals (warning) and genuine failures (danger).
+- **No persona.** The agent has no name, avatar, or byline in the conversation; its text is the message.
 - **Icons over words.** One semantic glyph per concept (`src/web/ui/icons.tsx`): Attention `Bell`, Working spinner, Snoozed `AlarmClock`, Settled `CircleCheck`. Words are domain terms only.
 - **Never an ✕ to close.** Panes and drawers close with a chevron pointing the way they slide away (Threads `‹`, Resources and Settings `›`); sheets dismiss with `⌄`.
 - **Touch first.** Icon-only buttons are 44px on touch (40px on desktop), body text is 16px on mobile, form controls never drop below 16px, and the viewport cannot zoom.

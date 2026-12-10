@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Chip, ScrollShadow, Separator } from "@heroui/react";
-import { ChevronDown, ChevronLeft, ChevronRight, SquarePen } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, CornerDownRight, SquarePen } from "lucide-react";
 import type { ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
@@ -23,6 +23,8 @@ interface ThreadsPaneProps {
   readonly onExit?: () => void;
   /** Bumped when the selection changed via keyboard/palette so the selected row is revealed and scrolled into view. */
   readonly revealSeq?: number;
+  /** Workspace controls pinned to the bottom-left corner (account, usage, settings, theme). */
+  readonly footer?: ReactNode;
 }
 
 const SECTIONS: readonly {
@@ -189,7 +191,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
         </div>
       </div>
 
-      {/* Attention (the only colored section) on top; Working/Snoozed/Settled neutral & collapsed at the bottom */}
+      {/* Attention on top; Working/Snoozed/Settled collapsed at the bottom; workspace controls in the corner */}
       <nav aria-label="Thread sections" className="flex min-h-0 flex-1 flex-col">
         <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
           <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
@@ -203,22 +205,13 @@ export function ThreadsPane(props: ThreadsPaneProps) {
               className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
             >
               <span className="inline-flex min-w-0 items-center gap-2.5">
-                <SectionIcon section="attention" className="size-5 md:size-4" />
+                <SectionIcon section="attention" tone="muted" className="size-5 md:size-4" />
                 <span className="truncate text-base font-semibold text-foreground md:text-sm">
                   {ATTENTION_SECTION.label}
                 </span>
               </span>
-              <span className="inline-flex shrink-0 items-center gap-2">
-                {attentionItems.length > 0 && (
-                  <Chip
-                    size="sm"
-                    variant="soft"
-                    color="accent"
-                    className="h-5 min-w-5 justify-center px-1.5 text-xs font-semibold tabular-nums"
-                  >
-                    {attentionItems.length}
-                  </Chip>
-                )}
+              <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                <span className="text-sm text-muted md:text-xs">{attentionItems.length}</span>
                 {attentionCollapsed ? (
                   <ChevronRight className="size-4 shrink-0 text-muted" />
                 ) : (
@@ -254,7 +247,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
 
         {/* Bottom-anchored strictly neutral dock */}
         <Separator />
-        <div className="safe-bottom shrink-0 space-y-0.5 px-2 py-2">
+        <div className={`${props.footer ? "" : "safe-bottom "}shrink-0 space-y-0.5 px-2 py-2`}>
           {NEUTRAL_DOCK_SECTIONS.map((section) => {
             const items = props.threads[section.key];
             const isCollapsed = collapsed[section.key];
@@ -308,6 +301,11 @@ export function ThreadsPane(props: ThreadsPaneProps) {
             );
           })}
         </div>
+        {props.footer && (
+          <div className="safe-bottom flex shrink-0 items-center gap-0.5 border-t border-border/60 px-2 py-1.5">
+            {props.footer}
+          </div>
+        )}
       </nav>
     </aside>
   );
@@ -342,11 +340,14 @@ function ThreadRow(props: {
     >
       <div className="flex items-center justify-between gap-3">
         <span
-          className={`truncate text-base leading-snug md:text-sm ${
+          className={`inline-flex min-w-0 items-center gap-1.5 text-base leading-snug md:text-sm ${
             selected || colored ? "font-semibold text-foreground" : "font-normal text-foreground/85"
           }`}
         >
-          {thread.title}
+          {thread.parentThreadId && (
+            <CornerDownRight aria-label="Sub-agent" className="size-3.5 shrink-0 text-muted" />
+          )}
+          <span className="truncate">{thread.title}</span>
         </span>
         <span className="shrink-0 tabular-nums text-sm text-muted md:text-xs">
           {formatRelativeTime(thread.updatedAtMs)}

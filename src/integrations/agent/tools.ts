@@ -128,7 +128,8 @@ export const AGENT_TOOL_DEFINITIONS = {
   thread_create_child: {
     name: "thread_create_child",
     category: "threads",
-    description: "Create a child thread to delegate an independent body of work.",
+    description:
+      "Spawn a sub-agent in a child thread to do an independent body of work. Returns immediately; the sub-agent's result is delivered back to this thread as a <sub_agent_result> message when it finishes.",
     inputSchema: z.object({
       title: z.string().min(1).max(120),
       instruction: z.string().min(1).max(20_000),

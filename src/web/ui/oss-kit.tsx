@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Alert, Button, Chip, Disclosure, Spinner, Surface } from "@heroui/react";
-import { Ban, Bird, Check, ChevronRight, CircleCheck, ShieldAlert, Terminal } from "lucide-react";
+import { Ban, Check, ChevronRight, CircleCheck, ShieldAlert, Terminal } from "lucide-react";
 import { MarkdownView } from "../components/MarkdownView.tsx";
 import { humanizeToolName } from "./icons.tsx";
 
@@ -19,6 +19,8 @@ export function MessageCard(props: {
   streaming?: boolean;
   timestamp: string;
   footer?: ReactNode;
+  /** Rich content rendered after the text (e.g. A2UI surfaces). */
+  children?: ReactNode;
 }) {
   if (props.role === "user") {
     return (
@@ -49,25 +51,20 @@ export function MessageCard(props: {
     );
   }
 
-  // Assistant (Starling Agent): quiet byline, then full-width Markdown + inline resource chips.
+  // Assistant: no persona, no byline — the text is the message. Time shows on hover.
   return (
-    <div className="group flex w-full min-w-0 flex-col gap-2">
-      <div className="flex items-center gap-2 text-muted">
-        <Bird aria-hidden="true" className="size-4 shrink-0" />
-        <span className="text-sm font-semibold tracking-tight text-foreground md:text-xs">
-          Starling
-        </span>
-        <span className="text-sm md:text-xs">{props.timestamp}</span>
-      </div>
+    <div title={props.timestamp} className="group flex w-full min-w-0 flex-col gap-2">
+      {props.text.trim().length > 0 && (
+        <div className="w-full min-w-0">
+          <MarkdownView text={props.text} />
+        </div>
+      )}
 
-      <div className="w-full min-w-0">
-        <MarkdownView text={props.text} />
-      </div>
+      {props.children}
 
       {props.streaming && (
-        <div role="status" className="inline-flex items-center gap-2 text-sm text-muted md:text-xs">
+        <div role="status" aria-label="Working" className="inline-flex items-center gap-2 text-sm text-muted md:text-xs">
           <Spinner size="sm" />
-          <span>Working</span>
         </div>
       )}
 

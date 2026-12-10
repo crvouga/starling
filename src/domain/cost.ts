@@ -496,7 +496,7 @@ export function estimateThreadCostBreakdown(params: {
   };
 }
 
-/** Formats USD consistently across top bar, status bar, and breakdown drawers. */
+/** Formats USD consistently across the usage button, thread pill, and breakdown drawers. */
 export function formatUsd(usd: number, opts?: { compact?: boolean; decimals?: number }): string {
   const safe = Math.max(0, Number.isFinite(usd) ? usd : 0);
   if (opts?.decimals !== undefined) {

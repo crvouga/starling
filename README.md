@@ -26,7 +26,7 @@ npm run Localhost
 Open `http://127.0.0.1:8787` and sign in via **Localhost Dev Mode** (or pull Clerk development keys locally with `npx -y clerk@latest link --app app_3NDv5ePG46m06SIFWzAEdUqx9oY && npx -y clerk@latest env pull`).
 
 - **HeroUI Pro (optional)**: `@heroui-pro/react` is an optional dependency. If you hold a license, authenticate via `npx heroui-pro login` (or `HEROUI_AUTH_TOKEN`) before `npm install`; otherwise [`vite.config.ts`](vite.config.ts) automatically uses the MIT-licensed HeroUI v3 OSS kit ([`src/web/ui/oss-kit.tsx`](src/web/ui/oss-kit.tsx)).
-- **Local server**: `npm run Localhost` runs the production `UserRuntime`/`ThreadRuntime` in-process (`src/local/`) with a scripted AI and temp-directory sandboxes; it is a simulation of Cloudflare, not Cloudflare.
+- **Local server**: `npm run Localhost` runs the production `UserRuntime`/`ThreadRuntime` in-process (`src/local/`) with a scripted AI and temp-directory sandboxes; it is a simulation of Cloudflare, not Cloudflare. The simulated agent understands `/exec <cmd>`, `/pr owner/repo#N`, `/delegate <task>` (spawns a sub-agent), `/ui` (renders an A2UI surface) and `/fail` (a failed run, shown inline).
 - **Built-in AI**: Starling runs exclusively on Cloudflare Workers AI—no third-party AI SDKs or user-supplied API keys are required.
 
 ---
@@ -35,10 +35,9 @@ Open `http://127.0.0.1:8787` and sign in via **Localhost Dev Mode** (or pull Cle
 
 Every workspace action is reachable without a mouse, and every shortcut is discoverable on screen:
 
-- **Hold `⌘` (macOS) / `Ctrl` (Windows, Linux) or `Alt` for ~⅓ s** — shortcut badges appear on top of every control; release (or press any key) to hide them. Right-click the status-bar hint to pin them on permanently, or run *Always show shortcut hints* from `⌘K`.
+- **Hold `⌘` (macOS) / `Ctrl` (Windows, Linux) or `Alt` for ~⅓ s** — shortcut badges appear on top of every control; release (or press any key) to hide them. Run *Always show shortcut hints* from `⌘K` to pin them on permanently.
 - **`?` or `⌘/`** — full cheat sheet, generated from the same catalog ([`src/web/keyboard/catalog.ts`](src/web/keyboard/catalog.ts)) that drives the key dispatcher, so it cannot drift.
-- **Status bar** — contextual keys for whichever pane has focus (Threads, Conversation, Composer, Resources).
-- **Right-click / `M` / Menu key / `Shift+F10`** — context menus on threads, resources, sections, messages, the conversation background and the top bar; menus support arrow keys, `→`/`←` for submenus, single-key hotkeys, and `Esc`.
+- **Right-click / `M` / Menu key / `Shift+F10`** — context menus on threads, resources, sections, messages and the conversation background; menus support arrow keys, `→`/`←` for submenus, single-key hotkeys, and `Esc`.
 
 | Keys | Action |
 | --- | --- |
@@ -75,7 +74,7 @@ Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), including the explicit 
 
 Starling uses a 3-pane mental model (**Threads**, **Thread**, **Resources**) and four deterministically derived thread statuses (`deriveThreadLifecycle` in [`src/domain/lifecycle.ts`](src/domain/lifecycle.ts)):
 
-- **Attention** — Needs human attention now (approval, clarification, failure, review, or stale resource; highlighted in blue).
+- **Attention** — Needs human attention now (approval, clarification, failure, review, or stale resource).
 - **Working** — Autonomous work in progress (active agent run, queued commands, pending CI/auto-merge).
 - **Snoozed** — Deferred until a scheduled time or external webhook event.
 - **Settled** — All blocking obligations resolved (auto-settled) or explicitly acknowledged (manually settled); reactivates automatically if a blocking resource reopens.

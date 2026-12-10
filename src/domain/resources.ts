@@ -247,11 +247,10 @@ export function deriveCheckResolution(params: {
   }
 }
 
-export type ResourceSection = "attention" | "working" | "settled";
+export type ResourceSection = "attention" | "settled";
 
 export interface ResourcesBySection {
   readonly attention: ResourceAssociation[];
-  readonly working: ResourceAssociation[];
   readonly settled: ResourceAssociation[];
 }
 
@@ -262,30 +261,32 @@ export function isResourceStale(resource: ResourceAssociation, nowMs: number): b
   return nowMs - resource.lastSyncedAtMs > resource.staleAfterMs;
 }
 
+/** States after which a resource can no longer change on its own: merged/closed PRs, closed issues, deleted things. */
+const TERMINAL_RESOURCE_STATE =
+  /^(?:merged|closed(?:_.*)?|superseded|deleted|destroyed|archived)$/;
+
+/** One-shot results: once resolved (a passing check, a published release, a produced artifact) they are done. */
+const ONE_SHOT_RESOURCE_TYPES: ReadonlySet<ResourceType> = new Set(["github_check", "github_release", "artifact"]);
+
+export function isResourceTerminal(resource: ResourceAssociation): boolean {
+  if (TERMINAL_RESOURCE_STATE.test(resource.state)) return true;
+  return resource.resolution === "resolved" && ONE_SHOT_RESOURCE_TYPES.has(resource.type);
+}
+
 /**
- * Pure, deterministic lifecycle section derivation for a resource — mirrors
- * Thread lifecycle sections (`Attention` | `Working` | `Settled`).
+ * Pure, deterministic section for a resource in the Resources pane — two sections only.
  *
- * - `attention`: failed, stale, unknown, or unresolved (needs human review/action)
- * - `working`: ongoing autonomous execution or active check (`in_progress`)
- * - `settled`: resolved, healthy, or static reference
+ * Resources do not settle just because nothing is wrong with them: a running sandbox, an open
+ * pull request or issue, a live preview or a cloned repository is part of the work in flight and
+ * stays in `attention`. A resource settles only once it is terminal (merged, closed, deleted, a
+ * passed check, a published release). A stale blocking resource is always `attention`.
  */
 export function deriveResourceSection(
   resource: ResourceAssociation,
   nowMs: number = Date.now(),
 ): ResourceSection {
   if (isResourceStale(resource, nowMs)) return "attention";
-  switch (resource.resolution) {
-    case "failed":
-    case "stale":
-    case "unknown":
-    case "unresolved":
-      return "attention";
-    case "in_progress":
-      return "working";
-    case "resolved":
-      return "settled";
-  }
+  return isResourceTerminal(resource) ? "settled" : "attention";
 }
 
 export function groupResourcesBySection(
@@ -294,7 +295,6 @@ export function groupResourcesBySection(
 ): ResourcesBySection {
   const grouped: ResourcesBySection = {
     attention: [],
-    working: [],
     settled: [],
   };
   for (const resource of resources) {

@@ -14,7 +14,7 @@ import {
   createCloudflareRestWorkersAiBinding,
   runWorkersAiAgentTurn,
   runWorkersAiStructuredOutput,
-  STARLING_SYSTEM_PROMPT,
+  AGENT_SYSTEM_PROMPT,
   type AgentTurnStepEvent,
   type WorkersAiBinding,
   type WorkersAiChatMessage,
@@ -203,7 +203,7 @@ describe("Workers AI response parsing (consumeWorkersAiResponse)", () => {
 describe("Workers AI deterministic context compaction (compactConversationMessages)", () => {
   it("leaves short histories untouched while bounding oversized tool outputs", () => {
     const messages: WorkersAiChatMessage[] = [
-      { role: "system", content: STARLING_SYSTEM_PROMPT },
+      { role: "system", content: AGENT_SYSTEM_PROMPT },
       { role: "user", content: "Read the build log" },
       {
         role: "tool",
@@ -232,7 +232,7 @@ describe("Workers AI deterministic context compaction (compactConversationMessag
 
   it("preserves stable system prompt prefix and recent messages while summarizing older entries deterministically", () => {
     const messages: WorkersAiChatMessage[] = [
-      { role: "system", content: STARLING_SYSTEM_PROMPT },
+      { role: "system", content: AGENT_SYSTEM_PROMPT },
     ];
     for (let i = 1; i <= 16; i++) {
       messages.push({
@@ -275,7 +275,7 @@ describe("Workers AI deterministic context compaction (compactConversationMessag
     expect(first.compacted).toBe(true);
     expect(first.droppedCount).toBe(48 - 6);
     // System prompt prefix stays verbatim at index 0 for KV prefix cache reuse
-    expect(first.messages[0]).toEqual({ role: "system", content: STARLING_SYSTEM_PROMPT });
+    expect(first.messages[0]).toEqual({ role: "system", content: AGENT_SYSTEM_PROMPT });
     // Compacted summary injected right after system prompt
     expect(first.messages[1]?.role).toBe("system");
     const summaryContent = first.messages[1]?.content ?? "";

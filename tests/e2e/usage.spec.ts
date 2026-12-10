@@ -9,22 +9,27 @@ async function signInAs(page: Page, login: string) {
   await expect(page.getByLabel("Message composer")).toBeVisible();
 }
 
+/** Usage lives in the Threads pane's bottom-left corner (a drawer on mobile). */
+async function openUsage(page: Page) {
+  const threadsAside = page.locator('aside[aria-label="Threads"]');
+  if (!(await threadsAside.isVisible())) {
+    await page.locator('main[aria-label="Thread"] > header').getByRole("button", { name: "Toggle threads sidebar" }).click();
+    await expect(threadsAside).toBeVisible();
+  }
+  await threadsAside.getByTestId("usage-button").click();
+}
+
 async function send(page: Page, text: string) {
   await page.getByLabel("Message composer").fill(text);
   await page.getByRole("button", { name: "Send", exact: true }).click();
 }
 
 test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
-  test("displays live top-bar usage meter ($0.00 / $10.00) with zero overflow and updates across chat and /exec", async ({
+  test("meters usage from the corner usage button with zero overflow and updates across chat and /exec", async ({
     page,
     isMobile,
   }, testInfo) => {
     await signInAs(page, `e2e-usage-live-${testInfo.project.name}`);
-
-    const topMeter = page.getByTestId("topbar-usage-meter");
-    await expect(topMeter).toBeVisible();
-    await expect(topMeter).toContainText("$0.00");
-    await expect(topMeter).toContainText("/ $10.00");
 
     // Primary UI remains clean with no horizontal overflow or infrastructure jargon while closed.
     const hasOverflow = await page.evaluate(
@@ -56,14 +61,10 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
       await expect(threadPill).toBeVisible({ timeout: 10_000 });
       await expect(threadPill).toContainText(/\$0\.\d+/);
       await expect(threadPill).toContainText(/tok/);
-
-      const statusUsage = page.getByTestId("statusbar-usage");
-      await expect(statusUsage).toBeVisible();
-      await expect(statusUsage).toContainText("Budget");
     }
 
-    // Open the first-class Usage & Limits drawer from the top bar.
-    await topMeter.click();
+    // Open the first-class Usage & Limits drawer from the corner usage button.
+    await openUsage(page);
     const drawer = page.getByRole("dialog", { name: "Usage and limits" });
     await expect(drawer).toBeVisible();
 
@@ -97,8 +98,7 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
   }, testInfo) => {
     await signInAs(page, `e2e-usage-cap-${testInfo.project.name}`);
 
-    const topMeter = page.getByTestId("topbar-usage-meter");
-    await topMeter.click();
+    await openUsage(page);
 
     const drawer = page.getByRole("dialog", { name: "Usage and limits" });
     await expect(drawer).toBeVisible();
@@ -110,13 +110,13 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
     await budgetInput.fill("25");
     await saveBtn.click();
     await expect(drawer).toContainText(/between \$1\.00 and \$10\.00/i);
-    await expect(topMeter).toContainText("/ $10.00");
+    await expect(drawer.getByTestId("usage-budget-card")).toContainText("of $10.00 cap");
 
-    // Lowering within [$1, $10] persists cleanly to the top-bar meter.
+    // Lowering within [$1, $10] persists cleanly.
     await budgetInput.fill("5");
     await saveBtn.click();
     await expect(drawer).toContainText("Budget and concurrency limits saved.");
-    await expect(topMeter).toContainText("/ $5.00");
+    await expect(drawer.getByTestId("usage-budget-card")).toContainText("of $5.00 cap");
 
     await drawer.getByRole("button", { name: "Close usage and limits" }).click();
     await expect(drawer).toBeHidden();
