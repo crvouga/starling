@@ -25,6 +25,9 @@
  *      dev credentials cannot grant repo access). If it has none, opens GitHub's prefilled "New OAuth App"
  *      page and saves the Client ID / secret you paste into Clerk (`clerk config patch --instance dev`).
  *
+ * Starting Localhost takes its port: whatever still listens there (nearly always an earlier Localhost,
+ * often from another checkout) is named and stopped first, together with its frontend watcher.
+ *
  * Flags: --port <n> (default 8787), --fresh (wipe local state first).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -32,9 +35,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { createInterface } from "node:readline";
-import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { freePort } from "./lib/ports.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 process.chdir(ROOT);
@@ -83,14 +86,6 @@ function parseDotenv(path: string): Record<string, string> {
     out[key] = value;
   }
   return out;
-}
-
-function portFree(p: number): Promise<boolean> {
-  const s = createServer();
-  return new Promise((r) => {
-    s.once("error", () => r(false));
-    s.listen(p, "127.0.0.1", () => s.close(() => r(true)));
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -489,8 +484,12 @@ function writeConfig(userVars: Record<string, string>): string {
 async function main(): Promise<void> {
   const userVars = await setup();
   for (const p of [port, inspectorPort]) {
-    if (!(await portFree(p))) {
-      fail([`Port ${p} is already in use.`, `Stop whatever holds it (ss -ltnp | grep :${p}) or pass --port <n>.`]);
+    // Localhost takes its port: whatever still holds it (nearly always an earlier Localhost) is stopped.
+    if (!(await freePort(p, step))) {
+      fail([
+        `Port ${p} is in use and could not be freed.`,
+        `Stop whatever holds it (ss -ltnp | grep :${p}) or pass --port <n>.`,
+      ]);
     }
   }
   if (fresh) rmSync(resolve(STATE_DIR, "state"), { recursive: true, force: true });

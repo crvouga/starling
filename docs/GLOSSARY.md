@@ -16,7 +16,7 @@ Starling has exactly three primary panes (displayed as resizable side-by-side co
 | --- | --- | --- |
 | **Pane 1 (Left)** | **Threads** | Minimal, flat, four-section list of all user threads (`Attention` on top with its count; `Working`, `Snoozed`, `Settled` collapsed at the bottom; all neutral) plus the New Thread action (`⌘N`, or `⌘⇧O` in a browser tab). Account, usage, settings and theme are icon buttons in the pane's bottom-left corner — there is no top bar and no status bar. Search and workspace actions live in the `⌘K` Command Palette (`is:thread`, `is:attention`, etc.). The whole list is keyboard-navigable (`↑↓`/`J K`, `Enter`, `E`, `S`, `M`) with a right-click context menu per thread. |
 | **Pane 2 (Center)** | **Thread** | One chronological conversation: messages, agent steps (collapsed into a quiet one-line group), sub-agent spawns and results, approval cards, A2UI surfaces, and errors — each where it happened, dismissible inline, never pinned to the top. Then a minimal `@`-mention composer (`@repo:`, `@pr:`, `@issue:`, `@file:`, `@emulator:`, `@url:` plus execution directives `@model:` and `@effort:`) with `Send`, `Steer`, `Queue`, and `Stop`. |
-| **Pane 3 (Right, toggleable)** | **Resources** | Compact list of every stateful **Resource** associated with the active thread in two sections: **Attention** (anything live — a running sandbox, an open PR or issue, a preview, a cloned repo) and **Settled** (only terminal resources: merged, closed, a passed check, a published release). Live state badges and contextual actions. **Zero integrated viewers**: clicking any resource opens its native destination directly in a new browser tab. |
+| **Pane 3 (Right, toggleable)** | **Resources** | Compact list of every stateful **Resource** associated with the active thread in two sections: **Attention** (anything live — a running sandbox, an open PR or issue, a preview, a cloned repo) and **Settled** (only terminal resources: merged, closed, a passed check, a published release). Live state badges and each resource's **Quick Actions**. Clicking a resource opens it in the **Resource Viewer**; the pane's header shows or hides the viewer (`⌘J`). |
 
 ### Keyboard-First Navigation
 
@@ -24,7 +24,28 @@ The entire IDE is operable from the keyboard (see the **Keyboard-First IDE** sec
 
 ### URL Resource Model (One Resource Viewer, No Bespoke Viewers)
 
-Every **Resource** is a URL: its canonical destination. Starling does not build bespoke code editors or PR diff viewers. Clicking a resource opens that URL in the **Resource Viewer**, a sandboxed `<iframe>` pane beside the conversation (`src/web/components/ResourceViewer.tsx`). `⌘`/`Ctrl`/`Shift`/middle-click, or **Open in new tab**, opens it in a separate browser tab instead. Pages that refuse to be framed (`X-Frame-Options`, CSP `frame-ancestors`, checked server-side by `GET /api/frame-check`, plus hosts known to refuse such as `github.com`) open in a new tab directly, or show an "Open in new tab" button in the viewer. Destinations:
+Every **Resource** is a URL: its canonical destination. Starling does not build bespoke code editors or PR diff viewers. Clicking a resource opens that URL in the **Resource Viewer** (`src/web/components/ResourceViewer.tsx`), a browser for the thread's resources beside the conversation: tabs, and each tab a sandboxed `<iframe>`.
+
+The viewer works like a browser, so there is nothing to learn (`src/domain/viewer-tabs.ts` is the whole model):
+
+- **Tabs.** A click loads the resource in the active tab; `⌘`/`Ctrl`-click or middle-click opens it in a background tab; with `Shift`, or **Open in new tab**, in a new tab in front. A resource that a tab already shows is never opened twice: that tab comes forward. Tabs belong to the thread, come back after a reload, and stay when the viewer is hidden (`⌘J`). Closing the last tab closes the viewer.
+- **History.** Each tab has Back, Forward and Reload (`⌘[`, `⌘]`, `⌘R`).
+- **Resources index.** A new tab (`⌘T`) is the index of every resource of the thread, with search; `Enter` goes to the best match.
+- **Keys.** `⌘T` new tab, `⌘W` close tab, `⌘⇧T` reopen closed tab, `⌘⇧]` / `⌘⇧[` (or `Ctrl+Tab`) next and previous tab, `⌘1`…`⌘9` a tab by position. A browser keeps `⌘T`, `⌘W` and `⌘⇧T` for its own tabs and never hands them to a page, so in a browser tab the same actions are on `⌥T`, `⌥W`, `⌥⇧T`. Keys pressed while a framed page has the focus go to that page.
+- **Pages that refuse to be framed** (`X-Frame-Options`, CSP `frame-ancestors`, checked server-side by `GET /api/frame-check`, plus hosts known to refuse such as `github.com`) show the resource itself in the tab: its name, its state and its **Quick Actions**, one of which opens the real page in a browser tab.
+
+**Quick Actions** are what you can do to a resource without leaving the thread (`resourceQuickActions` in `src/domain/resource-actions.ts`; one list feeds the resource's page in the viewer, its context menu with a hotkey per action, and the Command Palette). They add no concept: an action either opens the resource's page in a browser tab (**View**) or sends an instruction into the thread, where the work happens. Actions ending in `…` put the instruction in the composer for you to finish.
+
+| Resource | Quick Actions |
+| --- | --- |
+| **Pull Request** (open) | Merge, Resolve, Babysit, Stack PR…, View on GitHub |
+| **Repository** | New PR, New issue…, View on GitHub |
+| **Branch** | New PR, View on GitHub |
+| **Issue** (open) | Fix, Close issue, View on GitHub |
+| **Sandbox** (running) | Checkpoint & sleep |
+| Any resource | Copy link, mark required or informational, Remove from thread |
+
+Destinations:
 
 - **GitHub resources** (`Repository`, `Branch`, `Pull Request`, `Issue`, `Deployment`) open directly on `github.com`.
 - **Previews** open on their isolated subdomain origin (`<sandboxId>-<port>.preview.starling.codes`) with a short-lived signed preview ticket.
@@ -43,7 +64,7 @@ Typed `@` prefixes in the composer fall into two distinct categories ([`src/doma
 ## Core Concepts
 
 - **Thread**: The top-level durable unit of work. Its relational record (title, hierarchy, status, snooze rule, resource associations) lives in the user's authoritative `User` Durable Object; its conversation (messages, timeline/tool calls, runs, approvals, queued commands) lives in its own `Thread` Durable Object. Both are replicated on demand into the browser's single local SQLite WASM replica, each with an independent revision.
-- **Resource**: Any stateful external or runtime entity relevant to a thread's work (e.g., a GitHub Repository, Pull Request, Preview, Emulator fleet, Sandbox, File, or URL). Identified by a canonical ID (`canonicalResourceId`) and opened in a browser tab via `resolveResourceDestinationUrl`.
+- **Resource**: Any stateful external or runtime entity relevant to a thread's work (e.g., a GitHub Repository, Pull Request, Preview, Emulator fleet, Sandbox, File, or URL). Identified by a canonical ID (`canonicalResourceId`), opened in the Resource Viewer at the URL from `resolveResourceDestinationUrl`, and acted on through its **Quick Actions**.
 - **Association**: The typed link (`ResourceAssociation`) connecting a **Thread** and a **Resource**. Tracks current state, resolution (`unresolved`, `in_progress`, `resolved`, `failed`, `unknown`, `stale`), role (`blocking` vs `informational`), source (`user`, `agent_tool`, `webhook`, `system`), monotonic `version`, and webhook `lastDeliveryId`.
 - **Agent**: Starling's built-in coding assistant powered exclusively by **Cloudflare Workers AI** (default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`). Runs in the privileged `Thread` Durable Object—never inside untrusted sandboxes and never in the `User` Durable Object—and invokes Zod-validated, tenant-authorized tools across execution, threads, resources, GitHub, and emulators.
 - **Message**: A human, assistant, or system entry in a thread's conversation timeline (`ThreadMessage`), optionally carrying attachments and inline resource links. Submissions are idempotent via `mutationId` / `commandId`.
@@ -70,7 +91,7 @@ Resources associated with a thread fall into the following canonical categories:
 - **Emulator**: An emulated dependency fleet (`mockingbird_fleet`) exposing stable URLs for services such as Postgres, Redis, AWS S3/SQS/STS, Stripe, or Resend, with reset, virtual clock, fault injection, and archive export/import controls.
 - **File**: A workspace file or captured build/test artifact (`artifact`), addressable on a standalone browser-tab route.
 - **URL**: An external web reference (`url`) attached directly via `@url:https://...` or linked from an external resource.
-- **Preview**: A live HTTP (and WebSocket) preview of an application port running inside a **Sandbox** (`preview`), served on an isolated origin (`<sandboxId>-<port>.preview.starling.codes`) that names the logical sandbox, so the URL stays the same when the sandbox moves between machines. Opened in a separate browser tab with a short-lived signed preview ticket.
+- **Preview**: A live HTTP (and WebSocket) preview of an application port running inside a **Sandbox** (`preview`), served on an isolated origin (`<sandboxId>-<port>.preview.starling.codes`) that names the logical sandbox, so the URL stays the same when the sandbox moves between machines. Opened in the Resource Viewer (or a browser tab) with a short-lived signed preview ticket.
 
 ---
 
@@ -92,7 +113,7 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 - **Color is reserved for what needs the user.** Everything is neutral — including every sidebar section — except approvals (warning) and genuine failures (danger).
 - **No persona.** The agent has no name, avatar, or byline in the conversation; its text is the message.
 - **Icons over words.** One semantic glyph per concept (`src/web/ui/icons.tsx`): Attention `Bell`, Working spinner, Snoozed `AlarmClock`, Settled `CircleCheck`. Words are domain terms only.
-- **Never an ✕ to close.** Panes and drawers close with a chevron pointing the way they slide away (Threads `‹`, Resources and Settings `›`); sheets dismiss with `⌄`.
+- **Never an ✕ to close a pane.** Panes and drawers close with a chevron pointing the way they slide away (Threads `‹`, Resources, the Resource Viewer and Settings `›`); sheets dismiss with `⌄`. The one ✕ is on a viewer tab, where every browser has taught it.
 - **Touch first.** Icon-only buttons are 44px on touch (40px on desktop), body text is 16px on mobile, form controls never drop below 16px, and the viewport cannot zoom.
 
 ---

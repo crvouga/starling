@@ -128,6 +128,7 @@ It checks Node's `fetch`, `curl`, `git ls-remote` and `gh api user` (each trusts
 **Agent**
 
 - Approvals provide gate parity only: the same mutating tools are gated as before; prompt-injection containment is a mitigation, not a guarantee.
+- The agent can merge a pull request (`github_pr_merge`, behind the **Merge** and **Babysit** quick actions). It merges only what GitHub allows: branch protection, required checks and required reviews are never bypassed, and a refused merge comes back to the agent as a refusal with GitHub's reason. Tool definitions mark it `requiresApproval`, but the runtime does not read that flag for any tool yet, so no approval card precedes the merge: a repository without branch protection has no gate between the agent and its default branch.
 - A long agent run is a floating promise guarded by a 60-second watchdog alarm; an evicted Thread DO fails the orphaned run on recovery.
 
 **Deployment**
