@@ -35,7 +35,8 @@ export const WORKERS_AI_DEFAULT_MODEL_SPEC: WorkersAiModelSpec = {
 
 /**
  * Documented comparison of Workers AI coding candidates verified in `@cloudflare/workers-types`.
- * Starling uses a single default model (no multi-model router or fallback chains).
+ * Starling picks one model per thread; FALLBACK models below are only used when that model is out of
+ * capacity (see `workersAiModelChain`).
  */
 export const WORKERS_AI_EVALUATED_CANDIDATES: readonly WorkersAiModelSpec[] = [
   WORKERS_AI_DEFAULT_MODEL_SPEC,
@@ -88,6 +89,22 @@ export const WORKERS_AI_EVALUATED_CANDIDATES: readonly WorkersAiModelSpec[] = [
     notes: "Ultra-low cost MoE model, smaller context window for complex multi-file coding.",
   },
 ];
+
+/**
+ * Models a run switches to, in order, when its model keeps failing with a capacity error
+ * ("3040: Capacity temporarily exceeded"). All support tool calling and streaming, hold a compacted
+ * conversation (compaction starts at 24K tokens), and cost no more per token than the default model,
+ * so falling back never makes a run pricier than its budget reservation.
+ */
+export const WORKERS_AI_FALLBACK_MODELS: readonly string[] = [
+  "@cf/openai/gpt-oss-120b",
+  "@cf/qwen/qwen3-30b-a3b-fp8",
+];
+
+/** The model to use first, then the fallbacks (without repeating the chosen model). */
+export function workersAiModelChain(model: string): readonly string[] {
+  return [model, ...WORKERS_AI_FALLBACK_MODELS.filter((m) => m !== model)];
+}
 
 /** Resolves published pricing and context capabilities for a Workers AI model id, defaulting to the primary spec. */
 export function resolveWorkersAiModelSpec(modelId?: string | null): WorkersAiModelSpec {

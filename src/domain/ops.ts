@@ -51,6 +51,18 @@ export const ThreadToUserOpSchema = z.discriminatedUnion("kind", [
     cachedInputTokens: z.number().int().min(0),
     outputTokens: z.number().int().min(0),
     model: z.string().optional(),
+    /** Token usage split by the model that served it, when a run fell back to another model. */
+    usageByModel: z
+      .array(
+        z.object({
+          model: z.string(),
+          inputTokens: z.number().int().min(0),
+          cachedInputTokens: z.number().int().min(0),
+          outputTokens: z.number().int().min(0),
+        }),
+      )
+      .max(8)
+      .optional(),
     stepsExecuted: z.number().int().min(0).optional(),
     doRequests: z.number().int().min(0).optional(),
     doDurationGbSec: z.number().min(0).optional(),

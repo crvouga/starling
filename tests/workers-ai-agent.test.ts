@@ -695,6 +695,7 @@ describe("Workers AI transient errors (capacity 3040, rate limits)", () => {
     toolRegistry: new AgentToolRegistry({}),
     toolContext: makeToolContext(),
     checkQuota: () => ({ allowed: true }) as const,
+    fallbackModels: [] as string[],
   });
 
   it("recognises capacity, rate-limit and gateway errors but not other failures", () => {
@@ -728,6 +729,90 @@ describe("Workers AI transient errors (capacity 3040, rate limits)", () => {
     expect(retries[0]!.summary).toContain("attempt 2 of 4");
   });
 
+  it("falls back to the next model when the model stays at capacity, and stays on it for the turn", async () => {
+    const calls: string[] = [];
+    const events: AgentTurnStepEvent[] = [];
+    const usageModels: string[] = [];
+    const registry = new AgentToolRegistry({
+      async fs_read() {
+        return { content: "file" };
+      },
+    });
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      fallbackModels: ["@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8"],
+      toolRegistry: registry,
+      ai: {
+        async run(model) {
+          calls.push(model);
+          if (model === DEFAULT_WORKERS_AI_MODEL) throw new Error(CAPACITY);
+          if (calls.filter((m) => m !== DEFAULT_WORKERS_AI_MODEL).length === 1) {
+            return {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "tc_1",
+                        type: "function",
+                        function: { name: "fs_read", arguments: JSON.stringify({ sandboxId: "sbx_1", path: "a.ts" }) },
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          }
+          return { choices: [{ finish_reason: "stop", message: { content: "Done on fallback." } }] };
+        },
+      },
+      retryDelaysMs: [0],
+      onStepEvent: (e) => events.push(e),
+      onUsageStep: (_usage, model) => {
+        usageModels.push(model);
+      },
+    });
+    expect(result.status).toBe("completed");
+    expect(result.finalText).toBe("Done on fallback.");
+    // Two tries on the busy model, then the fallback serves both steps (no going back mid-turn).
+    expect(calls).toEqual([
+      DEFAULT_WORKERS_AI_MODEL,
+      DEFAULT_WORKERS_AI_MODEL,
+      "@cf/openai/gpt-oss-120b",
+      "@cf/openai/gpt-oss-120b",
+    ]);
+    expect(usageModels).toEqual(["@cf/openai/gpt-oss-120b", "@cf/openai/gpt-oss-120b"]);
+    const retries = events.filter((e) => e.kind === "retrying");
+    expect(retries.some((e) => e.summary.includes("Switching to GPT-OSS 120B"))).toBe(true);
+    expect(retries.at(-1)).toMatchObject({
+      ok: true,
+      summary: "DeepSeek V4.1 Flash was at capacity; continued with GPT-OSS 120B",
+    });
+  });
+
+  it("fails only after every model in the chain stayed busy", async () => {
+    const calls: string[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      fallbackModels: ["@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8"],
+      ai: {
+        async run(model) {
+          calls.push(model);
+          throw new Error(CAPACITY);
+        },
+      },
+      retryDelaysMs: [0],
+    });
+    expect(result.status).toBe("failed");
+    expect(new Set(calls)).toEqual(
+      new Set([DEFAULT_WORKERS_AI_MODEL, "@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8"]),
+    );
+    expect(calls).toHaveLength(6);
+    expect(result.errorMessage).toContain("DeepSeek V4.1 Flash, GPT-OSS 120B, Qwen3 30B A3B FP8");
+  });
+
   it("fails with a clear message once retries run out", async () => {
     let calls = 0;
     const result = await runWorkersAiAgentTurn({
@@ -744,7 +829,7 @@ describe("Workers AI transient errors (capacity 3040, rate limits)", () => {
     expect(result.status).toBe("failed");
     expect(result.errorCode).toBe("WORKERS_AI_ERROR");
     expect(result.errorMessage).toContain("3040");
-    expect(result.errorMessage).toContain("stayed busy after 3 attempts");
+    expect(result.errorMessage).toContain("stayed busy on DeepSeek V4.1 Flash");
   });
 
   it("does not retry non-transient errors or a call that already streamed text", async () => {
