@@ -552,6 +552,33 @@ describe("Workers AI agent tool-calling loop (runWorkersAiAgentTurn)", () => {
     expect(tokenLimited.errorCode).toBe("RUN_TOKEN_BUDGET_EXCEEDED");
     expect(tokenLimited.stepsExecuted).toBe(2);
 
+    // 2b. Prefix-cache hits do not count against the per-run budget (only uncached input + output)
+    const cachedLoopAi: WorkersAiBinding = {
+      async run() {
+        const r = (await endlessToolAi.run("m", { messages: [] })) as Record<string, unknown>;
+        return { ...r, usage: { prompt_tokens: 50_000, completion_tokens: 500, prompt_tokens_details: { cached_tokens: 49_000 } } };
+      },
+    };
+    const cachedRun = await runWorkersAiAgentTurn({
+      ai: cachedLoopAi,
+      threadId: "thr_cached",
+      effort: "medium",
+      history: [{ role: "user", content: "Keep reading" }],
+      toolRegistry: registry,
+      toolContext: makeToolContext(),
+      checkQuota: (stepIndex, runTokensUsed) =>
+        checkInferenceQuota({
+          estimatedMonthlyUsd: 1.0,
+          monthlyBudgetUsd: 25.0,
+          runTokensUsed,
+          maxTotalTokensPerRun: 9_000, // 1.5k billable per step -> 6 steps fit, the 7th is blocked
+          stepIndex,
+          maxStepsPerRun: WORKERS_AI_RUN_LIMITS.maxStepsPerRun,
+        }),
+    });
+    expect(cachedRun.errorCode).toBe("RUN_TOKEN_BUDGET_EXCEEDED");
+    expect(cachedRun.stepsExecuted).toBe(6);
+
     // 3. Monthly USD budget cap blocks before ANY inference call executes
     let callsOnOverBudget = 0;
     const budgetBlocked = await runWorkersAiAgentTurn({
