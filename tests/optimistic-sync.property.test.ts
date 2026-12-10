@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { threadSource, type SyncSource } from "../src/sync/schema.ts";
+import { propertyRuns, propertyTimeout } from "./helpers/property-budget.ts";
 import { dumpSource, makeRig, settle, FakeServer } from "./helpers/sync-rig.ts";
 
 /**
@@ -15,6 +16,11 @@ import { dumpSource, makeRig, settle, FakeServer } from "./helpers/sync-rig.ts";
  */
 
 const THREADS = ["thr_a", "thr_b", "thr_c"] as const;
+
+// One convergence run builds a whole rig and drains ~100 event-loop turns (~110ms on a laptop), so
+// nightly caps it at 1000 runs (~2 min) instead of 5000. The no-download property is ~25ms a run.
+const CONVERGE_RUNS = propertyRuns(40, 1_000);
+const NO_DOWNLOAD_RUNS = propertyRuns(20);
 
 type Cmd =
   | { t: "create"; thread: number }
@@ -152,9 +158,9 @@ describe("optimistic sync (property-based)", () => {
         }
         rig.coordinator.stop();
       }),
-      { numRuns: Number(process.env["FAST_CHECK_NUM_RUNS"]) || 40 },
+      { numRuns: CONVERGE_RUNS },
     );
-  }, 180_000);
+  }, propertyTimeout(CONVERGE_RUNS, 600));
 
   // Found by the property above: a thread opened while offline is filled in by the socket's pull after
   // reconnect, but `getStatus().threads[id]` keeps `{ synced: false, error: "offline" }` (and an empty
@@ -182,7 +188,7 @@ describe("optimistic sync (property-based)", () => {
         expect(rig.engine.getPendingMutations()).toEqual([]);
         rig.coordinator.stop();
       }),
-      { numRuns: Number(process.env["FAST_CHECK_NUM_RUNS"]) || 20 },
+      { numRuns: NO_DOWNLOAD_RUNS },
     );
-  }, 120_000);
+  }, propertyTimeout(NO_DOWNLOAD_RUNS, 150));
 });

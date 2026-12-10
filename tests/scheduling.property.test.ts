@@ -3,11 +3,14 @@ import { describe, expect, it } from "vitest";
 import type { ComputePreference } from "../src/domain/compute.ts";
 import type { LeaseGrant } from "../src/domain/ops.ts";
 import { World } from "../src/local/world.ts";
+import { propertyRuns, propertyTimeout } from "./helpers/property-budget.ts";
 
 const USER = "user_prop";
 const THREADS = ["t0", "t1", "t2", "t3"] as const;
 const MACHINES = ["m1", "m2"] as const;
 const PREFS: ComputePreference[] = ["automatic", "cloud_only", "own_machines_only"];
+// ~7ms a run on a laptop: the full nightly 5000 runs fit in about a minute.
+const SCHEDULING_RUNS = propertyRuns(60);
 
 type Cmd =
   | { t: "acquire"; thread: number }
@@ -147,7 +150,7 @@ describe("scheduling invariants (property-based)", () => {
           await world.dispose();
         }
       }),
-      { numRuns: Number(process.env["FAST_CHECK_NUM_RUNS"]) || 60 },
+      { numRuns: SCHEDULING_RUNS },
     );
-  }, 120_000);
+  }, propertyTimeout(SCHEDULING_RUNS, 50));
 });
