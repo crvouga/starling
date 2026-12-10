@@ -80,8 +80,10 @@ test.describe("Conversation flow (desktop)", () => {
 
     const group = main.getByRole("button", { name: "1 step" });
     await expect(group).toHaveAttribute("aria-expanded", "false");
-    await expect(main.getByText("Exec command")).toHaveCount(0);
+    // The collapsed group (HeroUI Pro ChatToolGroup) keeps its steps in the DOM, hidden.
+    await expect(main.getByText("Exec command")).toBeHidden();
     await group.click();
+    await expect(group).toHaveAttribute("aria-expanded", "true");
     await expect(main.getByText("Exec command")).toBeVisible();
     await expect(main.getByText("Starling", { exact: true })).toHaveCount(0);
   });

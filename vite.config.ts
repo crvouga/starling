@@ -1,21 +1,28 @@
-import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-const require = createRequire(import.meta.url);
-
-function detectHeroUIPro(): boolean {
+/**
+ * The chat UI is built on HeroUI Pro's AI components, so the licensed package is required.
+ * Without a license token, `npm install` leaves only a stub (no `dist/components`): fail with the fix
+ * instead of an opaque "module not found" deep in the build.
+ */
+function assertHeroUIProInstalled(): void {
   try {
-    require.resolve("@heroui-pro/react/chat-conversation");
-    return true;
+    import.meta.resolve("@heroui-pro/react/chat-conversation");
   } catch {
-    return false;
+    throw new Error(
+      [
+        "@heroui-pro/react is not installed (licensed package missing).",
+        "Put the HeroUI Pro token in ~/.config/starling/heroui-auth-token (or export HEROUI_AUTH_TOKEN),",
+        "then run: HEROUI_AUTH_TOKEN=$(cat ~/.config/starling/heroui-auth-token) npx heroui-pro install react",
+      ].join("\n"),
+    );
   }
 }
 
-const hasHeroUIPro = detectHeroUIPro();
+assertHeroUIProInstalled();
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -26,10 +33,6 @@ export default defineConfig({
       "@integrations": resolve(import.meta.dirname, "src/integrations"),
       "@worker": resolve(import.meta.dirname, "src/worker"),
       "@web": resolve(import.meta.dirname, "src/web"),
-      "#ui-kit": resolve(
-        import.meta.dirname,
-        hasHeroUIPro ? "src/web/ui/pro-kit.tsx" : "src/web/ui/oss-kit.tsx",
-      ),
     },
   },
   optimizeDeps: {
@@ -37,9 +40,6 @@ export default defineConfig({
   },
   worker: {
     format: "es",
-  },
-  define: {
-    __HEROUI_PRO_ENABLED__: JSON.stringify(hasHeroUIPro),
   },
   server: {
     host: "127.0.0.1",
