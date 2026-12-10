@@ -25,9 +25,9 @@
  * Flags: --port <n> (default 8787), --fresh (wipe local state first).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createInterface } from "node:readline";
 import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -126,6 +126,52 @@ async function ensureDocker(): Promise<void> {
   }
 }
 
+/**
+ * Runs a CLI's browser OAuth login (`wrangler login`, `clerk auth login`). Those CLIs listen on
+ * `localhost:<port>` on THIS machine for the redirect. When the browser runs elsewhere (a remote dev box,
+ * T3 Code, SSH), the redirect lands on the browser's own localhost and fails. So while the login runs we
+ * read the terminal: paste the `http://localhost:<port>/...` address the browser ended up on and we
+ * deliver it to the CLI here.
+ */
+async function browserLogin(label: string, cmd: string, args: string[]): Promise<void> {
+  step(`Logging in to ${label} — approve it in your browser.`);
+  console.log(
+    "    Browser on another machine (remote dev box, T3 Code, SSH)? After approving, copy the address the\n" +
+      "    browser lands on (http://localhost:…, it will fail to load) and paste it here, then press Enter.\n",
+  );
+  const child = spawn(cmd, args, {
+    stdio: ["ignore", "inherit", "inherit"],
+    env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+  });
+  const rl = createInterface({ input: process.stdin });
+  rl.on("line", (raw) => {
+    const text = raw.trim();
+    if (!text) return;
+    let url: URL;
+    try {
+      url = new URL(text);
+    } catch {
+      console.log("    That is not a URL. Paste the full http://localhost:… address from the browser.");
+      return;
+    }
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || !url.port) {
+      console.log("    Expected an http://localhost:<port>/… address (the page the login redirected to).");
+      return;
+    }
+    const local = `http://127.0.0.1:${url.port}${url.pathname}${url.search}`;
+    fetch(local, { redirect: "manual" })
+      .then((res) => console.log(`    Delivered the login callback here (HTTP ${res.status}).`))
+      .catch((err: unknown) =>
+        console.log(
+          `    Could not deliver it: ${err instanceof Error ? err.message : String(err)}. ` +
+            "Is the login still waiting? Paste the newest address.",
+        ),
+      );
+  });
+  await new Promise<void>((done) => child.once("exit", () => done()));
+  rl.close();
+}
+
 function wranglerLoggedIn(): boolean {
   const who = spawnSync(WRANGLER, ["whoami"], {
     encoding: "utf8",
@@ -134,21 +180,24 @@ function wranglerLoggedIn(): boolean {
   return who.status === 0 && !/not authenticated/i.test(`${who.stdout}\n${who.stderr}`);
 }
 
-function ensureCloudflare(): void {
+async function ensureCloudflare(): Promise<void> {
   if (wranglerLoggedIn()) return;
   if (!interactive) {
     fail(["Not logged in to Cloudflare (Workers AI runs on your account).", "Run: npx wrangler login"]);
   }
-  step("Logging in to Cloudflare (Workers AI runs on your account) — finish in your browser…");
-  spawnSync(WRANGLER, ["login"], { stdio: "inherit", env: { ...process.env, WRANGLER_SEND_METRICS: "false" } });
+  await browserLogin("Cloudflare (Workers AI runs on your account)", WRANGLER, ["login"]);
   if (!wranglerLoggedIn()) fail(["Cloudflare login did not complete.", "Run: npx wrangler login"]);
 }
 
 /** The Clerk CLI: a global `clerk` if installed, otherwise the latest via npx. */
-function clerk(args: string[], opts: { inherit?: boolean } = {}) {
+function clerkCommand(): [string, string[]] {
   const global = spawnSync("clerk", ["--version"], { stdio: "ignore" }).status === 0;
-  const [cmd, base] = global ? ["clerk", [] as string[]] : ["npx", ["-y", "clerk@latest"]];
-  return spawnSync(cmd, [...base, ...args], opts.inherit ? { stdio: "inherit" } : { encoding: "utf8" });
+  return global ? ["clerk", []] : ["npx", ["-y", "clerk@latest"]];
+}
+
+function clerk(args: string[]) {
+  const [cmd, base] = clerkCommand();
+  return spawnSync(cmd, [...base, ...args], { encoding: "utf8" });
 }
 
 function pullClerkDevKeys(): { pk?: string; sk?: string; authRequired: boolean } {
@@ -178,14 +227,14 @@ function writeDevVars(updates: Record<string, string>): void {
   writeFileSync(DEV_VARS, `${lines.join("\n")}\n`, { mode: 0o600 });
 }
 
-function ensureClerkKeys(): Record<string, string> {
+async function ensureClerkKeys(): Promise<Record<string, string>> {
   let vars = { ...parseDotenv(DEV_VARS), ...pickEnv(["CLERK_PUBLISHABLE_KEY", "CLERK_SECRET_KEY", "CLERK_JWT_KEY"]) };
   if (!vars.CLERK_PUBLISHABLE_KEY?.trim() || !vars.CLERK_SECRET_KEY?.trim()) {
     step("Fetching Clerk development keys…");
     let pulled = pullClerkDevKeys();
     if ((!pulled.pk || !pulled.sk) && pulled.authRequired && interactive) {
-      step("Logging in to Clerk — finish in your browser…");
-      clerk(["auth", "login"], { inherit: true });
+      const [cmd, base] = clerkCommand();
+      await browserLogin("Clerk", cmd, [...base, "auth", "login"]);
       pulled = pullClerkDevKeys();
     }
     if (!pulled.pk || !pulled.sk) {
@@ -217,8 +266,8 @@ async function setup(): Promise<Record<string, string>> {
   console.log("\n  Starling Localhost — setup");
   ensureDependencies();
   await ensureDocker();
-  ensureCloudflare();
-  const vars = ensureClerkKeys();
+  await ensureCloudflare();
+  const vars = await ensureClerkKeys();
   step("Docker, Cloudflare and Clerk are ready.");
   return vars;
 }
