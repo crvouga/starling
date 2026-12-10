@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AuthenticateWithRedirectCallback,
   ClerkProvider,
@@ -106,6 +106,12 @@ const RIGHT_MAX_WIDTH = 440;
 const RIGHT_STORAGE_KEY = "starling:right-sidebar-width";
 const RIGHT_OPEN_STORAGE_KEY = "starling:right-sidebar-open";
 
+/** The resource viewer starts as an even split with the thread; dragging gives it a fixed width. */
+const VIEWER_MIN_WIDTH = 320;
+/** The conversation never gets narrower than this while the viewer is open. */
+const THREAD_MIN_WIDTH = 360;
+const VIEWER_STORAGE_KEY = "starling:viewer-width";
+
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
 }
@@ -183,7 +189,11 @@ interface ResizeHandleProps {
   readonly onReset: () => void;
 }
 
+/** Two presses this close together reset the width (see onPointerDown). */
+const DOUBLE_PRESS_MS = 400;
+
 function ResizeHandle(props: ResizeHandleProps) {
+  const lastPressRef = useRef(0);
   return (
     <div
       role="separator"
@@ -196,9 +206,17 @@ function ResizeHandle(props: ResizeHandleProps) {
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.preventDefault();
+        // A press starts a drag, which covers the page with an overlay, so the browser's dblclick
+        // never reaches the handle: detect the double press here instead.
+        const now = e.timeStamp;
+        if (now - lastPressRef.current < DOUBLE_PRESS_MS) {
+          lastPressRef.current = 0;
+          props.onReset();
+          return;
+        }
+        lastPressRef.current = now;
         props.onPointerStart(e.clientX);
       }}
-      onDoubleClick={props.onReset}
       onKeyDown={(e) => {
         const step = 16;
         if (e.key === "ArrowLeft") {
@@ -699,9 +717,28 @@ function WorkspaceShell(props: WorkspaceProps) {
   );
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
   const [mobileResourcesOpen, setMobileResourcesOpen] = useState(false);
-  const [activeDrag, setActiveDrag] = useState<"left" | "right" | null>(null);
+  const [activeDrag, setActiveDrag] = useState<"left" | "right" | "viewer" | null>(null);
+  // null = split the space between the sidebars evenly with the thread.
+  const [viewerWidth, setViewerWidth] = useState<number | null>(() => {
+    try {
+      const parsed = Number(localStorage.getItem(VIEWER_STORAGE_KEY));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
+  const workspaceRowRef = useRef<HTMLDivElement>(null);
+  const [workspaceRowWidth, setWorkspaceRowWidth] = useState(0);
+  useLayoutEffect(() => {
+    const row = workspaceRowRef.current;
+    if (!row) return;
+    setWorkspaceRowWidth(row.clientWidth);
+    const observer = new ResizeObserver(() => setWorkspaceRowWidth(row.clientWidth));
+    observer.observe(row);
+    return () => observer.disconnect();
+  });
   const dragOriginRef = useRef<{
-    side: "left" | "right";
+    side: "left" | "right" | "viewer";
     startX: number;
     startWidth: number;
   } | null>(null);
@@ -883,6 +920,9 @@ function WorkspaceShell(props: WorkspaceProps) {
       const deltaX = e.clientX - origin.startX;
       if (origin.side === "left") {
         setLeftWidth(clamp(origin.startWidth + deltaX, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH));
+      } else if (origin.side === "viewer") {
+        // The handle sits on the viewer's left edge: dragging left widens it.
+        setViewerWidth(Math.max(VIEWER_MIN_WIDTH, Math.round(origin.startWidth - deltaX)));
       } else {
         setRightWidth(clamp(origin.startWidth - deltaX, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH));
       }
@@ -905,11 +945,28 @@ function WorkspaceShell(props: WorkspaceProps) {
     };
   }, [activeDrag]);
 
-  const startResize = (side: "left" | "right", clientX: number) => {
+  // Space between the open sidebars, shared by the thread and the viewer.
+  // Each resize handle is 6px wide with -2px margins on both sides, so it takes 2px of the row.
+  const centerWidth =
+    workspaceRowWidth -
+    (isDesktopSidebars && leftSidebarOpen ? leftWidth + 2 : 0) -
+    (isDesktopSidebars && rightSidebarOpen ? rightWidth + 2 : 0) -
+    (isDesktopSidebars && activeViewer ? 2 : 0);
+  const viewerMaxWidth = Math.max(VIEWER_MIN_WIDTH, centerWidth - THREAD_MIN_WIDTH);
+  const shownViewerWidth = clamp(viewerWidth ?? centerWidth / 2, VIEWER_MIN_WIDTH, viewerMaxWidth);
+
+  useEffect(() => {
+    try {
+      if (viewerWidth === null) localStorage.removeItem(VIEWER_STORAGE_KEY);
+      else localStorage.setItem(VIEWER_STORAGE_KEY, String(viewerWidth));
+    } catch {}
+  }, [viewerWidth]);
+
+  const startResize = (side: "left" | "right" | "viewer", clientX: number) => {
     dragOriginRef.current = {
       side,
       startX: clientX,
-      startWidth: side === "left" ? leftWidth : rightWidth,
+      startWidth: side === "left" ? leftWidth : side === "right" ? rightWidth : shownViewerWidth,
     };
     setActiveDrag(side);
   };
@@ -1464,7 +1521,7 @@ function WorkspaceShell(props: WorkspaceProps) {
         )}
 
         {/* Main 3-Pane IDE Surface: Threads | Thread | Resources */}
-        <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
+        <div ref={workspaceRowRef} className="relative flex min-h-0 flex-1 w-full overflow-hidden">
           {activeDrag !== null && (
             <div aria-hidden="true" className="fixed inset-0 z-50 cursor-col-resize select-none" />
           )}
@@ -1611,12 +1668,30 @@ function WorkspaceShell(props: WorkspaceProps) {
           />
 
           {/* Resource viewer: beside the conversation on desktop, full screen on mobile */}
+          {activeViewer && isDesktopSidebars && (
+            <ResizeHandle
+              label="Resize resource viewer"
+              side="right"
+              value={shownViewerWidth}
+              min={VIEWER_MIN_WIDTH}
+              max={viewerMaxWidth}
+              dragging={activeDrag === "viewer"}
+              onPointerStart={(clientX) => startResize("viewer", clientX)}
+              onAdjust={(delta) => setViewerWidth(clamp(shownViewerWidth + delta, VIEWER_MIN_WIDTH, viewerMaxWidth))}
+              onReset={() => setViewerWidth(null)}
+            />
+          )}
           {activeViewer && (
             <ResourceViewer
               key={`${activeViewer.threadId}:${activeViewer.resource.id}`}
               state={activeViewer}
+              style={isDesktopSidebars && workspaceRowWidth > 0 ? { width: `${shownViewerWidth}px` } : undefined}
               className={
-                isDesktopSidebars ? "flex-1 border-l border-border/60" : "fixed inset-0 z-40"
+                isDesktopSidebars
+                  ? workspaceRowWidth > 0
+                    ? "shrink-0"
+                    : "flex-1"
+                  : "fixed inset-0 z-40"
               }
               onClose={() => {
                 closeViewer(activeViewer.threadId);

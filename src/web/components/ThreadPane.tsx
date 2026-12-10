@@ -163,10 +163,10 @@ export function ThreadPane(props: ThreadPaneProps) {
         detail: "Default Workers AI model (1M ctx)",
       },
       {
-        token: "@model:glm-5.3-flash",
+        token: "@model:kimi-k2.7-code",
         kind: "model",
-        label: "@model:glm-5.3-flash",
-        detail: "Workers AI GLM-5.3 Flash",
+        label: "@model:kimi-k2.7-code",
+        detail: "Workers AI Kimi K2.7 Code",
       },
       { token: "@effort:low", kind: "effort", label: "@effort:low", detail: "Fast reasoning" },
       { token: "@effort:medium", kind: "effort", label: "@effort:medium", detail: "Balanced reasoning" },

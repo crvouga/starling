@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { Button, Spinner } from "@heroui/react";
 import { ExternalLink, RotateCw, X } from "lucide-react";
 import type { ResourceAssociation } from "../../domain/resources.ts";
@@ -24,6 +24,7 @@ export interface ResourceViewerState {
 export function ResourceViewer(props: {
   readonly state: ResourceViewerState;
   readonly className?: string;
+  readonly style?: CSSProperties;
   readonly onClose: () => void;
   readonly onOpenInNewTab: () => void;
 }) {
@@ -46,6 +47,7 @@ export function ResourceViewer(props: {
           props.onClose();
         }
       }}
+      style={props.style}
       className={`flex h-full min-w-0 flex-col bg-background ${props.className ?? ""}`}
     >
       <header className="flex h-14 shrink-0 items-center gap-1 border-b border-border/60 pr-1 pl-3 md:h-12">

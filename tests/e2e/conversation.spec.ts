@@ -38,6 +38,26 @@ test.describe("Conversation flow (desktop)", () => {
     await expect(page.locator("iframe")).toHaveAttribute("sandbox", /allow-same-origin/);
     await expect(main).toBeVisible();
 
+    // Resizable like the sidebars: drag or arrow keys; double-click returns to an even split.
+    const handle = page.getByRole("separator", { name: "Resize resource viewer" });
+    const before = (await viewer.boundingBox())!.width;
+    const box = (await handle.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(box.x - 120, box.y + 200, { steps: 6 });
+    await page.mouse.up();
+    // Grows until the conversation reaches its minimum width (360px).
+    await expect.poll(async () => (await viewer.boundingBox())!.width).toBeGreaterThan(before + 40);
+    expect((await main.boundingBox())!.width).toBeGreaterThanOrEqual(356);
+    await handle.focus();
+    await page.keyboard.press("ArrowRight");
+    await handle.press("ArrowRight");
+    await expect.poll(async () => (await handle.getAttribute("aria-valuenow")) !== null).toBe(true);
+    const narrowed = Number(await handle.getAttribute("aria-valuenow"));
+    expect(narrowed).toBeLessThan((await viewer.boundingBox())!.width + 40);
+    await handle.dblclick();
+    await expect.poll(async () => Math.abs((await viewer.boundingBox())!.width - before)).toBeLessThan(4);
+
     // Esc (focus in the viewer chrome) or the close button dismisses it.
     await viewer.getByRole("button", { name: "Close viewer" }).click();
     await expect(viewer).toHaveCount(0);

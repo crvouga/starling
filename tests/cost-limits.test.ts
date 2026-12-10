@@ -331,7 +331,7 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
   it("prices a run that fell back to another model per serving model, keeping the thread's model", async () => {
     world = new World();
     await threads(["thr_fb"]);
-    const fallback = "@cf/zai-org/glm-5.3-flash";
+    const fallback = "@cf/moonshotai/kimi-k2.7-code";
     world.user(USER).applyThreadOp(
       op<"settle_run">({
         kind: "settle_run",
@@ -357,10 +357,8 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
     expect(byModel[fallback]!.estimatedUsd).toBeGreaterThan(byModel[DEFAULT_WORKERS_AI_MODEL]!.estimatedUsd);
     const row = threadRow(world, "thr_fb");
     expect(row.model).toBe(DEFAULT_WORKERS_AI_MODEL);
-    expect(Number(row.estimated_ai_usd)).toBeCloseTo(
-      byModel[fallback]!.estimatedUsd + byModel[DEFAULT_WORKERS_AI_MODEL]!.estimatedUsd,
-      9,
-    );
+    // DeepSeek: 1000 in × $0.30/M + 100 out × $1.20/M; Kimi: 2000 in × $1.50/M + 200 out × $4.50/M.
+    expect(Number(row.estimated_ai_usd)).toBeCloseTo(0.00042 + 0.0039, 9);
   });
 
   it("a Thread DO crash mid-run does not leak its budget reservation", async () => {
@@ -447,7 +445,7 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
     world = new World();
     await threads(["thr_ds", "thr_glm", "thr_own"]);
 
-    const glmModel = "@cf/zai-org/glm-5.3-flash";
+    const glmModel = "@cf/moonshotai/kimi-k2.7-code";
     world.user(USER).applyThreadOp(
       op<"settle_run">({
         kind: "settle_run",

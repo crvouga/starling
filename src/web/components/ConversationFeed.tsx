@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { Button, Spinner } from "@heroui/react";
 import {
   ArrowUp,
@@ -31,6 +31,7 @@ import type {
 import { ApprovalPromptCard, MessageCard } from "#ui-kit";
 import { humanizeToolName, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
 import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer, usePresence } from "../ui/motion.tsx";
+import { formatDurationSeconds } from "../../domain/cost.ts";
 import { MarkdownView } from "./MarkdownView.tsx";
 import { A2uiBlock } from "./A2uiSurface.tsx";
 
@@ -433,6 +434,40 @@ function StepStatusGlyph(props: { readonly status: TimelineItem["status"] }) {
   }
 }
 
+/** A step running longer than this shows its time in amber, so a stuck step stands out. */
+const SLOW_STEP_MS = 60_000;
+
+/** The current time, ticking every second while `active`. */
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+/** How long a step ran (finished) or has been running so far (in progress). */
+function stepElapsedMs(item: TimelineItem, now: number): number {
+  return Math.max(0, (item.status === "running" ? now : item.updatedAtMs) - item.createdAtMs);
+}
+
+/** "12s", "2m 5s" — only once a step has taken at least a second, so instant steps stay quiet. */
+function StepDuration(props: { readonly ms: number; readonly running: boolean; readonly className?: string }) {
+  if (props.ms < 1000) return null;
+  const slow = props.running && props.ms >= SLOW_STEP_MS;
+  return (
+    <span
+      title={props.running ? "Running for" : "Took"}
+      className={`shrink-0 tabular-nums ${slow ? "text-warning" : "text-muted/80"} ${props.className ?? ""}`}
+    >
+      {formatDurationSeconds(props.ms / 1000)}
+    </span>
+  );
+}
+
 /**
  * Agent steps (tool calls, checkpoints, recoveries) collapse into a single quiet line:
  * "6 steps · 1 failed". Sub-agents spawned in the group stay visible underneath.
@@ -450,6 +485,10 @@ function StepsGroup(props: {
     .map((i) => childThreadIdFromStep(i))
     .filter((id): id is string => id !== null);
   const current = running[running.length - 1];
+  const now = useNow(running.length > 0);
+  const groupMs = current
+    ? stepElapsedMs(current, now)
+    : Math.max(...props.items.map((i) => i.updatedAtMs)) - Math.min(...props.items.map((i) => i.createdAtMs));
 
   return (
     <div className="w-full min-w-0">
@@ -467,6 +506,7 @@ function StepsGroup(props: {
             : `${props.items.length} ${props.items.length === 1 ? "step" : "steps"}`}
         </span>
         {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
+        <StepDuration ms={groupMs} running={Boolean(current)} className="ml-auto pr-1" />
       </button>
 
       <Collapse open={open} lazy>
@@ -485,6 +525,7 @@ function StepsGroup(props: {
                 >
                   <StepStatusGlyph status={item.status} />
                   <span className="truncate">{humanizeToolName(item.title)}</span>
+                  <StepDuration ms={stepElapsedMs(item, now)} running={item.status === "running"} className="ml-auto" />
                 </button>
                 <Collapse open={expanded} lazy>
                   <div className="my-1 ml-5 space-y-1">

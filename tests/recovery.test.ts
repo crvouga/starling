@@ -96,6 +96,35 @@ describe("cross-object recovery (no fake atomicity)", () => {
     expect(threadRow(world, "thr_c").agent_error_code).toBe("RUN_INTERRUPTED");
   });
 
+  it("a restart closes the interrupted run's in-progress steps, and older stuck steps, so nothing spins forever", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let started = 0;
+    const ai = createScriptedAi(async () => {
+      started++;
+      await gate;
+      return { text: "late answer" };
+    });
+    world = new World({ ai });
+    await world.mutate(ALICE, "createThread", { threadId: "thr_s" });
+    await world.send(ALICE, "thr_s", "clone it");
+    for (let i = 0; i < 100 && started === 0; i++) await new Promise((r) => setImmediate(r));
+    const runId = String(rows(await world.threadSnapshot(ALICE, "thr_s") as never, "runs").at(-1)!.id);
+    const store = world.threadStore(ALICE, "thr_s");
+    store.upsertTimelineItem({ id: "tool_clone", runId, kind: "tool_call", title: "github_clone", status: "running" });
+    // A step left running by a run that already ended before this fix existed.
+    store.upsertTimelineItem({ id: "tool_old", runId: "run_gone", kind: "tool_call", title: "exec_command", status: "running" });
+
+    await world.restartThread(ALICE, "thr_s");
+    release();
+    await world.settle();
+
+    const timeline = rows(await world.threadSnapshot(ALICE, "thr_s") as never, "timeline_items");
+    for (const id of ["tool_clone", "tool_old"]) {
+      expect(timeline.find((t) => t.id === id)).toMatchObject({ status: "failed", summary: "Interrupted" });
+    }
+  });
+
   it("interrupting a run cancels it and settles reserved spend", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));

@@ -4,6 +4,7 @@ import {
   DEFAULT_WORKERS_AI_MODEL,
   mapReasoningEffortToWorkersAi,
   WORKERS_AI_RUN_LIMITS,
+  workersAiModelChain,
 } from "../src/domain/ai-config.ts";
 import { checkInferenceQuota } from "../src/domain/cost.ts";
 import { AgentToolRegistry, type AgentToolContext } from "../src/integrations/agent/tools.ts";
@@ -788,8 +789,49 @@ describe("Workers AI transient errors (capacity 3040, rate limits)", () => {
     expect(retries.some((e) => e.summary.includes("Switching to GPT-OSS 120B"))).toBe(true);
     expect(retries.at(-1)).toMatchObject({
       ok: true,
-      summary: "DeepSeek V4.1 Flash was at capacity; continued with GPT-OSS 120B",
+      summary: "DeepSeek V4.1 Flash was unavailable; continued with GPT-OSS 120B",
     });
+  });
+
+  it("moves to the next model at once when a model has been retired (5028), without retrying it", async () => {
+    const calls: string[] = [];
+    const events: AgentTurnStepEvent[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      model: "@cf/moonshotai/kimi-k2.7-code",
+      fallbackModels: [DEFAULT_WORKERS_AI_MODEL, "@cf/openai/gpt-oss-120b"],
+      ai: {
+        async run(model) {
+          calls.push(model);
+          if (model === "@cf/moonshotai/kimi-k2.7-code") {
+            throw new Error("5028: @cf/moonshotai/kimi-k2.7-code was deprecated on 2026-11-20.");
+          }
+          return { choices: [{ finish_reason: "stop", message: { content: "Done." } }] };
+        },
+      },
+      retryDelaysMs: [0, 0, 0],
+      onStepEvent: (e) => events.push(e),
+    });
+    expect(result.status).toBe("completed");
+    expect(calls).toEqual(["@cf/moonshotai/kimi-k2.7-code", DEFAULT_WORKERS_AI_MODEL]);
+    expect(events.some((e) => e.kind === "retrying" && e.summary.includes("no longer available"))).toBe(true);
+  });
+
+  it("runs threads that picked a retired model on its replacement", async () => {
+    const calls: string[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      model: "@cf/zai-org/glm-5.3-flash",
+      ai: {
+        async run(model) {
+          calls.push(model);
+          return { choices: [{ finish_reason: "stop", message: { content: "Done." } }] };
+        },
+      },
+    });
+    expect(result.status).toBe("completed");
+    expect(calls).toEqual([DEFAULT_WORKERS_AI_MODEL]);
+    expect(workersAiModelChain("@cf/zai-org/glm-5.3-flash")[0]).toBe(DEFAULT_WORKERS_AI_MODEL);
   });
 
   it("fails only after every model in the chain stayed busy", async () => {

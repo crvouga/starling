@@ -4,6 +4,7 @@ import {
   mapReasoningEffortToWorkersAi,
   resolveWorkersAiModelSpec,
   WORKERS_AI_RUN_LIMITS,
+  currentWorkersAiModel,
   workersAiModelChain,
 } from "../../domain/ai-config.ts";
 import type { QuotaDecision } from "../../domain/cost.ts";
@@ -489,6 +490,14 @@ export const WORKERS_AI_SWITCH_DELAYS_MS: readonly number[] = [1_000, 2_000];
 const TRANSIENT_WORKERS_AI_ERROR =
   /\b3040\b|capacity temporarily exceeded|temporarily unavailable|overloaded|too many requests|\berror (?:429|502|503|504)\b/i;
 
+const UNAVAILABLE_WORKERS_AI_MODEL_ERROR = /\b5028\b|\b5007\b|was deprecated|no such model|model (?:was )?not found/i;
+
+/** The model itself is gone (retired or unknown): don't retry it, move to the next model right away. */
+export function isUnavailableWorkersAiModelError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return UNAVAILABLE_WORKERS_AI_MODEL_ERROR.test(message);
+}
+
 /** Errors worth retrying: Workers AI capacity limits, rate limits and gateway hiccups. */
 export function isTransientWorkersAiError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err);
@@ -564,7 +573,7 @@ export async function runWorkersAiAgentTurn(params: {
 }): Promise<WorkersAiAgentTurnResult> {
   const model = params.model ?? DEFAULT_WORKERS_AI_MODEL;
   const models = params.fallbackModels
-    ? [model, ...params.fallbackModels.filter((m) => m !== model)]
+    ? [currentWorkersAiModel(model), ...params.fallbackModels.filter((m) => m !== currentWorkersAiModel(model))]
     : workersAiModelChain(model);
   // Once a model is at capacity the rest of the turn stays on the fallback that worked.
   let modelIndex = 0;
@@ -859,13 +868,23 @@ async function runModelStepWithFallback(params: {
             summary:
               model === first
                 ? `${modelName(model)} was busy; continued after retrying`
-                : `${modelName(first)} was at capacity; continued with ${modelName(model)}`,
+                : `${modelName(first)} was unavailable; continued with ${modelName(model)}`,
           });
         }
         return { result, modelIndex: index };
       } catch (err) {
         const aborted = params.signal?.aborted || (err instanceof Error && err.name === "AbortError");
-        if (aborted || streamed || !isTransientWorkersAiError(err)) throw err;
+        if (aborted || streamed) throw err;
+        if (isUnavailableWorkersAiModelError(err) && next !== undefined) {
+          retried = true;
+          params.onStepEvent?.({
+            kind: "retrying",
+            callId,
+            summary: `${modelName(model)} is no longer available. Switching to ${modelName(next)}`,
+          });
+          break;
+        }
+        if (!isTransientWorkersAiError(err)) throw err;
         retried = true;
         const delay = delays[attempt - 1];
         if (delay === undefined) {
