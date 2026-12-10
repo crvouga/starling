@@ -1,13 +1,14 @@
 import { Modal } from "@heroui/react";
-import { ACTIONS, ACTION_GROUP_ORDER, LIST_SHORTCUTS } from "./catalog.ts";
+import { ACTIONS, ACTION_GROUP_ORDER, LIST_SHORTCUTS, runsInBrowserTab } from "./catalog.ts";
 import { useKeyboard } from "./keyboard-context.ts";
 import { ShortcutKeycaps } from "./Keycaps.tsx";
-import { formatShortcut } from "./keymap.ts";
+import { formatShortcut, isBrowserUnreachable } from "./keymap.ts";
 
 /** Full keyboard cheat sheet (`?`). Generated from the action catalog so it can never drift. */
 export function ShortcutsSheet() {
   const { sheetOpen, setSheetOpen, platform } = useKeyboard();
   const modifierLabel = platform === "mac" ? "⌘" : "Ctrl";
+  const inBrowserTab = runsInBrowserTab();
 
   return (
     <Modal isOpen={sheetOpen} onOpenChange={setSheetOpen}>
@@ -20,9 +21,8 @@ export function ShortcutsSheet() {
             <div className="flex items-center justify-between gap-3 border-b border-border/80 px-4 py-3">
               <Modal.Heading className="text-sm font-semibold">Keyboard shortcuts</Modal.Heading>
               <span className="text-[11px] text-muted">
-                Single keys work when you are not typing (Esc leaves the composer). Browser shortcuts are
-                never taken over. Hold <b className="font-semibold text-foreground">{modifierLabel}</b> to see
-                them on screen
+                Hold <b className="font-semibold text-foreground">{modifierLabel}</b> to reveal shortcuts on
+                screen. Single keys work when you are not typing
               </span>
             </div>
 
@@ -45,16 +45,19 @@ export function ShortcutsSheet() {
                         >
                           <span className="min-w-0 truncate text-foreground/90">{action.title}</span>
                           <span className="flex shrink-0 items-center gap-1.5">
-                            {action.shortcuts.map((shortcut, index) => (
-                              <span
-                                key={shortcut}
-                                className="inline-flex items-center gap-1.5"
-                                title={formatShortcut(shortcut, platform)}
-                              >
-                                {index > 0 && <span className="text-[10px] text-muted">or</span>}
-                                <ShortcutKeycaps shortcut={shortcut} />
-                              </span>
-                            ))}
+                            {/* In a browser tab, leave out keys the page can never receive (⌘N, ⌘W …). */}
+                            {action.shortcuts
+                              .filter((shortcut) => !(inBrowserTab && isBrowserUnreachable(shortcut)))
+                              .map((shortcut, index) => (
+                                <span
+                                  key={shortcut}
+                                  className="inline-flex items-center gap-1.5"
+                                  title={formatShortcut(shortcut, platform)}
+                                >
+                                  {index > 0 && <span className="text-[10px] text-muted">or</span>}
+                                  <ShortcutKeycaps shortcut={shortcut} />
+                                </span>
+                              ))}
                           </span>
                         </li>
                       ))}

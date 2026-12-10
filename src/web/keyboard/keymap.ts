@@ -122,53 +122,40 @@ export function shortcutMatches(shortcut: string, event: KeyEventLike, platform:
 }
 
 // ---------------------------------------------------------------------------
-// Browser-owned shortcuts
+// Keys a web page never receives
 // ---------------------------------------------------------------------------
 
-const DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
-
 /**
- * Shortcuts that belong to the browser (Chrome, Edge, Firefox, Safari on macOS, Windows and Linux) or to
- * the OS text-editing layer. Starling runs in a tab next to other tabs, so it never binds these, and the
- * dispatcher lets them through untouched even if something tries. `mod` is ⌘ on macOS, Ctrl elsewhere.
+ * Shortcuts that browsers handle before the page ever sees them (new window / tab, close tab, reopen tab,
+ * switch tab, quit), in Chrome, Edge, Firefox and Safari. VS Code for the Web has the same limits.
+ * Starling binds IDE-conventional keys even where they shadow a browser feature, but an action bound
+ * to one of these also needs an alternate that works in a tab (see `primaryShortcut` in catalog.ts).
+ * `mod` is ⌘ on macOS, Ctrl elsewhere.
  */
-export const BROWSER_RESERVED_SHORTCUTS: readonly string[] = [
-  // Tabs and windows
-  "mod+t", "mod+shift+t", "mod+n", "mod+shift+n", "mod+w", "mod+shift+w", "mod+q", "mod+shift+q",
-  "mod+m", "mod+h", "mod+alt+h", "ctrl+tab", "ctrl+shift+tab", "mod+pageup", "mod+pagedown",
-  "mod+alt+arrowleft", "mod+alt+arrowright", "mod+shift+[", "mod+shift+]", "mod+shift+a",
-  ...DIGITS.map((d) => `mod+${d}`),
-  ...DIGITS.map((d) => `alt+${d}`), // tab switching in Chrome and Firefox on Linux
-  // Address bar, history and reload
-  "mod+l", "alt+d", "f6", "mod+e", "mod+k", "mod+r", "mod+shift+r", "f5", "mod+f5",
-  "mod+[", "mod+]", "alt+arrowleft", "alt+arrowright", "mod+arrowleft", "mod+arrowright", "alt+home",
-  "mod+y", "mod+shift+h", "mod+shift+y", "mod+shift+delete",
-  // Find, print, save, view source, bookmarks, downloads, devtools, reader, zoom, preferences
-  "mod+f", "f3", "mod+g", "mod+shift+g", "/", "'", "mod+p", "mod+shift+p", "mod+s", "mod+shift+s",
-  "mod+o", "mod+u", "mod+alt+u", "mod+d", "mod+shift+d", "mod+b", "mod+shift+b", "mod+shift+o", "mod+j",
-  "mod+shift+j", "mod+i", "mod+shift+i", "mod+alt+i", "mod+alt+j", "mod+alt+c", "mod+shift+c",
-  "mod+shift+k", "mod+shift+e", "mod+shift+m", "mod+shift+x", "mod+shift+l", "mod+shift+u",
-  "f7", "f11", "f12", "mod+,", "mod+.", "mod+/", "mod+=", "mod+shift+=", "mod++", "mod+-", "mod+0",
-  // Clipboard and undo, everywhere on the page
-  "mod+a", "mod+c", "mod+v", "mod+shift+v", "mod+x", "mod+z", "mod+shift+z",
-  // Windows / Linux menu mnemonics
-  "alt+f", "alt+e", "alt+v", "alt+s", "alt+b", "alt+t", "alt+h", "alt+shift+i",
+export const BROWSER_UNREACHABLE_SHORTCUTS: readonly string[] = [
+  "mod+n",
+  "mod+shift+n",
+  "mod+t",
+  "mod+shift+t",
+  "mod+w",
+  "mod+shift+w",
+  "mod+q",
+  "ctrl+tab",
+  "ctrl+shift+tab",
+  "mod+pageup",
+  "mod+pagedown",
 ];
 
-const RESERVED_CHORDS: readonly ParsedChord[] = BROWSER_RESERVED_SHORTCUTS.map(parseChord);
+const UNREACHABLE_CHORDS: readonly ParsedChord[] = BROWSER_UNREACHABLE_SHORTCUTS.map(parseChord);
 
-function sameChord(a: ParsedChord, b: ParsedChord): boolean {
-  return a.key === b.key && a.mod === b.mod && a.alt === b.alt && a.ctrl === b.ctrl && (a.shift === b.shift || isSymbolKey(a.key));
-}
-
-/** True when any chord of `shortcut` is one the browser owns. */
-export function conflictsWithBrowser(shortcut: string): boolean {
-  return parseShortcut(shortcut).some((chord) => RESERVED_CHORDS.some((reserved) => sameChord(chord, reserved)));
-}
-
-/** True when the key press is a browser shortcut that the page must leave alone. */
-export function isBrowserReserved(event: KeyEventLike, platform: Platform): boolean {
-  return RESERVED_CHORDS.some((chord) => chordMatches(chord, event, platform));
+/** True when `shortcut` (a single chord) is one a page in a browser tab can never receive. */
+export function isBrowserUnreachable(shortcut: string): boolean {
+  const chords = parseShortcut(shortcut);
+  if (chords.length !== 1) return false;
+  const chord = chords[0]!;
+  return UNREACHABLE_CHORDS.some(
+    (u) => u.key === chord.key && u.mod === chord.mod && u.alt === chord.alt && u.ctrl === chord.ctrl && u.shift === chord.shift,
+  );
 }
 
 // ---------------------------------------------------------------------------

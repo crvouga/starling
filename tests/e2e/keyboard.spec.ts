@@ -46,45 +46,54 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(hints).toBeVisible();
     // New-thread, settings, usage, pane titles … all get a badge.
     await expect(hints.locator("kbd")).not.toHaveCount(0);
-    await expect(hints).toContainText("C");
+    await expect(hints).toContainText("CtrlShiftO"); // New thread: ⌘⇧O in a browser tab (⌘N never reaches the page)
 
     await page.keyboard.up("Control");
     await expect(hints).toHaveCount(0);
 
-    // Pressing a key while holding the modifier (a browser shortcut) hides the hints immediately.
+    // A real shortcut (Ctrl+K) must never leave hints stuck on screen.
     await page.keyboard.down("Control");
-    await expect(hints).toBeVisible();
-    await page.keyboard.press("F7");
-    await expect(hints).toHaveCount(0);
+    await page.keyboard.press("k");
     await page.keyboard.up("Control");
+    await expect(page.getByRole("textbox", { name: "Command palette search" })).toBeVisible();
+    await expect(hints).toHaveCount(0);
   });
 
-  test("browser shortcuts are never taken over", async ({ page }) => {
+  test("IDE shortcuts work from inside the composer", async ({ page }) => {
     await signIn(page);
-    await page.getByLabel("Message composer").press("Escape");
-    // Each of these used to be (or could be mistaken for) a workspace shortcut. The page must not
-    // swallow them: no handler runs and the event is left for the browser (not default-prevented).
-    const swallowed = await page.evaluate(() => {
-      const presses: [string, KeyboardEventInit][] = [
-        ["k", { ctrlKey: true }],
-        ["p", { ctrlKey: true }],
-        ["b", { ctrlKey: true }],
-        ["N", { ctrlKey: true, shiftKey: true }],
-        ["1", { altKey: true, code: "Digit1" } as KeyboardEventInit],
-        [",", { ctrlKey: true }],
-        ["/", {}],
-      ];
-      return presses
-        .map(([key, init]) => {
-          const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
-          document.body.dispatchEvent(ev);
-          return ev.defaultPrevented ? key : null;
-        })
-        .filter(Boolean);
-    });
-    expect(swallowed).toEqual([]);
-    await expect(page.getByRole("dialog")).toHaveCount(0);
-    await expect(page.locator('aside[aria-label="Threads"]')).toBeVisible();
+    const composer = page.getByLabel("Message composer");
+    const threadsAside = page.locator('aside[aria-label="Threads"]');
+    const resourcesAside = page.locator('aside[aria-label="Resources"]');
+    await composer.click();
+
+    // ⌘B / ⌘⌥B (Ctrl elsewhere) toggle the sidebars, like VS Code.
+    await page.keyboard.press("Control+b");
+    await expect(threadsAside).toBeHidden();
+    await page.keyboard.press("Control+b");
+    await expect(threadsAside).toBeVisible();
+    await page.keyboard.press("Control+Alt+b");
+    await expect(resourcesAside).toBeHidden();
+    await page.keyboard.press("Control+Alt+b");
+    await expect(resourcesAside).toBeVisible();
+
+    // ⌘⇧P opens the palette; ⌘, opens Settings; ⌘/ opens the cheat sheet.
+    await composer.click();
+    await page.keyboard.press("Control+Shift+p");
+    await expect(page.getByRole("textbox", { name: "Command palette search" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await composer.click();
+    await page.keyboard.press("Control+,");
+    await expect(page.getByRole("dialog", { name: /Settings/ })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await composer.click();
+    await page.keyboard.press("Control+/");
+    await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    // ⌘⇧O starts a new thread (⌘N never reaches a page in a browser tab).
+    await composer.click();
+    await page.keyboard.press("Control+Shift+o");
+    await expect(page.locator('main[aria-label="Thread"] h1')).toHaveText("New thread");
   });
 
   test("? opens the generated shortcut cheat sheet", async ({ page }) => {
@@ -109,17 +118,19 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 
-  test("g-sequences and I move focus between panes", async ({ page }) => {
+  test("⌘⇧E / ⌘L / ⌘⇧R and g-sequences move focus between panes", async ({ page }) => {
     await signIn(page);
     const threadsAside = page.locator('aside[aria-label="Threads"]');
     const resourcesAside = page.locator('aside[aria-label="Resources"]');
     const composer = page.getByLabel("Message composer");
 
-    await composer.press("Escape");
-    await page.keyboard.press("g");
-    await page.keyboard.press("t");
+    await page.keyboard.press("Control+Shift+e");
     await expect(threadsAside.locator(":focus")).toHaveCount(1);
-    await page.keyboard.press("i");
+
+    await page.keyboard.press("Control+Shift+r");
+    await expect(resourcesAside.locator(":focus")).toHaveCount(1);
+
+    await page.keyboard.press("Control+l");
     await expect(composer).toBeFocused();
 
     await composer.press("Escape");
@@ -153,9 +164,7 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     // Only one item per pane is in the Tab order.
     await expect(threadsAside.locator('[data-kb-item][tabindex="0"]')).toHaveCount(1);
 
-    await page.getByLabel("Message composer").press("Escape");
-    await page.keyboard.press("g");
-    await page.keyboard.press("t");
+    await page.keyboard.press("Control+Shift+e");
     await expect(threadsAside.locator("[data-thread-id]:focus")).toHaveCount(1);
     const focusedId = await threadsAside.locator(":focus").getAttribute("data-thread-id");
     expect(focusedId).toBeTruthy();
@@ -184,20 +193,24 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(page.getByLabel("Message composer")).toBeFocused();
   });
 
-  test("[ and ] switch threads once focus leaves the composer", async ({ page }) => {
+  test("Alt+Up/Down and [ ] switch threads", async ({ page }) => {
     await signIn(page);
     const title = page.locator('main[aria-label="Thread"] h1');
     const first = (await title.innerText()).trim();
 
-    // Typing in the composer: brackets are just text.
+    // From inside the composer (typing context): modifier combos still work.
     await page.getByLabel("Message composer").click();
-    await page.keyboard.press("]");
-    await expect(title).toHaveText(first);
-    await page.getByLabel("Message composer").fill("");
+    await page.keyboard.press("Alt+ArrowDown");
+    await expect(title).not.toHaveText(first);
+    const second = (await title.innerText()).trim();
 
+    await page.keyboard.press("Alt+ArrowUp");
+    await expect(title).toHaveText(first);
+
+    // Bare bracket keys work once focus leaves the composer.
     await page.getByLabel("Message composer").press("Escape");
     await page.keyboard.press("]");
-    await expect(title).not.toHaveText(first);
+    await expect(title).toHaveText(second);
     await page.keyboard.press("[");
     await expect(title).toHaveText(first);
   });
@@ -238,9 +251,7 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     const snoozedRegion = threadsAside.getByRole("region", { name: "Snoozed" });
     const before = Number((await snoozedRegion.getByRole("button", { name: /Snoozed/ }).first().innerText()).match(/\d+/)?.[0] ?? "0");
 
-    await page.getByLabel("Message composer").press("Escape");
-    await page.keyboard.press("g");
-    await page.keyboard.press("t");
+    await page.keyboard.press("Control+Shift+e");
     await expect(threadsAside.locator("[data-thread-id]:focus")).toHaveCount(1);
     await page.keyboard.press("s");
     const menu = page.getByRole("menu");
@@ -257,9 +268,7 @@ test.describe("Keyboard-first workspace (desktop)", () => {
   test("resources pane: add menu is keyboard operable and inserts a mention prefix", async ({ page }) => {
     await signIn(page);
     const resourcesAside = page.locator('aside[aria-label="Resources"]');
-    await page.getByLabel("Message composer").press("Escape");
-    await page.keyboard.press("g");
-    await page.keyboard.press("r");
+    await page.keyboard.press("Control+Shift+r");
     await expect(resourcesAside.locator(":focus")).toHaveCount(1);
     await page.keyboard.press("a");
     const menu = page.getByRole("menu", { name: /Add resource/i });
@@ -272,14 +281,14 @@ test.describe("Keyboard-first workspace (desktop)", () => {
 
   test("palette lists shortcut labels for commands and runs focus commands", async ({ page }) => {
     await signIn(page);
-    await page.getByLabel("Message composer").press("Escape");
-    await page.keyboard.press("p");
+    // ⌘K / Ctrl+K opens the palette even from inside the composer; P does too once focus leaves it.
+    await page.getByLabel("Message composer").press("Control+k");
     const input = page.getByRole("textbox", { name: "Command palette search" });
     await input.fill("is:action focus");
     const results = page.getByRole("listbox", { name: "Command palette results" });
     const focusThreads = results.getByRole("option", { name: /Focus Threads/ });
     await expect(focusThreads).toBeVisible();
-    await expect(focusThreads).toContainText(/G\s*then\s*T/i);
+    await expect(focusThreads).toContainText(/Ctrl\+Shift\+E|⇧⌘E/);
     await focusThreads.click();
     await expect(page.locator('aside[aria-label="Threads"]').locator(":focus")).toHaveCount(1);
   });
@@ -290,11 +299,10 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     const resourcesAside = page.locator('aside[aria-label="Resources"]');
     await expect(threadsAside).toBeVisible();
     await expect(resourcesAside).toBeVisible();
-    await page.getByLabel("Message composer").press("Escape");
-    await page.keyboard.press("z");
+    await page.keyboard.press("Control+\\");
     await expect(threadsAside).toBeHidden();
     await expect(resourcesAside).toBeHidden();
-    await page.keyboard.press("z");
+    await page.keyboard.press("Control+\\");
     await expect(threadsAside).toBeVisible();
     await expect(resourcesAside).toBeVisible();
   });

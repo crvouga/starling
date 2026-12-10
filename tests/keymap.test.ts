@@ -1,16 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { ACTIONS, getAction, primaryShortcut } from "../src/web/keyboard/catalog.ts";
 import {
-  BROWSER_RESERVED_SHORTCUTS,
+  BROWSER_UNREACHABLE_SHORTCUTS,
   EMPTY_SEQUENCE,
   advanceSequence,
   chordKeycaps,
-  conflictsWithBrowser,
   detectPlatform,
   eventKeyToken,
   formatShortcut,
   isBareShortcut,
-  isBrowserReserved,
+  isBrowserUnreachable,
   isTypingTarget,
   parseShortcut,
   shortcutKeycaps,
@@ -168,50 +167,45 @@ describe("action catalog integrity", () => {
   });
 
   it("looks actions up by id", () => {
-    expect(getAction("palette.open")?.shortcuts[0]).toBe("p");
-    expect(primaryShortcut("thread.new")).toBe("c");
+    expect(getAction("palette.open")?.shortcuts[0]).toBe("mod+k");
     expect(primaryShortcut("nope")).toBeUndefined();
   });
 });
 
-describe("browser compatibility (Starling is one tab among many)", () => {
-  /** Modifier shortcuts that are allowed because no browser uses them: the composer's steer key. */
-  const MODIFIER_ALLOWLIST = new Set(["mod+enter"]);
+describe("IDE-conventional shortcuts", () => {
+  it("uses the conventional desktop IDE keys", () => {
+    const first = (id: string) => getAction(id)?.shortcuts[0];
+    expect(getAction("palette.open")?.shortcuts).toEqual(["mod+k", "mod+shift+p", "f1"]);
+    expect(first("threads.switcher")).toBe("mod+p");
+    expect(first("thread.new")).toBe("mod+n");
+    expect(first("view.toggleThreads")).toBe("mod+b");
+    expect(first("view.toggleResources")).toBe("mod+alt+b");
+    expect(first("app.settings")).toBe("mod+,");
+    expect(first("composer.steer")).toBe("mod+enter");
+    expect(first("thread.next")).toBe("alt+arrowdown");
+  });
 
-  it("never binds a browser or OS shortcut", () => {
+  it("knows which keys a browser tab never delivers", () => {
+    for (const shortcut of ["mod+n", "mod+shift+n", "mod+t", "mod+w", "ctrl+tab"]) {
+      expect(isBrowserUnreachable(shortcut), shortcut).toBe(true);
+    }
+    for (const shortcut of ["mod+k", "mod+p", "mod+b", "mod+shift+o", "c", "g t"]) {
+      expect(isBrowserUnreachable(shortcut), shortcut).toBe(false);
+    }
+    expect(BROWSER_UNREACHABLE_SHORTCUTS).toContain("mod+w");
+  });
+
+  it("gives every action bound to an unreachable key a modifier alternate that works in a tab", () => {
     for (const action of ACTIONS) {
-      for (const shortcut of action.shortcuts) {
-        expect(conflictsWithBrowser(shortcut), `${action.id}: ${shortcut}`).toBe(false);
-      }
+      if (!action.shortcuts.some((s) => isBrowserUnreachable(s))) continue;
+      const alternate = action.shortcuts.find((s) => !isBrowserUnreachable(s) && !isBareShortcut(s));
+      expect(alternate, action.id).toBeDefined();
     }
   });
 
-  it("uses bare keys (inactive while typing) for everything except the composer's own keys", () => {
-    for (const action of ACTIONS) {
-      for (const shortcut of action.shortcuts) {
-        if (!isBareShortcut(shortcut)) expect(MODIFIER_ALLOWLIST.has(shortcut), `${action.id}: ${shortcut}`).toBe(true);
-      }
-    }
-  });
-
-  it("recognises the browser's own shortcuts on every platform", () => {
-    for (const platform of ["mac", "other"] as const) {
-      const mod = platform === "mac" ? { metaKey: true } : { ctrlKey: true };
-      for (const key of ["t", "n", "w", "k", "p", "b", "f", "l", "r", "1", "9", ",", "."]) {
-        expect(isBrowserReserved(ev(key, mod), platform), `${platform} mod+${key}`).toBe(true);
-      }
-      expect(isBrowserReserved(ev("N", { ...mod, shiftKey: true }), platform)).toBe(true); // private window
-      expect(isBrowserReserved(ev("Tab", { ctrlKey: true }), platform)).toBe(true);
-      expect(isBrowserReserved(ev("ArrowLeft", { altKey: true }), platform)).toBe(true); // back
-      // Firefox quick find.
-      expect(isBrowserReserved(ev("/"), platform)).toBe(true);
-      // Linux tab switching (Alt+digit), resolved from the physical key.
-      expect(isBrowserReserved({ ...ev("1", { altKey: true }), code: "Digit1" }, platform)).toBe(true);
-      // App keys stay free.
-      expect(isBrowserReserved(ev("c"), platform)).toBe(false);
-      expect(isBrowserReserved(ev("?", { shiftKey: true }), platform)).toBe(false);
-      expect(isBrowserReserved(ev("Enter", mod), platform)).toBe(false);
-    }
-    expect(BROWSER_RESERVED_SHORTCUTS.length).toBeGreaterThan(50);
+  it("shows the IDE key in a desktop shell and the reachable alternate in a browser tab", () => {
+    expect(primaryShortcut("thread.new", { inBrowserTab: false })).toBe("mod+n");
+    expect(primaryShortcut("thread.new", { inBrowserTab: true })).toBe("mod+shift+o");
+    expect(primaryShortcut("palette.open", { inBrowserTab: true })).toBe("mod+k");
   });
 });

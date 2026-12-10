@@ -35,7 +35,7 @@ import {
 } from "../../domain/resources.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
-import { ACTIONS } from "../keyboard/catalog.ts";
+import { ACTIONS, primaryShortcut } from "../keyboard/catalog.ts";
 import { usePlatform, type ActionHandlers } from "../keyboard/keyboard-context.ts";
 import { formatShortcut } from "../keyboard/keymap.ts";
 import { IconButton, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
@@ -255,7 +255,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         if ("hiddenFromPalette" in def && def.hiddenFromPalette) continue;
         const handler = props.handlers[def.id];
         if (!handler || handler.enabled === false) continue;
-        const primary = def.shortcuts[0];
+        const primary = primaryShortcut(def.id);
         catalogItems.push({
           id: `action:${def.id}`,
           group: "Actions",
@@ -585,7 +585,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 <span>Select</span>
               </span>
               <span className="ml-auto">
-                T threads · P palette · ? shortcuts
+                {platform === "mac" ? "⌘" : "Ctrl+"}P threads · {platform === "mac" ? "⌘" : "Ctrl+"}K palette · {platform === "mac" ? "⌘" : "Ctrl+"}/ shortcuts
               </span>
             </div>
           </Modal.Dialog>

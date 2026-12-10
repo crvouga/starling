@@ -187,12 +187,9 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     await expect(page.locator("iframe")).toHaveCount(0);
     if (isMobile) await resourcesAside.getByRole("button", { name: "Close resources pane" }).click();
 
-    // 3. Command palette (`P`, a bare key: browser shortcuts like ⌘K stay with the browser) + `is:thread `
-    // filters threads cleanly. Bare keys only fire outside text fields.
-    // Bare keys are off while a dialog (e.g. the closing Resources drawer on mobile) is open.
-    await expect(page.getByRole("dialog")).toHaveCount(0);
-    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-    await page.keyboard.press("p");
+    // 3. Command palette (⌘K) + `is:thread ` filters threads cleanly
+    // The emulated iPhone user agent is a Mac-family platform, where the command modifier is ⌘ (Meta).
+    await page.keyboard.press(isMobile ? "Meta+k" : "Control+k");
     const paletteInput = page.getByRole("textbox", { name: "Command palette search" });
     await expect(paletteInput).toBeVisible();
     await paletteInput.fill("is:thread Check checkout");

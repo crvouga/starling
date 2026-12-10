@@ -7,11 +7,15 @@
  *
  * Handlers are registered at runtime by the workspace; the catalog only describes *what* can be bound.
  *
- * Starling lives in a browser tab, so it never takes over a browser shortcut (⌘/Ctrl+K, +P, +B, +N, +1…,
- * Alt+1…, ⌘, …). Workspace shortcuts are bare keys and `g` sequences that only fire when you are not
- * typing (Gmail / GitHub style); the composer's Enter / ⌘Enter / Esc are the only exceptions.
- * `tests/keymap.test.ts` checks every entry against `BROWSER_RESERVED_SHORTCUTS`.
+ * Shortcuts follow desktop IDE conventions (VS Code, Cursor, Zed; Slack for switching conversations):
+ * ⌘K / ⌘⇧P palette, ⌘P quick open, ⌘B / ⌘⌥B sidebars, ⌘, settings, ⌘N new. They take precedence over
+ * the browser's own use of the same keys. A few keys never reach a web page at all (⌘N, ⌘T, ⌘W, Ctrl+Tab,
+ * see `BROWSER_UNREACHABLE_SHORTCUTS`); actions bound to one also get a conventional alternate, which is
+ * what hints and menus show when Starling runs in a browser tab. Single keys and `g` sequences are extra
+ * aliases that only fire outside text fields.
  */
+
+import { isBrowserUnreachable } from "./keymap.ts";
 
 export type ActionGroup = "Navigate" | "Threads" | "Thread" | "Resources" | "View" | "Help";
 
@@ -33,7 +37,7 @@ export const ACTIONS = [
     title: "Command palette",
     description: "Search threads, resources, and run any command",
     group: "Navigate",
-    shortcuts: ["p"],
+    shortcuts: ["mod+k", "mod+shift+p", "f1"],
     hiddenFromPalette: true,
   },
   {
@@ -41,49 +45,49 @@ export const ACTIONS = [
     title: "Go to thread…",
     description: "Quick-switch to any thread by name",
     group: "Navigate",
-    shortcuts: ["t"],
+    shortcuts: ["mod+p", "t"],
   },
   {
     id: "pane.focusThreads",
     title: "Focus Threads",
     description: "Move keyboard focus into the Threads list",
     group: "Navigate",
-    shortcuts: ["g t"],
+    shortcuts: ["mod+shift+e", "g t"],
   },
   {
     id: "pane.focusThread",
     title: "Focus Thread composer",
     description: "Move keyboard focus to the message composer",
     group: "Navigate",
-    shortcuts: ["i", "g c"],
+    shortcuts: ["mod+l", "i", "g c"],
   },
   {
     id: "pane.focusResources",
     title: "Focus Resources",
     description: "Move keyboard focus into the Resources list",
     group: "Navigate",
-    shortcuts: ["g r"],
+    shortcuts: ["mod+shift+r", "g r"],
   },
   {
     id: "thread.prev",
     title: "Previous thread",
     description: "Open the thread above the current one",
     group: "Navigate",
-    shortcuts: ["["],
+    shortcuts: ["alt+arrowup", "["],
   },
   {
     id: "thread.next",
     title: "Next thread",
     description: "Open the thread below the current one",
     group: "Navigate",
-    shortcuts: ["]"],
+    shortcuts: ["alt+arrowdown", "]"],
   },
   {
     id: "thread.nextAttention",
     title: "Next thread needing attention",
     description: "Jump to the next thread in Attention",
     group: "Navigate",
-    shortcuts: ["g a"],
+    shortcuts: ["alt+shift+arrowdown", "g a"],
   },
 
   // ---- Threads ------------------------------------------------------------
@@ -92,7 +96,7 @@ export const ACTIONS = [
     title: "New thread",
     description: "Start a fresh conversation",
     group: "Threads",
-    shortcuts: ["c"],
+    shortcuts: ["mod+n", "mod+shift+o", "c"],
   },
 
   // ---- Thread -------------------------------------------------------------
@@ -101,49 +105,49 @@ export const ACTIONS = [
     title: "Settle thread",
     description: "Mark active thread as settled",
     group: "Thread",
-    shortcuts: ["e"],
+    shortcuts: ["mod+shift+d", "e"],
   },
   {
     id: "thread.reopen",
     title: "Reopen thread",
     description: "Reactivate this settled thread",
     group: "Thread",
-    shortcuts: ["e"],
+    shortcuts: ["mod+shift+d", "e"],
   },
   {
     id: "thread.snooze",
     title: "Snooze thread…",
     description: "Choose when this thread should wake up",
     group: "Thread",
-    shortcuts: ["s"],
+    shortcuts: ["mod+shift+h", "s"],
   },
   {
     id: "thread.wake",
     title: "Wake thread",
     description: "Move thread back out of Snoozed",
     group: "Thread",
-    shortcuts: ["s"],
+    shortcuts: ["mod+shift+h", "s"],
   },
   {
     id: "run.stop",
     title: "Stop active run",
     description: "Interrupt the agent run that is in progress",
     group: "Thread",
-    shortcuts: ["x"],
+    shortcuts: ["mod+."],
   },
   {
     id: "approval.approve",
     title: "Approve request",
     description: "Approve the first pending agent approval",
     group: "Thread",
-    shortcuts: ["y"],
+    shortcuts: ["mod+shift+enter", "y"],
   },
   {
     id: "approval.deny",
     title: "Deny request",
     description: "Deny the first pending agent approval",
     group: "Thread",
-    shortcuts: ["n"],
+    shortcuts: ["mod+shift+backspace", "n"],
   },
   {
     id: "composer.send",
@@ -176,7 +180,7 @@ export const ACTIONS = [
     title: "Add resource…",
     description: "Attach a repository, file, pull request, issue, emulator, or URL",
     group: "Resources",
-    shortcuts: ["a"],
+    shortcuts: ["mod+shift+a", "a"],
   },
 
   // ---- View ---------------------------------------------------------------
@@ -185,28 +189,28 @@ export const ACTIONS = [
     title: "Toggle Threads sidebar",
     description: "Show or hide the left Threads sidebar",
     group: "View",
-    shortcuts: ["b"],
+    shortcuts: ["mod+b"],
   },
   {
     id: "view.toggleResources",
     title: "Toggle Resources pane",
     description: "Show or hide the right Resources pane",
     group: "View",
-    shortcuts: ["shift+b"],
+    shortcuts: ["mod+alt+b"],
   },
   {
     id: "view.zen",
     title: "Toggle Zen mode",
     description: "Hide both sidebars to focus on the conversation",
     group: "View",
-    shortcuts: ["z"],
+    shortcuts: ["mod+\\"],
   },
   {
     id: "view.theme",
     title: "Toggle Light/Dark theme",
     description: "Switch appearance",
     group: "View",
-    shortcuts: ["g l"],
+    shortcuts: ["mod+shift+l"],
   },
   {
     id: "view.hints",
@@ -220,14 +224,14 @@ export const ACTIONS = [
     title: "Open Usage & Limits",
     description: "Live Cloudflare, sandbox, agent, and model spend against your monthly budget",
     group: "View",
-    shortcuts: ["g u"],
+    shortcuts: ["mod+shift+u", "g u"],
   },
   {
     id: "app.settings",
     title: "Open Settings",
     description: "Connections, preferences, and usage limits",
     group: "View",
-    shortcuts: ["g s"],
+    shortcuts: ["mod+,"],
   },
 
   // ---- Help ---------------------------------------------------------------
@@ -236,7 +240,7 @@ export const ACTIONS = [
     title: "Keyboard shortcuts",
     description: "Show every shortcut in the workspace",
     group: "Help",
-    shortcuts: ["?"],
+    shortcuts: ["mod+/", "?"],
   },
 ] as const satisfies readonly ActionDef[];
 
@@ -248,8 +252,24 @@ export function getAction(id: string): ActionDef | undefined {
   return ACTION_INDEX.get(id);
 }
 
-export function primaryShortcut(id: string): string | undefined {
-  return ACTION_INDEX.get(id)?.shortcuts[0];
+/** True when running as an ordinary browser tab, where a few keys (⌘N, ⌘T, ⌘W …) never reach the page. */
+export function runsInBrowserTab(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return true;
+  return !/\bElectron\//.test(navigator.userAgent) && !("__TAURI__" in window);
+}
+
+/**
+ * The shortcut to show for an action: its first one, unless that key can't reach a web page and Starling
+ * is in a browser tab, in which case the first one that can.
+ */
+export function primaryShortcut(
+  id: string,
+  options: { readonly inBrowserTab?: boolean } = {},
+): string | undefined {
+  const shortcuts = ACTION_INDEX.get(id)?.shortcuts;
+  if (!shortcuts || shortcuts.length === 0) return undefined;
+  if (!(options.inBrowserTab ?? runsInBrowserTab())) return shortcuts[0];
+  return shortcuts.find((shortcut) => !isBrowserUnreachable(shortcut)) ?? shortcuts[0];
 }
 
 export const ACTION_GROUP_ORDER: readonly ActionGroup[] = [

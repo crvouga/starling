@@ -1620,7 +1620,7 @@ function WorkspaceShell(props: WorkspaceProps) {
         )}
       </div>
 
-      {/* Command Palette (P / T) */}
+      {/* Command Palette (⌘K / ⌘⇧P, ⌘P threads) */}
       <CommandPalette
         isOpen={paletteOpen}
         onOpenChange={setPaletteOpen}
