@@ -168,9 +168,9 @@ function flyBetween(target: HTMLElement, from: DOMRect, to: DOMRect, fromHeader:
       {
         transform: `translate(${dx}px, ${dy}px)${fromHeader ? " scale(0.6)" : ""}`,
         opacity: fromHeader ? 0 : 1,
-        boxShadow: "0 8px 24px -8px rgb(0 0 0 / 0.25)",
+        boxShadow: "0 8px 24px -8px color-mix(in oklch, var(--foreground) 25%, transparent)",
       },
-      { transform: "none", opacity: 1, boxShadow: "0 0 0 0 rgb(0 0 0 / 0)" },
+      { transform: "none", opacity: 1, boxShadow: "0 0 0 0 transparent" },
     ],
     { duration: 380, easing: EASE_OUT },
   );

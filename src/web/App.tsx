@@ -663,6 +663,8 @@ function WorkspaceShell(props: WorkspaceProps) {
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
+  /** Why the last message was rejected (it is rolled back, so without this the send looks like a no-op). */
+  const [sendError, setSendError] = useState<string | null>(null);
   /** Usage lives in Settings → Usage; every usage entry point is a quick link to that tab. */
   const openSettings = useCallback((tab: SettingsTab) => {
     setSettingsTab(tab);
@@ -1205,6 +1207,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   ) => {
     const text = (overrideText ?? draft).trim();
     if (!text) return;
+    setSendError(null);
 
     try {
       if (!selectedThreadId) {
@@ -1246,6 +1249,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       const key = selectedThreadId ?? "__new__";
       if (!overrideText) setDrafts((prev) => ({ ...prev, [key]: prev[key] || text }));
       console.error("Message was not accepted", err);
+      setSendError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1325,6 +1329,22 @@ function WorkspaceShell(props: WorkspaceProps) {
             className="shrink-0"
           >
             Re-authorize
+          </Button>
+        </div>
+      )}
+
+      {sendError && (
+        <div
+          role="alert"
+          data-testid="send-error-banner"
+          className="flex items-center justify-between gap-3 border-b border-danger/30 bg-danger-soft/30 py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <CircleAlert aria-hidden="true" className="size-4 shrink-0 text-danger" />
+            <span className="truncate">Message not sent: {sendError}</span>
+          </div>
+          <Button size="sm" variant="secondary" onPress={() => setSendError(null)} className="shrink-0">
+            Dismiss
           </Button>
         </div>
       )}

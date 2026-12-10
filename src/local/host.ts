@@ -12,6 +12,8 @@ import { World } from "./world.ts";
 
 export interface LocalHostOptions {
   readonly appOrigin?: string;
+  /** Other origins that may make state-changing API calls (e.g. `localhost` when serving on 127.0.0.1). */
+  readonly additionalOrigins?: readonly string[];
   readonly previewOrigin?: string;
   readonly previewSigningSecret?: string;
   readonly githubWebhookSecret?: string;
@@ -95,6 +97,7 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
   return {
     world,
     appOrigin,
+    additionalOrigins: options.additionalOrigins ?? [],
     previewOrigin: options.previewOrigin ?? "http://preview.localhost:8788",
     workersAiModel: options.workersAiModel ?? DEFAULT_WORKERS_AI_MODEL,
     previewSigningSecret,
