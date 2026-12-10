@@ -32,14 +32,30 @@
     "@clerk/backend": "^3.37.0",
     "@clerk/react": "^6.20.1",
     "@cloudflare/sandbox": "1.0.3",
+    "@heroui-pro/react": "1.0.1",
     "@heroui/react": "3.2.9",
     "@heroui/styles": "3.2.9",
     "@octokit/rest": "22.0.1",
+    "@react-aria/utils": "3.34.1",
+    "@react-stately/utils": "3.12.1",
     "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
     "hono": "4.13.22",
     "lucide-react": "1.81.0",
+    "marked": "18.4.1",
+    "motion": "15.0.2",
     "react": "19.3.1",
+    "react-aria": "3.54.0",
+    "react-aria-components": "1.23.0",
     "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "react-resizable-panels": "4.27.2",
+    "react-stately": "3.52.0",
+    "remark-breaks": "4.0.0",
+    "remark-gfm": "4.0.1",
+    "shiki": "4.6.1",
+    "streamdown": "2.8.2",
+    "tailwind-merge": "3.7.3",
+    "tailwind-variants": "4.1.0",
     "yaml": "2.9.0",
     "zod": "4.6.7"
   },
@@ -64,7 +80,13 @@
     "vitest": "5.1.2",
     "wrangler": "4.171.0"
   },
-  "optionalDependencies": {
-    "@heroui-pro/react": "1.0.1"
+  "allowScripts": {
+    "@heroui-pro/react@1.0.1": true,
+    "esbuild@0.28.2": true,
+    "workerd@1.20261201.1": true,
+    "@zowe/secrets-for-zowe-sdk@8.44.0": false
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2"
   }
 }

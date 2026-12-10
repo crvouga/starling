@@ -1,52 +1,30 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  Button,
-  Checkbox,
-  EmptyState,
-  Modal,
-  ScrollShadow,
-  Separator,
-  Spinner,
-  Surface,
-  TextArea,
-} from "@heroui/react";
+import { useEffect, useRef, useState } from "react";
+import { Button, Checkbox, EmptyState, Modal, Separator } from "@heroui/react";
+import { ChatConversation, useChatConversation } from "@heroui-pro/react/chat-conversation";
+import { ChatLoader } from "@heroui-pro/react/chat-loader";
 import {
   AlarmClock,
   AlarmClockOff,
-  ArrowUp,
-  Copy,
-  AtSign,
   CircleCheck,
+  Copy,
   CornerLeftUp,
-  Cpu,
   Gauge,
-  ListPlus,
+  Layers,
   PanelLeft,
   Quote,
-  Layers,
   RotateCcw,
-  Send,
-  Square,
 } from "lucide-react";
-import {
-  formatCompactTokens,
-  formatDurationSeconds,
-  formatUsd,
-} from "../../domain/cost.ts";
+import { formatCompactTokens, formatDurationSeconds, formatUsd } from "../../domain/cost.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
-import {
-  findActiveMentionAtCursor,
-  parseMessageMentions,
-  type MentionKind,
-} from "../../domain/mentions.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { useThreadSubscription } from "../../sync/react.tsx";
+import { ChatComposer } from "./ChatComposer.tsx";
 import { ConversationFeed } from "./ConversationFeed.tsx";
 import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
 import { snoozeEntries } from "./thread-menu.tsx";
 import { useActionShortcut } from "../keyboard/keyboard-context.ts";
-import { ICON_BUTTON_CLASS, IconButton, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
+import { ICON_BUTTON_CLASS, IconButton, SectionIcon } from "../ui/icons.tsx";
 
 interface ThreadPaneProps {
   readonly thread: ThreadSnapshot | null;
@@ -81,28 +59,6 @@ interface ThreadPaneProps {
   readonly onSendQueuedNow: (queuedId: string, text: string) => void;
 }
 
-interface MentionSuggestion {
-  readonly token: string;
-  readonly kind: MentionKind;
-  readonly label: string;
-  readonly detail: string;
-}
-
-const STATIC_FILE_SUGGESTIONS: readonly string[] = [
-  "examples/commerce-demo/src/app.ts",
-  "examples/commerce-demo/mockingbird.json",
-  "package.json",
-  "README.md",
-];
-
-const STATIC_EMULATOR_SUGGESTIONS: readonly string[] = [
-  "postgres",
-  "aws",
-  "stripe",
-  "resend",
-  "redis",
-];
-
 function normalizeSection(section: string): ThreadSection {
   if (section === "ready" || section === "attention") return "attention";
   if (section === "working" || section === "snoozed" || section === "settled") return section;
@@ -119,134 +75,17 @@ export function ThreadPane(props: ThreadPaneProps) {
   const loadingConversation =
     thread !== null && !conversation.synced && !conversation.cached && !conversation.error;
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [settleModalOpen, setSettleModalOpen] = useState(false);
   const [acknowledged, setAcknowledged] = useState<string[]>([]);
-  const [cursorPos, setCursorPos] = useState<number>(0);
-  const [mentionIndex, setMentionIndex] = useState<number>(0);
-  const [mentionDismissed, setMentionDismissed] = useState<boolean>(false);
+  const [composerFocusSeq, setComposerFocusSeq] = useState(0);
   const menu = useMenu();
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [thread?.messages.length, thread?.timeline.length, thread?.approvals.length]);
-
-  useEffect(() => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    const clamped = Math.min(Math.max(ta.scrollHeight, 48), 192);
-    ta.style.height = `${clamped}px`;
-  }, [props.draft]);
+  const focusComposer = () => setComposerFocusSeq((n) => n + 1);
 
   const activeRun = thread?.runs.find(
     (r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval",
   );
   const unresolved = thread?.lifecycle.unresolvedObligations ?? [];
   const threadSection = thread ? normalizeSection(thread.lifecycle.section) : "attention";
-
-  const parsedMentions = useMemo(() => parseMessageMentions(props.draft), [props.draft]);
-
-  const activeMention = useMemo(() => {
-    if (mentionDismissed) return null;
-    return findActiveMentionAtCursor(props.draft, cursorPos);
-  }, [props.draft, cursorPos, mentionDismissed]);
-
-  const mentionSuggestions = useMemo<MentionSuggestion[]>(() => {
-    if (!activeMention) return [];
-    const all: MentionSuggestion[] = [
-      {
-        token: "@model:deepseek-v4-flash",
-        kind: "model",
-        label: "@model:deepseek-v4-flash",
-        detail: "Default Workers AI model (1M ctx)",
-      },
-      {
-        token: "@model:kimi-k2.7-code",
-        kind: "model",
-        label: "@model:kimi-k2.7-code",
-        detail: "Workers AI Kimi K2.7 Code",
-      },
-      { token: "@effort:low", kind: "effort", label: "@effort:low", detail: "Fast reasoning" },
-      { token: "@effort:medium", kind: "effort", label: "@effort:medium", detail: "Balanced reasoning" },
-      { token: "@effort:high", kind: "effort", label: "@effort:high", detail: "Deep reasoning" },
-      { token: "@effort:xhigh", kind: "effort", label: "@effort:xhigh", detail: "Maximum reasoning" },
-      ...props.availableRepos.map((repo) => ({
-        token: `@repo:${repo.fullName}`,
-        kind: "repo" as const,
-        label: `@repo:${repo.fullName}`,
-        detail: "GitHub repository",
-      })),
-      ...STATIC_FILE_SUGGESTIONS.map((filePath) => ({
-        token: `@file:${filePath}`,
-        kind: "file" as const,
-        label: `@file:${filePath}`,
-        detail: "File resource",
-      })),
-      ...STATIC_EMULATOR_SUGGESTIONS.map((svc) => ({
-        token: `@emulator:${svc}`,
-        kind: "emulator" as const,
-        label: `@emulator:${svc}`,
-        detail: "Emulated dependency (stable URL)",
-      })),
-    ];
-
-    const q = activeMention.query;
-    if (!q) return all.slice(0, 8);
-    return all
-      .filter(
-        (item) =>
-          item.token.toLowerCase().includes(q) ||
-          item.detail.toLowerCase().includes(q) ||
-          item.kind.startsWith(q),
-      )
-      .slice(0, 8);
-  }, [activeMention, props.availableRepos]);
-
-  useEffect(() => {
-    setMentionIndex(0);
-  }, [activeMention?.query]);
-
-  const focusComposerAtEnd = (nextText?: string) => {
-    requestAnimationFrame(() => {
-      const ta = textareaRef.current;
-      if (!ta) return;
-      ta.focus();
-      const end = (nextText ?? ta.value).length;
-      ta.setSelectionRange(end, end);
-      setCursorPos(end);
-    });
-  };
-
-  const insertMentionTrigger = () => {
-    const current = props.draft;
-    const spacer = current.length > 0 && !/\s$/.test(current) ? " " : "";
-    const nextDraft = `${current}${spacer}@`;
-    props.onDraftChange(nextDraft);
-    setMentionDismissed(false);
-    focusComposerAtEnd(nextDraft);
-  };
-
-  const applyMentionSuggestion = (suggestion: MentionSuggestion) => {
-    if (!activeMention) return;
-    const before = props.draft.slice(0, activeMention.startIndex);
-    const after = props.draft.slice(activeMention.endIndex);
-    const needsSpace = after.length === 0 || !/^\s/.test(after);
-    const insertion = needsSpace ? `${suggestion.token} ` : suggestion.token;
-    const nextDraft = `${before}${insertion}${after}`;
-    const nextPos = before.length + insertion.length;
-    props.onDraftChange(nextDraft);
-    setCursorPos(nextPos);
-    setMentionDismissed(false);
-    requestAnimationFrame(() => {
-      const ta = textareaRef.current;
-      if (ta) {
-        ta.focus();
-        ta.setSelectionRange(nextPos, nextPos);
-      }
-    });
-  };
 
   const handleOpenSettle = () => {
     if (!thread) return;
@@ -264,9 +103,7 @@ export function ThreadPane(props: ThreadPaneProps) {
   }, [props.settleRequestSeq]);
 
   useEffect(() => {
-    if (!props.composerFocusSeq) return;
-    setMentionDismissed(false);
-    focusComposerAtEnd();
+    if (props.composerFocusSeq) focusComposer();
   }, [props.composerFocusSeq]);
 
   return (
@@ -376,11 +213,11 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </header>
 
-      {/* Conversation Timeline */}
-      <ScrollShadow
+      {/* Conversation: HeroUI Pro ChatConversation (role="log", sticks to the bottom while streaming) */}
+      <ChatConversation
         ref={scrollRef}
-        role="region"
         aria-label="Conversation"
+        aria-busy={Boolean(activeRun) || undefined}
         tabIndex={0}
         onContextMenu={(e) => {
           if (props.contextMenuItems && props.contextMenuItems.length > 0) {
@@ -401,13 +238,13 @@ export function ThreadPane(props: ThreadPaneProps) {
             el.scrollTo({ top: el.scrollHeight });
           }
         }}
-        className="min-h-0 flex-1 overflow-y-auto px-4 py-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50 md:px-6"
+        className="px-4 py-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50 md:px-6"
       >
-        <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-5">
+        <ChatConversation.Content className="min-h-full max-w-3xl gap-5">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
               {loadingConversation ? (
-                <Spinner size="sm" aria-label="Loading conversation" />
+                <ChatLoader.Skeleton label="Loading conversation" className="w-full" />
               ) : (
                 <EmptyState className="items-center text-center">
                   <h2 className="text-2xl font-medium tracking-tight text-foreground md:text-xl">
@@ -418,6 +255,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           ) : (
             <>
+              <ScrollToBottomOnSend thread={thread} />
               <ConversationFeed
                 thread={thread}
                 threadsById={props.threadsById}
@@ -426,15 +264,6 @@ export function ThreadPane(props: ThreadPaneProps) {
                 onOpenUsage={props.onOpenUsage}
                 onSelectThread={props.onSelectThread}
                 onSendText={props.onSendText}
-                onCancelQueued={(cmd) => props.onCancelQueued(cmd.id)}
-                onSendQueuedNow={(cmd) => props.onSendQueuedNow(cmd.id, cmd.text)}
-                onEditQueued={(cmd) => {
-                  props.onCancelQueued(cmd.id);
-                  const current = props.draft.trim();
-                  const next = current ? `${cmd.text}\n\n${current}` : cmd.text;
-                  props.onDraftChange(next);
-                  focusComposerAtEnd(next);
-                }}
                 onMessageContextMenu={(e, msg) =>
                   menu.openFromEvent(
                     e,
@@ -461,7 +290,7 @@ export function ThreadPane(props: ThreadPaneProps) {
                           const current = props.draft;
                           const spacer = current.length > 0 && !current.endsWith("\n") ? "\n" : "";
                           props.onDraftChange(`${current}${spacer}${quoted}\n\n`);
-                          focusComposerAtEnd();
+                          focusComposer();
                         },
                       },
                       ...(props.contextMenuItems && props.contextMenuItems.length > 0
@@ -474,200 +303,31 @@ export function ThreadPane(props: ThreadPaneProps) {
               />
             </>
           )}
-        </div>
-      </ScrollShadow>
+        </ChatConversation.Content>
+        <ChatConversation.ScrollButton tooltip="Scroll to latest" />
+      </ChatConversation>
 
-      {/* Composer — type @ for @model:, @effort:, @repo:, @file:, @emulator: */}
       <div className="shrink-0 bg-background px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6">
-        <div
-          data-shortcut="pane.focusThread"
-          data-shortcut-placement="top-right"
-          className="relative mx-auto w-full max-w-3xl"
-        >
-          {mentionSuggestions.length > 0 && (
-            <Surface
-              variant="default"
-              role="listbox"
-              aria-label="Resource mention suggestions"
-              className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-[40dvh] overflow-y-auto md:max-h-72 rounded-2xl border border-border p-1.5 shadow-lg"
-            >
-              {mentionSuggestions.map((item, idx) => {
-                const selected = idx === mentionIndex;
-                return (
-                  <button
-                    key={item.token}
-                    type="button"
-                    role="option"
-                    aria-selected={selected}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      applyMentionSuggestion(item);
-                    }}
-                    onMouseEnter={() => setMentionIndex(idx)}
-                    className={`flex min-h-11 w-full items-center justify-between gap-3 rounded-xl px-3 text-left transition-colors md:min-h-9 ${
-                      selected ? "bg-default text-foreground" : "text-foreground/85 hover:bg-default/60"
-                    }`}
-                  >
-                    <span className="inline-flex min-w-0 items-center gap-2.5">
-                      <MentionKindIcon kind={item.kind} />
-                      <span className="truncate font-mono text-sm font-medium md:text-xs">
-                        {item.label}
-                      </span>
-                    </span>
-                    <span className="hidden shrink-0 text-xs text-muted sm:inline">{item.detail}</span>
-                  </button>
-                );
-              })}
-            </Surface>
-          )}
-
-          <Surface
-            variant="default"
-            className="rounded-3xl border border-border px-4 pt-3 pb-2 shadow-sm transition-colors focus-within:border-foreground/40"
-          >
-            <TextArea
-              ref={textareaRef}
-              aria-label="Message composer"
-              fullWidth
-              variant="secondary"
-              placeholder={
-                activeRun ? "Steer or queue — @ to add a resource" : "Message — @ to add a resource"
-              }
-              value={props.draft}
-              onChange={(e) => {
-                props.onDraftChange(e.target.value);
-                setCursorPos(e.target.selectionStart ?? e.target.value.length);
-                setMentionDismissed(false);
-              }}
-              onSelect={(e) => {
-                setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
-              }}
-              onKeyDown={(e) => {
-                if (mentionSuggestions.length > 0) {
-                  if (e.key === "ArrowDown") {
-                    e.preventDefault();
-                    setMentionIndex((prev) => (prev + 1) % mentionSuggestions.length);
-                    return;
-                  }
-                  if (e.key === "ArrowUp") {
-                    e.preventDefault();
-                    setMentionIndex(
-                      (prev) => (prev - 1 + mentionSuggestions.length) % mentionSuggestions.length,
-                    );
-                    return;
-                  }
-                  if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
-                    const picked = mentionSuggestions[mentionIndex];
-                    if (picked) {
-                      e.preventDefault();
-                      applyMentionSuggestion(picked);
-                      return;
-                    }
-                  }
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setMentionDismissed(true);
-                    return;
-                  }
-                }
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                  // ⌘↵ / Ctrl+↵ steers an active run, otherwise sends.
-                  e.preventDefault();
-                  if (props.draft.trim()) {
-                    props.onSendMessage(activeRun ? "steer" : "send");
-                  }
-                  return;
-                }
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  if (props.draft.trim()) {
-                    props.onSendMessage(activeRun ? "queue" : "send");
-                  }
-                  return;
-                }
-                if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-                  // Leave the composer so bare-key navigation (J/K, [ ], G T …) becomes available.
-                  e.preventDefault();
-                  scrollRef.current?.focus();
-                }
-              }}
-              rows={1}
-              className="resize-none border-0 bg-transparent p-0 text-base leading-relaxed text-foreground shadow-none outline-none placeholder:text-muted focus:ring-0 focus-visible:outline-none md:text-sm"
-            />
-
-            <div className="mt-1 flex items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-1 items-center gap-1">
-                <IconButton
-                  label="Add mention"
-                  icon={AtSign}
-                  tooltip="Mention a resource, model, or effort"
-                  onPress={insertMentionTrigger}
-                />
-                <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
-                  {parsedMentions.mentions.map((m, idx) => (
-                    <span
-                      key={`${m.raw}-${idx}`}
-                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-default px-2.5 font-mono text-xs text-foreground"
-                    >
-                      <MentionKindIcon kind={m.kind} />
-                      <span>{m.raw}</span>
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              <div className="flex shrink-0 items-center gap-1.5">
-                {activeRun ? (
-                  <>
-                    <Button
-                      size="lg"
-                      variant="secondary"
-                      isDisabled={!props.draft.trim() || props.sending}
-                      onPress={() => props.onSendMessage("steer")}
-                      className="rounded-full px-4"
-                    >
-                      <Send />
-                      <span>Steer</span>
-                    </Button>
-                    <Button
-                      size="lg"
-                      variant="secondary"
-                      isDisabled={!props.draft.trim() || props.sending}
-                      onPress={() => props.onSendMessage("queue")}
-                      className="rounded-full px-4"
-                    >
-                      <ListPlus />
-                      <span>Queue</span>
-                    </Button>
-                    <Button
-                      size="lg"
-                      variant="secondary"
-                      isIconOnly
-                      aria-label="Stop active run"
-                      data-shortcut="run.stop"
-                      onPress={props.onInterrupt}
-                      className="rounded-full"
-                    >
-                      <Square className="fill-current" />
-                    </Button>
-                  </>
-                ) : (
-                  <Button
-                    size="lg"
-                    variant="primary"
-                    isIconOnly
-                    aria-label="Send"
-                    isDisabled={!props.draft.trim() || props.sending}
-                    onPress={() => props.onSendMessage("send")}
-                    className="btn-solid rounded-full"
-                  >
-                    <ArrowUp />
-                  </Button>
-                )}
-              </div>
-            </div>
-          </Surface>
-        </div>
+        <ChatComposer
+          draft={props.draft}
+          onDraftChange={props.onDraftChange}
+          running={Boolean(activeRun)}
+          sending={props.sending}
+          queued={thread?.queuedCommands ?? []}
+          availableRepos={props.availableRepos}
+          onSend={(mode) => props.onSendMessage(mode)}
+          onInterrupt={props.onInterrupt}
+          onCancelQueued={(cmd) => props.onCancelQueued(cmd.id)}
+          onSendQueuedNow={(cmd) => props.onSendQueuedNow(cmd.id, cmd.text)}
+          onEditQueued={(cmd) => {
+            props.onCancelQueued(cmd.id);
+            const current = props.draft.trim();
+            props.onDraftChange(current ? `${cmd.text}\n\n${current}` : cmd.text);
+            focusComposer();
+          }}
+          onLeave={() => scrollRef.current?.focus()}
+          focusSeq={composerFocusSeq}
+        />
       </div>
 
       {/* Manual settlement: acknowledge each open obligation */}
@@ -733,24 +393,12 @@ export function ThreadPane(props: ThreadPaneProps) {
   );
 }
 
-function MentionKindIcon({ kind }: { kind: MentionKind }) {
-  switch (kind) {
-    case "model":
-      return <Cpu aria-hidden="true" className="size-4 shrink-0 text-muted" />;
-    case "effort":
-      return <Gauge aria-hidden="true" className="size-4 shrink-0 text-muted" />;
-    case "repo":
-      return <ResourceTypeIcon type="github_repo" />;
-    case "pr":
-      return <ResourceTypeIcon type="github_pr" />;
-    case "issue":
-      return <ResourceTypeIcon type="github_issue" />;
-    case "file":
-      return <ResourceTypeIcon type="artifact" />;
-    case "emulator":
-    case "service":
-      return <ResourceTypeIcon type="mockingbird_fleet" />;
-    case "url":
-      return <ResourceTypeIcon type="url" />;
-  }
+/** Jumps to the latest message when the user sends one, even if they had scrolled up to read. */
+function ScrollToBottomOnSend(props: { readonly thread: ThreadSnapshot }) {
+  const { scrollToBottom } = useChatConversation();
+  const last = props.thread.messages[props.thread.messages.length - 1];
+  useEffect(() => {
+    if (last?.role === "user") scrollToBottom("smooth");
+  }, [last?.id, last?.role, scrollToBottom]);
+  return null;
 }

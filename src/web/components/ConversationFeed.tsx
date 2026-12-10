@@ -1,16 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { Button, Spinner } from "@heroui/react";
-import {
-  ArrowUp,
-  ArrowUpRight,
-  CircleAlert,
-  CircleCheck,
-  CornerDownRight,
-  ListPlus,
-  MousePointerClick,
-  Pencil,
-  X,
-} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState, type MouseEvent } from "react";
+import { Alert, Button, CloseButton } from "@heroui/react";
+import { ChatMessage } from "@heroui-pro/react/chat-message";
+import { ChatMessageActions } from "@heroui-pro/react/chat-message-actions";
+import { ChatSource } from "@heroui-pro/react/chat-source";
+import { ChatTool, ChatToolGroup } from "@heroui-pro/react/chat-tool";
+import { Markdown, StreamMarkdown } from "@heroui-pro/react/markdown";
+import { TextShimmer } from "@heroui-pro/react/text-shimmer";
+import { ArrowUpRight, CornerDownRight, MousePointerClick } from "lucide-react";
 import { formatUserActionMessage, parseUserActionMessage, splitA2uiSegments } from "../../domain/a2ui.ts";
 import {
   buildConversationFeed,
@@ -19,21 +15,18 @@ import {
   type FeedEntry,
   type SubAgentResult,
 } from "../../domain/conversation-feed.ts";
-import { resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
-import { resourceLinkClick, useResourceOpener } from "../resource-opener.ts";
-import type {
-  QueuedCommand,
-  ThreadMessage,
-  ThreadSnapshot,
-  ThreadSummary,
-  TimelineItem,
-} from "../../domain/thread.ts";
-import { ApprovalPromptCard, MessageCard } from "#ui-kit";
-import { humanizeToolName, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
-import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer, usePresence } from "../ui/motion.tsx";
 import { formatDurationSeconds } from "../../domain/cost.ts";
-import { MarkdownView } from "./MarkdownView.tsx";
+import { resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
+import type { ApprovalRequest, ThreadMessage, ThreadSnapshot, ThreadSummary, TimelineItem } from "../../domain/thread.ts";
+import { resourceLinkClick, useResourceOpener } from "../resource-opener.ts";
+import { humanizeToolName, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
 import { A2uiBlock } from "./A2uiSurface.tsx";
+
+/**
+ * The conversation, built from HeroUI Pro's AI components: `ChatMessage` turns with `Markdown` /
+ * `StreamMarkdown`, `ChatToolGroup` + `ChatTool` for agent steps and approvals, `ChatSource` chips for
+ * resources and `ChatMessageActions`. It renders inside `ChatConversation.Content` (see ThreadPane).
+ */
 
 const DISMISSED_KEY = "starling:dismissed-errors";
 const MAX_DISMISSED = 300;
@@ -82,134 +75,18 @@ export interface ConversationFeedProps {
   /** Sends a message on the user's behalf (A2UI actions). */
   readonly onSendText: (text: string) => void;
   readonly onMessageContextMenu?: (e: MouseEvent<HTMLElement>, message: ThreadMessage) => void;
-  /** Queued follow-ups: drop one, pull it back into the composer, or send it right now (steers the active run). */
-  readonly onCancelQueued?: (command: QueuedCommand) => void;
-  readonly onEditQueued?: (command: QueuedCommand) => void;
-  readonly onSendQueuedNow?: (command: QueuedCommand) => void;
 }
 
 export function ConversationFeed(props: ConversationFeedProps) {
   const { thread } = props;
   const { dismissed, dismiss } = useDismissedErrors(thread.id);
   const feed = useMemo(() => buildConversationFeed(thread, dismissed), [thread, dismissed]);
-
   return (
     <>
       {feed.map((entry) => (
         <FeedRow key={entry.key} entry={entry} {...props} onDismiss={dismiss} />
       ))}
-
-      <QueuedCommands
-        commands={thread.queuedCommands}
-        onCancel={props.onCancelQueued}
-        onEdit={props.onEditQueued}
-        onSendNow={props.onSendQueuedNow}
-      />
     </>
-  );
-}
-
-const QUEUE_ACTION_CLASS =
-  "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-default hover:text-foreground focus-visible:outline-2 focus-visible:outline-accent";
-
-/** Follow-ups waiting for the active run. Each can be sent now, edited, or removed. */
-const queuedKey = (command: QueuedCommand) => command.id;
-
-function QueuedCommands(props: {
-  readonly commands: readonly QueuedCommand[];
-  readonly onCancel?: (command: QueuedCommand) => void;
-  readonly onEdit?: (command: QueuedCommand) => void;
-  readonly onSendNow?: (command: QueuedCommand) => void;
-}) {
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const count = props.commands.length;
-  // Removed or sent messages fold out of the list instead of vanishing.
-  const { entries, animateEnter } = usePresence(props.commands, queuedKey);
-  return (
-    <Collapse open={count > 0}>
-      <div
-        ref={listRef}
-        aria-label="Queued messages"
-        role="region"
-        className="rounded-xl border border-border/70 px-2 py-1.5 text-xs text-muted"
-      >
-        <div className="flex min-h-7 items-center gap-1.5 px-1 font-medium text-foreground/80">
-          <ListPlus aria-hidden="true" className="size-3.5" />
-          <span>Queued</span>
-          <AnimatedCount value={count} className="tabular-nums" />
-          {count > 1 && props.onCancel && (
-            <button
-              type="button"
-              onClick={() => props.commands.forEach((cmd) => props.onCancel?.(cmd))}
-              className="ml-auto rounded-md px-1.5 py-0.5 font-normal text-muted transition-colors hover:bg-default hover:text-foreground"
-            >
-              Clear all
-            </button>
-          )}
-        </div>
-        <FlipLayer containerRef={listRef}>
-          <div role="list">
-            {entries.map(({ key, item: cmd, present }) => (
-              <Collapse
-                key={key}
-                open={present}
-                appear={animateEnter}
-                data-flip-id={present ? cmd.id : undefined}
-                data-flip-group="queued"
-              >
-                <div
-                  role={present ? "listitem" : undefined}
-                  aria-hidden={present ? undefined : true}
-                  className="group flex min-h-8 items-center gap-2 rounded-lg pr-0.5 pl-1 transition-colors hover:bg-default/50"
-                >
-                  <span className="w-4 shrink-0 text-center tabular-nums text-muted/70">
-                    {present ? props.commands.indexOf(cmd) + 1 : ""}
-                  </span>
-                  <span title={cmd.text} className="min-w-0 flex-1 truncate text-foreground/85">
-                    {cmd.text}
-                  </span>
-                  <span className="flex shrink-0 items-center opacity-100 transition-opacity md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100">
-                    {props.onSendNow && (
-                      <button
-                        type="button"
-                        aria-label={`Send now: ${cmd.text}`}
-                        title="Send now (steer the current run)"
-                        onClick={() => props.onSendNow?.(cmd)}
-                        className={QUEUE_ACTION_CLASS}
-                      >
-                        <ArrowUp aria-hidden="true" className="size-3.5" />
-                      </button>
-                    )}
-                    {props.onEdit && (
-                      <button
-                        type="button"
-                        aria-label={`Edit queued message: ${cmd.text}`}
-                        title="Edit (move back to the composer)"
-                        onClick={() => props.onEdit?.(cmd)}
-                        className={QUEUE_ACTION_CLASS}
-                      >
-                        <Pencil aria-hidden="true" className="size-3.5" />
-                      </button>
-                    )}
-                    {props.onCancel && (
-                      <button
-                        type="button"
-                        aria-label={`Remove queued message: ${cmd.text}`}
-                        title="Remove from queue"
-                        onClick={() => props.onCancel?.(cmd)}
-                        className={QUEUE_ACTION_CLASS}
-                      >
-                        <X aria-hidden="true" className="size-3.5" />
-                      </button>
-                    )}
-                  </span>
-                </div>
-              </Collapse>
-            ))}
-          </div>
-        </FlipLayer>
-      </div>
-    </Collapse>
   );
 }
 
@@ -220,11 +97,8 @@ function FeedRow(props: ConversationFeedProps & { readonly entry: FeedEntry; rea
       return <StepsGroup items={entry.items} threadsById={props.threadsById} onSelectThread={props.onSelectThread} />;
     case "approval":
       return (
-        <ApprovalPromptCard
-          title={entry.approval.title}
-          description={entry.approval.description}
-          command={entry.approval.command}
-          status={entry.approval.status}
+        <ApprovalTool
+          approval={entry.approval}
           busy={props.sending}
           onApprove={() => props.onResolveApproval(entry.approval.id, "approved")}
           onDeny={() => props.onResolveApproval(entry.approval.id, "denied")}
@@ -232,112 +106,108 @@ function FeedRow(props: ConversationFeedProps & { readonly entry: FeedEntry; rea
       );
     case "error":
       return (
-        <div
-          role="alert"
-          data-feed-error={entry.key}
-          className="flex items-start gap-2.5 rounded-xl border border-danger/25 bg-danger-soft/20 py-2 pr-1.5 pl-3"
-        >
-          <CircleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-danger" />
-          <div className="min-w-0 flex-1 space-y-1">
-            <p className="text-sm font-medium text-foreground md:text-[0.8125rem]">{entry.title}</p>
-            <p className="text-sm break-words text-muted md:text-xs">{entry.message}</p>
+        <Alert status="danger" data-feed-error={entry.key} className="rounded-xl">
+          <Alert.Indicator />
+          <Alert.Content className="min-w-0">
+            <Alert.Title>{entry.title}</Alert.Title>
+            <Alert.Description className="break-words">{entry.message}</Alert.Description>
             {entry.budget && props.onOpenUsage && (
-              <Button size="sm" variant="secondary" onPress={props.onOpenUsage} className="mt-1">
+              <Button size="sm" variant="secondary" onPress={props.onOpenUsage} className="mt-2 self-start">
                 Usage &amp; limits
               </Button>
             )}
-          </div>
-          <button
-            type="button"
-            aria-label="Dismiss error"
-            onClick={() => props.onDismiss(entry.key)}
-            className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-default hover:text-foreground"
-          >
-            <X className="size-4" />
-          </button>
-        </div>
+          </Alert.Content>
+          <CloseButton aria-label="Dismiss error" onPress={() => props.onDismiss(entry.key)} />
+        </Alert>
       );
     case "message":
       return <MessageRow message={entry.message} {...props} />;
   }
 }
 
+/** Resources mentioned in a message, as citation-style chips that open in the resource viewer. */
+function ResourceSources(props: { readonly resources: readonly ResourceAssociation[]; readonly threadId: string }) {
+  const opener = useResourceOpener();
+  if (props.resources.length === 0) return null;
+  return (
+    <div className="mt-1.5 flex flex-wrap gap-1.5">
+      {props.resources.map((res) => (
+        <ChatSource key={res.id} href={resolveResourceDestinationUrl(res, props.threadId)} title={res.displayName} enablePreview={false}>
+          <ChatSource.Trigger onClick={resourceLinkClick(opener, res, props.threadId)}>
+            <ChatSource.Icon>
+              <ResourceTypeIcon type={res.type} className="size-3.5" />
+            </ChatSource.Icon>
+            <ChatSource.Title>{res.displayName}</ChatSource.Title>
+            <ResourceStateGlyph resource={res} />
+          </ChatSource.Trigger>
+        </ChatSource>
+      ))}
+    </div>
+  );
+}
+
 function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMessage }) {
   const { message: msg, thread } = props;
-  const opener = useResourceOpener();
   const timestamp = new Date(msg.createdAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-
-  if (msg.role === "user") {
-    const action = parseUserActionMessage(msg.text);
-    if (action) {
-      const detail = Object.entries(action.context)
-        .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
-        .join(" · ");
-      return (
-        <div className="flex justify-end" title={timestamp}>
-          <span className="inline-flex max-w-[88%] items-center gap-1.5 truncate rounded-full bg-default/70 px-3 py-1 text-xs text-muted">
-            <MousePointerClick aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="font-medium text-foreground/85">{action.name}</span>
-            {detail && <span className="truncate">{detail}</span>}
-          </span>
-        </div>
-      );
-    }
-    const sub = parseSubAgentResult(msg.text);
-    if (sub) {
-      return (
-        <SubAgentResultCard
-          result={sub}
-          summary={props.threadsById.get(sub.threadId)}
-          onSelectThread={props.onSelectThread}
-        />
-      );
-    }
-  }
-
   const inlineResources = (msg.inlineResourceIds ?? [])
     .map((id) => thread.resources.find((r) => r.id === id))
     .filter((r): r is ResourceAssociation => r !== undefined);
-  const segments = msg.role === "assistant" ? splitA2uiSegments(msg.text) : null;
-  const text = segments
-    ? segments
-        .filter((s) => s.kind === "markdown")
-        .map((s) => (s.kind === "markdown" ? s.text : ""))
-        .join("\n\n")
-    : msg.text;
-  const surfaces = segments?.filter((s) => s.kind === "a2ui") ?? [];
+  const onContextMenu = (e: MouseEvent<HTMLElement>) => props.onMessageContextMenu?.(e, msg);
 
+  if (msg.role === "user") {
+    const sub = parseSubAgentResult(msg.text);
+    if (sub) {
+      return <SubAgentResultTool result={sub} summary={props.threadsById.get(sub.threadId)} onSelectThread={props.onSelectThread} />;
+    }
+    const action = parseUserActionMessage(msg.text);
+    return (
+      <ChatMessage.User data-message-id={msg.id} title={timestamp} onContextMenu={onContextMenu}>
+        <ChatMessage.Bubble>
+          <ChatMessage.Content className="break-words whitespace-pre-wrap">
+            {action ? (
+              <span className="inline-flex items-center gap-1.5">
+                <MousePointerClick aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
+                <span className="font-medium">{action.name}</span>
+                {Object.keys(action.context).length > 0 && (
+                  <span className="text-muted">
+                    {Object.entries(action.context)
+                      .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+                      .join(" · ")}
+                  </span>
+                )}
+              </span>
+            ) : (
+              msg.text
+            )}
+          </ChatMessage.Content>
+        </ChatMessage.Bubble>
+        <ResourceSources resources={inlineResources} threadId={thread.id} />
+      </ChatMessage.User>
+    );
+  }
+
+  // Assistant (and system) turns: no persona, no byline — the text is the message.
+  const segments = splitA2uiSegments(msg.text);
+  const text = segments
+    .map((s) => (s.kind === "markdown" ? s.text : ""))
+    .filter((s) => s.length > 0)
+    .join("\n\n");
+  const surfaces = segments.filter((s) => s.kind === "a2ui");
+  const hasText = text.trim().length > 0;
   return (
-    <div data-message-id={msg.id} onContextMenu={(e) => props.onMessageContextMenu?.(e, msg)}>
-      <MessageCard
-        role={msg.role}
-        text={text}
-        streaming={msg.streaming}
-        timestamp={timestamp}
-        footer={
-          inlineResources.length > 0 ? (
-            <>
-              {inlineResources.map((res) => (
-                <a
-                  key={res.id}
-                  href={resolveResourceDestinationUrl(res, thread.id)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={resourceLinkClick(opener, res, thread.id)}
-                  className="inline-flex min-h-9 max-w-full items-center gap-2 rounded-xl border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-default/60 md:min-h-8 md:text-xs"
-                >
-                  <ResourceTypeIcon type={res.type} />
-                  <span className="truncate">{res.displayName}</span>
-                  <ResourceStateGlyph resource={res} />
-                  <ArrowUpRight aria-hidden="true" className="size-3.5 shrink-0 text-muted" />
-                </a>
-              ))}
-            </>
-          ) : undefined
-        }
-      >
-        {surfaces.length > 0 &&
-          surfaces.map((s, i) =>
+    <ChatMessage.Assistant data-message-id={msg.id} title={timestamp} onContextMenu={onContextMenu}>
+      <ChatMessage.Body>
+        <ChatMessage.Content aria-busy={msg.streaming || undefined}>
+          {msg.streaming ? (
+            hasText ? (
+              <StreamMarkdown isStreaming>{text}</StreamMarkdown>
+            ) : (
+              <TextShimmer className="text-muted">Thinking…</TextShimmer>
+            )
+          ) : (
+            hasText && <Markdown>{text}</Markdown>
+          )}
+          {surfaces.map((s, i) =>
             s.kind === "a2ui" ? (
               <A2uiBlock
                 key={i}
@@ -347,8 +217,87 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
               />
             ) : null,
           )}
-      </MessageCard>
-    </div>
+        </ChatMessage.Content>
+        <ResourceSources resources={inlineResources} threadId={thread.id} />
+        {!msg.streaming && hasText && (
+          <ChatMessageActions>
+            <ChatMessageActions.Copy
+              aria-label="Copy message"
+              tooltip="Copy"
+              onPress={() => void navigator.clipboard?.writeText(text).catch(() => {})}
+            />
+          </ChatMessageActions>
+        )}
+      </ChatMessage.Body>
+    </ChatMessage.Assistant>
+  );
+}
+
+/** A sub-agent's report back to its parent: a tool result whose output is the sub-agent's answer. */
+function SubAgentResultTool(props: {
+  readonly result: SubAgentResult;
+  readonly summary: ThreadSummary | undefined;
+  readonly onSelectThread?: (threadId: string) => void;
+}) {
+  const failed = props.result.status === "failed";
+  return (
+    <ChatTool state={failed ? "output-error" : "output-available"} isExpandable>
+      <ChatTool.Trigger>
+        <ChatTool.StatusIcon />
+        <span className="shrink-0">Sub-agent {failed ? "failed" : "finished"}</span>
+        <span className="truncate font-medium">{props.summary?.title ?? props.result.title}</span>
+      </ChatTool.Trigger>
+      <ChatTool.Content>
+        <Markdown>{props.result.body}</Markdown>
+        {props.onSelectThread && (
+          <Button size="sm" variant="secondary" className="mt-2 self-start" onPress={() => props.onSelectThread?.(props.result.threadId)}>
+            Open thread
+            <ArrowUpRight aria-hidden="true" className="size-3.5" />
+          </Button>
+        )}
+      </ChatTool.Content>
+    </ChatTool>
+  );
+}
+
+/** An agent request that needs the user: a tool call waiting for approval, then its outcome. */
+function ApprovalTool(props: {
+  readonly approval: ApprovalRequest;
+  readonly busy: boolean;
+  readonly onApprove: () => void;
+  readonly onDeny: () => void;
+}) {
+  const { approval } = props;
+  const pending = approval.status === "pending";
+  return (
+    <ChatTool
+      state={pending ? "requires-action" : approval.status === "approved" ? "output-available" : "output-error"}
+      defaultExpanded={pending}
+      isExpandable
+      data-approval-id={approval.id}
+    >
+      <ChatTool.Trigger>
+        <ChatTool.StatusIcon />
+        <span className="truncate">{approval.title}</span>
+        {!pending && <span className="shrink-0 text-muted">· {approval.status === "approved" ? "Approved" : "Denied"}</span>}
+      </ChatTool.Trigger>
+      <ChatTool.Content>
+        <p className="text-sm text-muted">{approval.description}</p>
+        {approval.command && <ChatTool.Args label="Command" argsText={approval.command} />}
+        {pending && (
+          <ChatTool.Approval>
+            <ChatTool.ApprovalActions>
+              <ChatTool.Reject isDisabled={props.busy} onPress={props.onDeny}>
+                Deny
+              </ChatTool.Reject>
+              <ChatTool.Approve isDisabled={props.busy} onPress={props.onApprove}>
+                Approve
+              </ChatTool.Approve>
+            </ChatTool.ApprovalActions>
+          </ChatTool.Approval>
+        )}
+      </ChatTool.Content>
+    </ChatTool>
   );
 }
 
@@ -376,64 +325,6 @@ function SubAgentLine(props: {
   );
 }
 
-function SubAgentResultCard(props: {
-  readonly result: SubAgentResult;
-  readonly summary: ThreadSummary | undefined;
-  readonly onSelectThread?: (threadId: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const failed = props.result.status === "failed";
-  return (
-    <div className="rounded-xl border border-border/70 px-3 py-2">
-      <div className="flex items-center gap-2 text-xs">
-        <button
-          type="button"
-          aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left text-muted hover:text-foreground"
-        >
-          <DisclosureChevron open={open} className="size-3.5" />
-          {failed ? (
-            <CircleAlert aria-hidden="true" className="size-3.5 shrink-0 text-danger" />
-          ) : (
-            <CircleCheck aria-hidden="true" className="size-3.5 shrink-0" />
-          )}
-          <span className="shrink-0">Sub-agent {failed ? "failed" : "finished"}</span>
-          <span className="truncate font-medium text-foreground/85">{props.summary?.title ?? props.result.title}</span>
-        </button>
-        {props.onSelectThread && (
-          <button
-            type="button"
-            onClick={() => props.onSelectThread?.(props.result.threadId)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-default hover:text-foreground"
-          >
-            Open
-            <ArrowUpRight aria-hidden="true" className="size-3" />
-          </button>
-        )}
-      </div>
-      <Collapse open={open} lazy>
-        <div className="mt-2 border-t border-border/60 pt-2">
-          <MarkdownView text={props.result.body} />
-        </div>
-      </Collapse>
-    </div>
-  );
-}
-
-function StepStatusGlyph(props: { readonly status: TimelineItem["status"] }) {
-  switch (props.status) {
-    case "running":
-      return <Spinner size="sm" className="size-3" />;
-    case "failed":
-      return <CircleAlert role="img" aria-label="Failed" className="size-3.5 shrink-0 text-danger" />;
-    case "waiting_approval":
-      return <CircleAlert role="img" aria-label="Needs approval" className="size-3.5 shrink-0 text-warning" />;
-    default:
-      return <CircleCheck role="img" aria-label="Done" className="size-3.5 shrink-0 text-muted/70" />;
-  }
-}
-
 /** A step running longer than this shows its time in amber, so a stuck step stands out. */
 const SLOW_STEP_MS = 60_000;
 
@@ -455,35 +346,62 @@ function stepElapsedMs(item: TimelineItem, now: number): number {
 }
 
 /** "12s", "2m 5s" — only once a step has taken at least a second, so instant steps stay quiet. */
-function StepDuration(props: { readonly ms: number; readonly running: boolean; readonly className?: string }) {
+function StepDuration(props: { readonly ms: number; readonly running: boolean }) {
   if (props.ms < 1000) return null;
   const slow = props.running && props.ms >= SLOW_STEP_MS;
   return (
     <span
       title={props.running ? "Running for" : "Took"}
-      className={`shrink-0 tabular-nums ${slow ? "text-warning" : "text-muted/80"} ${props.className ?? ""}`}
+      className={`ml-auto shrink-0 pl-2 tabular-nums ${slow ? "text-warning" : "text-muted/80"}`}
     >
       {formatDurationSeconds(props.ms / 1000)}
     </span>
   );
 }
 
+const TOOL_STATE: Record<TimelineItem["status"], "input-available" | "output-available" | "output-error" | "requires-action"> = {
+  running: "input-available",
+  completed: "output-available",
+  failed: "output-error",
+  waiting_approval: "requires-action",
+};
+
+/** One agent step (tool call, checkpoint, recovery) as a ChatTool: status, name, duration, output. */
+function StepTool(props: { readonly item: TimelineItem; readonly now: number }) {
+  const { item } = props;
+  const failed = item.status === "failed";
+  const detail = item.output ?? item.diff;
+  const hasDetail = Boolean(item.summary || detail);
+  return (
+    <ChatTool state={TOOL_STATE[item.status]} isExpandable={hasDetail} data-step-id={item.id}>
+      <ChatTool.Trigger>
+        <ChatTool.StatusIcon />
+        <span className="truncate">{humanizeToolName(item.title)}</span>
+        <StepDuration ms={stepElapsedMs(item, props.now)} running={item.status === "running"} />
+      </ChatTool.Trigger>
+      {hasDetail && (
+        <ChatTool.Content>
+          {item.summary && !failed && <p className="text-xs text-muted">{item.summary}</p>}
+          {detail && <ChatTool.Result label={item.diff && !item.output ? "Diff" : "Output"} value={detail} />}
+          {failed && <ChatTool.Error label="Error" errorText={item.summary ?? "Failed"} />}
+        </ChatTool.Content>
+      )}
+    </ChatTool>
+  );
+}
+
 /**
- * Agent steps (tool calls, checkpoints, recoveries) collapse into a single quiet line:
- * "6 steps · 1 failed". Sub-agents spawned in the group stay visible underneath.
+ * Consecutive agent steps collapse into one quiet `ChatToolGroup` line — "6 steps · 1 failed · 12s",
+ * or the running step's name with a live timer. Sub-agents spawned in the group stay visible below.
  */
 function StepsGroup(props: {
   readonly items: readonly TimelineItem[];
   readonly threadsById: ReadonlyMap<string, ThreadSummary>;
   readonly onSelectThread?: (threadId: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const [detailId, setDetailId] = useState<string | null>(null);
   const running = props.items.filter((i) => i.status === "running");
   const failed = props.items.filter((i) => i.status === "failed").length;
-  const children = props.items
-    .map((i) => childThreadIdFromStep(i))
-    .filter((id): id is string => id !== null);
+  const children = props.items.map((i) => childThreadIdFromStep(i)).filter((id): id is string => id !== null);
   const current = running[running.length - 1];
   const now = useNow(running.length > 0);
   const groupMs = current
@@ -492,56 +410,20 @@ function StepsGroup(props: {
 
   return (
     <div className="w-full min-w-0">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="flex min-h-7 w-full min-w-0 items-center gap-2 rounded-lg px-2 text-left text-xs text-muted transition-colors hover:bg-default/60 hover:text-foreground"
-      >
-        <DisclosureChevron open={open} className="size-3.5" />
-        {current ? <Spinner size="sm" className="size-3" /> : null}
-        <span className="truncate">
-          {current
-            ? humanizeToolName(current.title)
-            : `${props.items.length} ${props.items.length === 1 ? "step" : "steps"}`}
-        </span>
-        {failed > 0 && <span className="shrink-0 text-danger">· {failed} failed</span>}
-        <StepDuration ms={groupMs} running={Boolean(current)} className="ml-auto pr-1" />
-      </button>
-
-      <Collapse open={open} lazy>
-        <ul className="mt-0.5 ml-3.5 space-y-px border-l border-border/70 pl-2">
-          {props.items.map((item) => {
-            const hasDetail = Boolean(item.summary || item.output || item.diff);
-            const expanded = detailId === item.id;
-            return (
-              <li key={item.id}>
-                <button
-                  type="button"
-                  disabled={!hasDetail}
-                  aria-expanded={hasDetail ? expanded : undefined}
-                  onClick={() => setDetailId(expanded ? null : item.id)}
-                  className="flex min-h-6 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left text-xs text-foreground/80 transition-colors enabled:hover:bg-default/60"
-                >
-                  <StepStatusGlyph status={item.status} />
-                  <span className="truncate">{humanizeToolName(item.title)}</span>
-                  <StepDuration ms={stepElapsedMs(item, now)} running={item.status === "running"} className="ml-auto" />
-                </button>
-                <Collapse open={expanded} lazy>
-                  <div className="my-1 ml-5 space-y-1">
-                    {item.summary && <p className="text-xs text-muted">{item.summary}</p>}
-                    {(item.output || item.diff) && (
-                      <pre className="max-h-52 overflow-auto rounded-lg border border-border/70 bg-surface-secondary px-2.5 py-2 font-mono text-[0.6875rem] leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                        {item.output ?? item.diff}
-                      </pre>
-                    )}
-                  </div>
-                </Collapse>
-              </li>
-            );
-          })}
-        </ul>
-      </Collapse>
+      <ChatToolGroup active={Boolean(current)}>
+        <ChatToolGroup.Trigger>
+          <span className="truncate">
+            {current ? humanizeToolName(current.title) : `${props.items.length} ${props.items.length === 1 ? "step" : "steps"}`}
+          </span>
+          {failed > 0 && <span className="shrink-0 pl-1 text-danger">· {failed} failed</span>}
+          <StepDuration ms={groupMs} running={Boolean(current)} />
+        </ChatToolGroup.Trigger>
+        <ChatToolGroup.Content>
+          {props.items.map((item) => (
+            <StepTool key={item.id} item={item} now={now} />
+          ))}
+        </ChatToolGroup.Content>
+      </ChatToolGroup>
 
       {children.length > 0 && (
         <div className="mt-0.5 space-y-px">

@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Three independent jobs run in parallel; `verify` is the single required status check that gates them.
-# No deploy secrets are used (HEROUI_AUTH_TOKEN is optional).
+# No deploy secrets are used; HEROUI_AUTH_TOKEN installs the licensed HeroUI Pro chat components.
 jobs:
   typecheck:
     runs-on: ubuntu-latest

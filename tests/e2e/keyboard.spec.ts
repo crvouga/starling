@@ -134,7 +134,7 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(composer).toBeFocused();
 
     await composer.press("Escape");
-    await expect(page.getByRole("region", { name: "Conversation" })).toBeFocused();
+    await expect(page.getByRole("log", { name: "Conversation" })).toBeFocused();
 
     await page.keyboard.press("g");
     await page.keyboard.press("t");

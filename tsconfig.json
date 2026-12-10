@@ -34,5 +34,5 @@
     "vitest.config.ts",
     "playwright.config.ts"
   ],
-  "exclude": ["dist", "node_modules", "src/web/ui/pro-kit.tsx"]
+  "exclude": ["dist", "node_modules"]
 }

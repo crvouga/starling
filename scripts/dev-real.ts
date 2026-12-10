@@ -30,7 +30,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
@@ -96,15 +96,44 @@ function portFree(p: number): Promise<boolean> {
 // ---------------------------------------------------------------------------
 // Setup: each step fixes itself when it can, and otherwise prints the exact fix.
 // ---------------------------------------------------------------------------
+/** Where local dev keeps the HeroUI Pro license token (outside every checkout, mode 600). */
+const HEROUI_TOKEN_FILE = resolve(homedir(), ".config/starling/heroui-auth-token");
+/** Present only when the licensed package (not the unlicensed stub) is installed. */
+const HEROUI_PRO_COMPONENTS = resolve("node_modules/@heroui-pro/react/dist/components");
+
+function herouiToken(): string | undefined {
+  if (process.env.HEROUI_AUTH_TOKEN) return process.env.HEROUI_AUTH_TOKEN;
+  try {
+    return readFileSync(HEROUI_TOKEN_FILE, "utf8").trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function ensureDependencies(): void {
   const lock = readFileSync("package-lock.json");
   const stamp = createHash("sha256").update(lock).update(process.versions.modules).digest("hex");
   const stampFile = resolve("node_modules/.starling-install");
   const current = existsSync(stampFile) ? readFileSync(stampFile, "utf8") : "";
-  if (current === stamp && existsSync(WRANGLER) && existsSync(VITE)) return;
+  if (current === stamp && existsSync(WRANGLER) && existsSync(VITE) && existsSync(HEROUI_PRO_COMPONENTS)) return;
+  // The chat UI is HeroUI Pro; its postinstall downloads the licensed build with this token.
+  const token = herouiToken();
+  if (!token) {
+    fail([
+      "HeroUI Pro token not found (the chat UI is built on @heroui-pro/react).",
+      `Save it once with: (umask 077; mkdir -p ~/.config/starling && printf %s "<token>" > ${HEROUI_TOKEN_FILE})`,
+      "or export HEROUI_AUTH_TOKEN. The same token is the HEROUI_AUTH_TOKEN GitHub Actions secret.",
+    ]);
+  }
   step("Installing dependencies (npm ci)…");
-  const r = spawnSync("npm", ["ci", "--no-audit", "--no-fund"], { stdio: "inherit" });
+  const r = spawnSync("npm", ["ci", "--no-audit", "--no-fund"], {
+    stdio: "inherit",
+    env: { ...process.env, HEROUI_AUTH_TOKEN: token },
+  });
   if (r.status !== 0) fail(["`npm ci` failed (see above)."]);
+  if (!existsSync(HEROUI_PRO_COMPONENTS)) {
+    fail(["@heroui-pro/react installed without its licensed build. Check the token, then rerun."]);
+  }
   writeFileSync(stampFile, stamp);
 }
 
