@@ -149,7 +149,7 @@ export function KeyboardProvider(props: { readonly children: ReactNode }) {
           );
           if (action) {
             e.preventDefault();
-            enabledHandler(action.id)?.run();
+            enabledHandler(action.id)?.run(result.shortcut);
             return;
           }
         } else if (result.kind === "pending") {
@@ -176,7 +176,7 @@ export function KeyboardProvider(props: { readonly children: ReactNode }) {
           if (!shortcutMatches(shortcut, e, platform)) continue;
           e.preventDefault();
           e.stopPropagation();
-          handler.run();
+          handler.run(shortcut);
           return;
         }
       }

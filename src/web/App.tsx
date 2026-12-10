@@ -13,12 +13,21 @@ import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
 import { Bird, CircleAlert, Gauge, GitBranch, Moon, Settings, Sun, UserRound } from "lucide-react";
 import { formatUsd } from "../domain/cost.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../domain/lifecycle.ts";
+import { resolveResourceDestinationUrl, type ResourceAssociation } from "../domain/resources.ts";
 import {
-  isKnownUnframeableUrl,
-  resolveResourceDestinationUrl,
-  type ResourceAssociation,
-  type ResourceRole,
-} from "../domain/resources.ts";
+  activeResourceId,
+  closeTab,
+  cycleTab,
+  forgetResource,
+  goBack,
+  goForward,
+  newTab,
+  openResource,
+  reopenClosedTab,
+  selectTabAt,
+  setViewerVisible,
+  type ViewerTabs,
+} from "../domain/viewer-tabs.ts";
 import { DEFAULT_USER_PREFERENCES } from "../domain/types.ts";
 import type { ThemeMode, UserPreferences } from "../domain/types.ts";
 import type { ThreadSummary } from "../domain/thread.ts";
@@ -61,8 +70,9 @@ import {
   type ActionHandlers,
 } from "./keyboard/keyboard-context.ts";
 import { primaryShortcut } from "./keyboard/catalog.ts";
-import { ResourceViewer, type ResourceViewerState } from "./components/ResourceViewer.tsx";
+import { ResourceViewer } from "./components/ResourceViewer.tsx";
 import { isSignedPreview, ResourceOpenerContext, type ResourceOpener } from "./resource-opener.ts";
+import { useViewerPages, useViewerTabs } from "./viewer-state.ts";
 import { KeyboardProvider } from "./keyboard/KeyboardProvider.tsx";
 import { focusPaneItem } from "./keyboard/list-navigation.ts";
 import { IconButton } from "./ui/icons.tsx";
@@ -71,6 +81,7 @@ const ENV_CLERK_PUBLISHABLE_KEY =
   (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined)?.trim() || null;
 
 const NO_PARAMS: Record<string, never> = {};
+const NO_RESOURCES: readonly ResourceAssociation[] = [];
 
 const EMPTY_THREADS: ThreadsBySectionResult = {
   attention: [],
@@ -746,19 +757,21 @@ function WorkspaceShell(props: WorkspaceProps) {
   // Active thread & usage summary read straight from local SQLite WASM (<1ms, zero network request!)
   const activeThread = useQuery(getThreadSnapshot, { threadId: selectedThreadId }, null);
 
-  // ---- Resource viewer: a resource's URL beside the conversation (one per thread) ----
-  const [viewers, setViewers] = useState<Record<string, ResourceViewerState>>({});
-  const viewerOpenSeq = useRef(0);
-  const activeViewer = selectedThreadId ? (viewers[selectedThreadId] ?? null) : null;
-  const closeViewer = useCallback((threadId: string) => {
-    setViewers((prev) => {
-      if (!(threadId in prev)) return prev;
-      const next = { ...prev };
-      delete next[threadId];
-      return next;
-    });
-  }, []);
-  const openResourceInNewTab = useCallback((resource: ResourceAssociation, threadId: string) => {
+  // ---- Resource Viewer: a browser for the thread's resources, with its own tabs per thread ----
+  const viewer = useViewerTabs();
+  const updateViewerTabs = viewer.update;
+  const viewerTabs = viewer.tabsFor(selectedThreadId);
+  const threadResources =
+    activeThread && activeThread.id === selectedThreadId ? activeThread.resources : NO_RESOURCES;
+  const viewerPages = useViewerPages(selectedThreadId, threadResources, viewerTabs);
+  const viewerShown = selectedThreadId !== null && viewerTabs.visible && viewerTabs.tabs.length > 0;
+  const changeViewerTabs = useCallback(
+    (transition: (tabs: ViewerTabs) => ViewerTabs) => {
+      if (selectedThreadId) updateViewerTabs(selectedThreadId, transition);
+    },
+    [selectedThreadId, updateViewerTabs],
+  );
+  const openResourceInBrowser = useCallback((resource: ResourceAssociation, threadId: string) => {
     if (isSignedPreview(resource)) {
       // Open synchronously so the browser attributes the tab to the user's gesture, then mint the URL.
       const tab = window.open("about:blank", "_blank");
@@ -774,46 +787,19 @@ function WorkspaceShell(props: WorkspaceProps) {
     }
     window.open(resolveResourceDestinationUrl(resource, threadId), "_blank", "noopener,noreferrer");
   }, []);
+  /** Quick actions need this render's message and mutation handlers; see `runQuickAction` below. */
+  const runQuickActionRef = useRef<ResourceOpener["runAction"]>(async () => null);
   const resourceOpener = useMemo<ResourceOpener>(
     () => ({
-      open(resource, threadId, options) {
-        const href = resolveResourceDestinationUrl(resource, threadId);
-        const absolute = new URL(href, window.location.href).toString();
-        if (options?.newTab || (!isSignedPreview(resource) && isKnownUnframeableUrl(absolute))) {
-          openResourceInNewTab(resource, threadId);
-          return;
-        }
-        const seq = ++viewerOpenSeq.current;
+      open(resource, threadId, mode = "current") {
         // On phones the viewer covers the screen; get the resources drawer out of its way.
         setMobileResourcesOpen(false);
-        const update = (patch: Partial<ResourceViewerState>) =>
-          setViewers((prev) => {
-            const current = prev[threadId];
-            // A later open (or close) wins over this one's async result.
-            if (!current || seq !== viewerOpenSeq.current || current.resource.id !== resource.id) return prev;
-            return { ...prev, [threadId]: { ...current, ...patch } };
-          });
-        setViewers((prev) => ({ ...prev, [threadId]: { threadId, resource, src: null, status: "preparing" } }));
-        if (isSignedPreview(resource)) {
-          api
-            .createThreadPreview(threadId, resource.metadata.port!)
-            .then(({ url }) => update({ src: url, status: "loading" }))
-            .catch((err: unknown) =>
-              update({ status: "blocked", message: err instanceof Error ? err.message : String(err) }),
-            );
-        } else if (new URL(absolute).origin === window.location.origin) {
-          update({ src: href, status: "loading" });
-        } else {
-          api
-            .frameCheck(absolute)
-            .then((check) =>
-              update(check.embeddable ? { src: absolute, status: "loading" } : { status: "blocked", message: check.reason }),
-            )
-            .catch(() => update({ src: absolute, status: "loading" }));
-        }
+        updateViewerTabs(threadId, (tabs) => openResource(tabs, resource.id, mode));
       },
+      openInBrowser: openResourceInBrowser,
+      runAction: (resource, threadId, action) => runQuickActionRef.current(resource, threadId, action),
     }),
-    [openResourceInNewTab],
+    [updateViewerTabs, openResourceInBrowser],
   );
   const usageSummary = useQuery(getUsageSummary, NO_PARAMS, null);
 
@@ -951,7 +937,7 @@ function WorkspaceShell(props: WorkspaceProps) {
     workspaceRowWidth -
     (isDesktopSidebars && leftSidebarOpen ? leftWidth + 2 : 0) -
     (isDesktopSidebars && rightSidebarOpen ? rightWidth + 2 : 0) -
-    (isDesktopSidebars && activeViewer ? 2 : 0);
+    (isDesktopSidebars && viewerShown ? 2 : 0);
   const viewerMaxWidth = Math.max(VIEWER_MIN_WIDTH, centerWidth - THREAD_MIN_WIDTH);
   const shownViewerWidth = clamp(viewerWidth ?? centerWidth / 2, VIEWER_MIN_WIDTH, viewerMaxWidth);
 
@@ -1107,6 +1093,20 @@ function WorkspaceShell(props: WorkspaceProps) {
     );
   }, [isDesktopSidebars]);
 
+  const toggleViewer = useCallback(() => {
+    setMobileResourcesOpen(false);
+    changeViewerTabs((tabs) => setViewerVisible(tabs, !(tabs.visible && tabs.tabs.length > 0)));
+  }, [changeViewerTabs]);
+
+  // When the viewer goes away (its last tab closed) while it held the keyboard, the composer takes over.
+  const viewerWas = useRef({ shown: viewerShown, threadId: selectedThreadId });
+  useEffect(() => {
+    const before = viewerWas.current;
+    viewerWas.current = { shown: viewerShown, threadId: selectedThreadId };
+    if (!before.shown || viewerShown || before.threadId !== selectedThreadId) return;
+    if (document.activeElement === null || document.activeElement === document.body) focusComposer();
+  }, [viewerShown, selectedThreadId, focusComposer]);
+
   const toggleZenMode = useCallback(() => {
     if (!isDesktopSidebars) return;
     if (leftSidebarOpen || rightSidebarOpen) {
@@ -1187,6 +1187,13 @@ function WorkspaceShell(props: WorkspaceProps) {
         shortcut: primaryShortcut("view.toggleResources"),
         onSelect: handleToggleResourcesSidebar,
       },
+      {
+        id: "toggle-viewer",
+        label: "Toggle Resource Viewer",
+        shortcut: primaryShortcut("view.toggleViewer"),
+        disabled: selectedThreadId === null,
+        onSelect: toggleViewer,
+      },
       { id: "zen", label: "Toggle Zen mode", shortcut: primaryShortcut("view.zen"), onSelect: toggleZenMode },
       { id: "sep-view", type: "separator" },
       { id: "theme", label: "Toggle Light/Dark theme", shortcut: primaryShortcut("view.theme"), onSelect: handleToggleTheme },
@@ -1194,7 +1201,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       { id: "usage", label: "Usage & limits", shortcut: primaryShortcut("app.usage"), onSelect: () => openSettings("usage") },
       { id: "settings", label: "Open Settings", shortcut: primaryShortcut("app.settings"), onSelect: () => openSettings("account") },
     ],
-    [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleZenMode, handleToggleTheme, keyboard],
+    [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleViewer, selectedThreadId, toggleZenMode, handleToggleTheme, keyboard],
   );
 
   const activeSection: ThreadSection | null = activeThread
@@ -1220,6 +1227,7 @@ function WorkspaceShell(props: WorkspaceProps) {
     ];
   }, [activeThread, activeSection, viewMenuEntries, reactivateMut, snoozeThread, unsnoozeMut, handleNewThread]);
 
+  const canUseViewer = selectedThreadId !== null;
   const hasActiveRun = Boolean(
     activeThread?.runs.some(
       (r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval",
@@ -1301,6 +1309,39 @@ function WorkspaceShell(props: WorkspaceProps) {
       enabled: Boolean(pendingApproval),
     },
     "resources.add": { run: openAddResourceMenu },
+    // The viewer answers to a browser's keys. Disabled ones fall through to the browser itself.
+    "viewer.newTab": { run: () => changeViewerTabs(newTab), enabled: canUseViewer },
+    "viewer.closeTab": { run: () => changeViewerTabs(closeTab), enabled: viewerShown },
+    "viewer.reopenTab": {
+      run: () => changeViewerTabs(reopenClosedTab),
+      enabled: canUseViewer && viewerTabs.closed.length > 0,
+    },
+    "viewer.nextTab": {
+      run: () => changeViewerTabs((tabs) => cycleTab(tabs, 1)),
+      enabled: viewerShown && viewerTabs.tabs.length > 1,
+    },
+    "viewer.prevTab": {
+      run: () => changeViewerTabs((tabs) => cycleTab(tabs, -1)),
+      enabled: viewerShown && viewerTabs.tabs.length > 1,
+    },
+    "viewer.selectTab": {
+      run: (shortcut) => {
+        const position = Number(/(\d)$/.exec(typeof shortcut === "string" ? shortcut : "")?.[1]);
+        if (position) changeViewerTabs((tabs) => selectTabAt(tabs, position));
+      },
+      enabled: viewerShown,
+    },
+    // Always taken while the viewer shows, so ⌘[ can never walk the browser out of Starling.
+    "viewer.back": { run: () => changeViewerTabs(goBack), enabled: viewerShown },
+    "viewer.forward": { run: () => changeViewerTabs(goForward), enabled: viewerShown },
+    "viewer.reload": {
+      run: () => {
+        const resourceId = activeResourceId(viewerTabs);
+        if (resourceId) viewerPages.reload(resourceId);
+      },
+      enabled: viewerShown && activeResourceId(viewerTabs) !== null,
+    },
+    "view.toggleViewer": { run: toggleViewer, enabled: canUseViewer },
     "view.toggleThreads": { run: handleToggleThreadsSidebar },
     "view.toggleResources": { run: handleToggleResourcesSidebar },
     "view.zen": { run: toggleZenMode, enabled: isDesktopSidebars },
@@ -1341,7 +1382,7 @@ function WorkspaceShell(props: WorkspaceProps) {
     overrideText?: string,
   ) => {
     const text = (overrideText ?? draft).trim();
-    if (!text) return;
+    if (!text) return false;
     setSendError(null);
 
     try {
@@ -1385,6 +1426,62 @@ function WorkspaceShell(props: WorkspaceProps) {
       if (!overrideText) setDrafts((prev) => ({ ...prev, [key]: prev[key] || text }));
       console.error("Message was not accepted", err);
       setSendError(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+    return true;
+  };
+
+  // Quick actions (see domain/resource-actions.ts): an instruction into the thread, or one of a few
+  // direct things done to the resource itself.
+  runQuickActionRef.current = async (resource, threadId, action) => {
+    const effect = action.effect;
+    switch (effect.kind) {
+      case "view":
+        openResourceInBrowser(resource, threadId);
+        return null;
+      case "ask": {
+        if (effect.draft) {
+          // The instruction ends where the user's own words belong: hand it to the composer.
+          setDrafts((prev) => {
+            const current = prev[threadId] ?? "";
+            const spacer = current.length > 0 && !/\s$/.test(current) ? "\n" : "";
+            return { ...prev, [threadId]: `${current}${spacer}${effect.text}` };
+          });
+          if (!isDesktopSidebars) updateViewerTabs(threadId, (tabs) => setViewerVisible(tabs, false));
+          focusComposer();
+          return null;
+        }
+        if (threadId !== selectedThreadId) return null;
+        return (await handleSendMessage("send", effect.text)) ? "Sent to the thread" : null;
+      }
+      case "copy_link":
+        try {
+          const href = resolveResourceDestinationUrl(resource, threadId);
+          await navigator.clipboard.writeText(new URL(href, window.location.origin).toString());
+          return "Link copied";
+        } catch {
+          return "Could not copy link";
+        }
+      case "toggle_role":
+        void setRoleMut.mutate({
+          threadId,
+          resourceId: resource.id,
+          role: resource.role === "blocking" ? "informational" : "blocking",
+        });
+        return null;
+      case "sleep_sandbox":
+        try {
+          const res = await api.sleepThreadSandbox(threadId);
+          return res.released
+            ? "Workspace saved & sleeping ($0/hr)"
+            : "Workspace is busy — try again when the agent is idle";
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      case "remove":
+        void removeResourceMut.mutate({ threadId, resourceId: resource.id });
+        updateViewerTabs(threadId, (tabs) => forgetResource(tabs, resource.id));
+        return null;
     }
   };
 
@@ -1667,8 +1764,8 @@ function WorkspaceShell(props: WorkspaceProps) {
             }}
           />
 
-          {/* Resource viewer: beside the conversation on desktop, full screen on mobile */}
-          {activeViewer && isDesktopSidebars && (
+          {/* Resource Viewer: beside the conversation on desktop, full screen on mobile */}
+          {viewerShown && isDesktopSidebars && (
             <ResizeHandle
               label="Resize resource viewer"
               side="right"
@@ -1681,10 +1778,16 @@ function WorkspaceShell(props: WorkspaceProps) {
               onReset={() => setViewerWidth(null)}
             />
           )}
-          {activeViewer && (
+          {viewerShown && selectedThreadId && (
             <ResourceViewer
-              key={`${activeViewer.threadId}:${activeViewer.resource.id}`}
-              state={activeViewer}
+              key={selectedThreadId}
+              threadId={selectedThreadId}
+              tabs={viewerTabs}
+              resources={threadResources}
+              resourcesReady={activeThread !== null && activeThread.id === selectedThreadId}
+              restored={viewer.isRestored(selectedThreadId)}
+              pages={viewerPages.pages}
+              compact={!isDesktopSidebars}
               style={isDesktopSidebars && workspaceRowWidth > 0 ? { width: `${shownViewerWidth}px` } : undefined}
               className={
                 isDesktopSidebars
@@ -1693,11 +1796,9 @@ function WorkspaceShell(props: WorkspaceProps) {
                     : "flex-1"
                   : "fixed inset-0 z-40"
               }
-              onClose={() => {
-                closeViewer(activeViewer.threadId);
-                focusComposer();
-              }}
-              onOpenInNewTab={() => openResourceInNewTab(activeViewer.resource, activeViewer.threadId)}
+              onChangeTabs={changeViewerTabs}
+              onReload={viewerPages.reload}
+              onExit={focusComposer}
             />
           )}
 
@@ -1724,21 +1825,9 @@ function WorkspaceShell(props: WorkspaceProps) {
                 <ResourcesPane
                   thread={activeThread}
                   onClose={() => setRightSidebarOpen(false)}
-                  onToggleRole={(resourceId: string, role: ResourceRole) => {
-                    if (!activeThread) return;
-                    void setRoleMut.mutate({
-                      threadId: activeThread.id,
-                      resourceId,
-                      role,
-                    });
-                  }}
-                  onRemoveResource={(resourceId: string) => {
-                    if (!activeThread) return;
-                    void removeResourceMut.mutate({
-                      threadId: activeThread.id,
-                      resourceId,
-                    });
-                  }}
+                  viewerTabCount={viewerTabs.tabs.length}
+                  viewerOpen={viewerShown}
+                  onToggleViewer={toggleViewer}
                   onSendIntent={(text) => {
                     void handleSendMessage("send", text);
                   }}
@@ -1759,21 +1848,9 @@ function WorkspaceShell(props: WorkspaceProps) {
                     <ResourcesPane
                       thread={activeThread}
                       onClose={() => setMobileResourcesOpen(false)}
-                      onToggleRole={(resourceId: string, role: ResourceRole) => {
-                        if (!activeThread) return;
-                        void setRoleMut.mutate({
-                          threadId: activeThread.id,
-                          resourceId,
-                          role,
-                        });
-                      }}
-                      onRemoveResource={(resourceId: string) => {
-                        if (!activeThread) return;
-                        void removeResourceMut.mutate({
-                          threadId: activeThread.id,
-                          resourceId,
-                        });
-                      }}
+                      viewerTabCount={viewerTabs.tabs.length}
+                      viewerOpen={viewerShown}
+                      onToggleViewer={toggleViewer}
                       onSendIntent={(text) => {
                         setMobileResourcesOpen(false);
                         void handleSendMessage("send", text);

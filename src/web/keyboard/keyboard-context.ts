@@ -3,7 +3,8 @@ import { primaryShortcut, type ActionId } from "./catalog.ts";
 import { detectPlatform, formatShortcut, shortcutKeycaps, type Platform } from "./keymap.ts";
 
 export interface ActionHandler {
-  readonly run: () => void;
+  /** Runs the action. From the key dispatcher it receives the shortcut that was pressed (e.g. `mod+3`). */
+  readonly run: (shortcut?: string) => void;
   /** Defaults to true. A disabled handler is skipped by the key dispatcher and hidden from the palette. */
   readonly enabled?: boolean;
 }

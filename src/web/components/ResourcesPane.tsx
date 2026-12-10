@@ -1,36 +1,29 @@
 import { useMemo, useRef, useState } from "react";
 import { ScrollShadow, Separator, Surface } from "@heroui/react";
 import {
-  ChevronLeft,
+  AppWindow,
   ChevronRight,
   ChevronUp,
   CircleAlert,
   CircleCheck,
-  Copy,
-  ExternalLink,
-  PanelRight,
   GitMerge,
-  Moon,
   MoreHorizontal,
   Plus,
-  ShieldCheck,
   Terminal,
-  Trash2,
 } from "lucide-react";
 import { formatBytes, formatDurationSeconds, formatUsd } from "../../domain/cost.ts";
-import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
+import { composeIntentInstruction } from "../../domain/intents.ts";
 import {
   groupResourcesBySection,
   resolveResourceDestinationUrl,
   type ResourceAssociation,
-  type ResourceRole,
   type ResourceSection,
 } from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { getThreadSandbox } from "../../sync/queries.ts";
 import { useQuery } from "../../sync/react.tsx";
 import { api, type SimulateWebhookParams } from "../api.ts";
-import { resourceLinkClick, useResourceOpener } from "../resource-opener.ts";
+import { resourceLinkHandlers, useResourceOpener } from "../resource-opener.ts";
 import {
   humanizeState,
   ICON_BUTTON_CLASS,
@@ -42,13 +35,16 @@ import {
 import { usePaneKeyHandler, useRovingTabindex } from "../keyboard/list-navigation.ts";
 import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer } from "../ui/motion.tsx";
 import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
+import { buildResourceMenu } from "./resource-menu.tsx";
 
 interface ResourcesPaneProps {
   readonly thread: ThreadSnapshot | null;
   readonly onClose: () => void;
-  readonly onToggleRole: (resourceId: string, role: ResourceRole) => void;
-  readonly onRemoveResource: (resourceId: string) => void;
   readonly onSendIntent: (text: string) => void;
+  /** The Resource Viewer: how many tabs it holds, whether it is showing, and its show / hide switch. */
+  readonly viewerTabCount: number;
+  readonly viewerOpen: boolean;
+  readonly onToggleViewer: () => void;
   readonly onAddMentionPrefix: (prefix: string) => void;
   readonly emulatorMode?: boolean;
   /** Escape inside the list hands focus back to the composer. */
@@ -82,7 +78,7 @@ const NEUTRAL_DOCK_SECTIONS = RESOURCE_SECTIONS.slice(1);
  * Compact stateful Resources sidebar — right-hand mirror of ThreadsPane, two sections only:
  * - `Attention`: everything live (running sandbox, open PR/issue, preview, repo…), expanded
  * - `Settled`: terminal resources (merged, closed, passed), collapsed at the bottom
- * - Clicking any resource opens its destination directly in a new browser tab.
+ * - Clicking a resource opens it in the Resource Viewer; its menu carries its quick actions.
  */
 export function ResourcesPane(props: ResourcesPaneProps) {
   const { thread } = props;
@@ -108,24 +104,6 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const runSandboxSleep = async () => {
-    if (!thread) return;
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = await api.sleepThreadSandbox(thread.id);
-      setNotice(
-        res.released
-          ? "Workspace saved & sleeping ($0/hr)"
-          : "Workspace is busy — try again when the agent is idle",
-      );
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const runSimulateWebhook = async (params: SimulateWebhookParams, fallback: string) => {
     setBusy(true);
     setNotice(null);
@@ -139,85 +117,16 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     }
   };
 
-  const absoluteUrl = (href: string) => {
-    try {
-      return new URL(href, window.location.origin).toString();
-    } catch {
-      return href;
-    }
-  };
-
   const simulate = (resource: ResourceAssociation, kind: SimulateWebhookParams["kind"], label: string) => {
     const { owner, repo, number, sha } = resource.metadata;
     if (!owner || !repo || !number) return;
     void runSimulateWebhook({ kind, owner, repo, number, sha }, label);
   };
 
+  /** Open, quick actions, manage: the same menu the viewer shows for the resource. */
   const resourceMenu = (resource: ResourceAssociation): MenuEntry[] => {
-    const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
-    const entries: MenuEntry[] = [
-      {
-        id: "open",
-        label: "Open",
-        icon: <PanelRight />,
-        shortcut: "enter",
-        hotkey: "o",
-        onSelect: () => {
-          if (thread) opener.open(resource, thread.id);
-        },
-      },
-      {
-        id: "open_tab",
-        label: "Open in new tab",
-        icon: <ExternalLink />,
-        shortcut: "mod+enter",
-        hotkey: "t",
-        onSelect: () => {
-          if (thread) opener.open(resource, thread.id, { newTab: true });
-        },
-      },
-      {
-        id: "copy_link",
-        label: "Copy link",
-        icon: <Copy />,
-        hotkey: "c",
-        onSelect: () => {
-          void navigator.clipboard?.writeText(absoluteUrl(href)).then(
-            () => setNotice("Link copied"),
-            () => setNotice("Could not copy link"),
-          );
-        },
-      },
-      {
-        id: "toggle_role",
-        label: resource.role === "blocking" ? "Make informational" : "Require for settlement",
-        icon: <ShieldCheck />,
-        hotkey: "r",
-        onSelect: () =>
-          props.onToggleRole(resource.id, resource.role === "blocking" ? "informational" : "blocking"),
-      },
-    ];
-    if (resource.resolution === "failed") {
-      entries.push({
-        id: "fix_ci",
-        label: "Ask agent to fix",
-        icon: <Terminal />,
-        hotkey: "f",
-        onSelect: () =>
-          props.onSendIntent(composeIntentInstruction({ intentId: "fix_ci", resource }).text),
-      });
-    }
-    if (
-      resource.type === "sandbox" ||
-      resource.availableActions.some((a) => a.kind === "sleep_sandbox")
-    ) {
-      entries.push({
-        id: "sleep_sandbox",
-        label: "Checkpoint & sleep",
-        icon: <Moon />,
-        onSelect: () => void runSandboxSleep(),
-      });
-    }
+    if (!thread) return [];
+    const entries = buildResourceMenu({ resource, threadId: thread.id, opener, onNotice: setNotice });
     if (
       props.emulatorMode &&
       resource.type === "github_pr" &&
@@ -225,7 +134,11 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       resource.metadata.repo &&
       resource.metadata.number
     ) {
-      entries.push(
+      // Local development only: stand in for the GitHub webhooks that would follow.
+      const removeAt = entries.findIndex((entry) => entry.id === "sep_remove");
+      entries.splice(
+        removeAt < 0 ? entries.length : removeAt,
+        0,
         { id: "sep_sim", type: "separator" },
         {
           id: "sim_ci_fail",
@@ -247,16 +160,6 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         },
       );
     }
-    entries.push(
-      { id: "sep_remove", type: "separator" },
-      {
-        id: "remove",
-        label: "Remove from thread",
-        icon: <Trash2 />,
-        danger: true,
-        onSelect: () => props.onRemoveResource(resource.id),
-      },
-    );
     return entries;
   };
 
@@ -448,8 +351,8 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               rel="noopener noreferrer"
               data-kb-item=""
               data-resource-id={resource.id}
-              // Click / Enter: open in the viewer. ⌘/Ctrl/Shift-click, middle-click, ⌘Enter: new tab.
-              onClick={thread ? resourceLinkClick(opener, resource, thread.id) : undefined}
+              // Click / Enter: open in the viewer's current tab. ⌘/Ctrl-click, middle-click, ⌘Enter: a new viewer tab.
+              {...(thread ? resourceLinkHandlers(opener, resource, thread.id) : {})}
               className="flex min-h-14 min-w-0 flex-1 items-center gap-3 py-2 text-left md:min-h-12"
             >
               <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
@@ -513,6 +416,17 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         </div>
 
         <div className="flex shrink-0 items-center">
+          <IconButton
+            label={props.viewerOpen ? "Hide resource viewer" : "Show resource viewer"}
+            tooltip="Resource Viewer"
+            icon={AppWindow}
+            shortcutId="view.toggleViewer"
+            active={props.viewerOpen}
+            badge={props.viewerOpen ? undefined : props.viewerTabCount}
+            isDisabled={!thread}
+            onPress={props.onToggleViewer}
+          />
+
           <button
             type="button"
             aria-label="Add resource"

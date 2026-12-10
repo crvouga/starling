@@ -246,6 +246,20 @@ export const AGENT_TOOL_DEFINITIONS = {
       draft: z.boolean().default(false),
     }),
   },
+  github_pr_merge: {
+    name: "github_pr_merge",
+    category: "github",
+    description:
+      "Merge a pull request. GitHub applies the repository's branch protection: when it will not merge yet, the reason is returned and nothing is bypassed. With `auto`, GitHub merges it on its own once its checks and reviews pass.",
+    requiresApproval: true,
+    inputSchema: z.object({
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      pullNumber: z.number().int().positive(),
+      method: z.enum(["squash", "merge", "rebase"]).default("squash"),
+      auto: z.boolean().default(false),
+    }),
+  },
   github_repo_create: {
     name: "github_repo_create",
     category: "github",

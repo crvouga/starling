@@ -255,6 +255,20 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
       return pr;
     },
+    github_pr_merge: async (input) => {
+      const client = await gh();
+      const target = { owner: input.owner, repo: input.repo, pullNumber: input.pullNumber };
+      const result = input.auto
+        ? await client.enableAutoMerge({
+            ...target,
+            mergeMethod: input.method.toUpperCase() as "SQUASH" | "MERGE" | "REBASE",
+          })
+        : await client.mergePullRequest({ ...target, method: input.method });
+      // Show the pull request's new state on the thread now; the webhook confirms it later.
+      const pr = await client.getPullRequest(input.owner, input.repo, input.pullNumber);
+      await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
+      return result;
+    },
     github_issue_manage: async (input) => {
       const client = await gh();
       if (input.action === "comment" && input.issueNumber && input.body) {

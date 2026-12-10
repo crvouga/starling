@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Chip, Kbd, Modal, ScrollShadow } from "@heroui/react";
 import {
   AlarmClock,
+  AppWindow,
   ArrowDownUp,
   Bell,
   ChevronDown,
@@ -26,9 +27,11 @@ import {
   Terminal,
   ThumbsDown,
   ThumbsUp,
+  X,
 } from "lucide-react";
 import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
+import { resourceQuickActions } from "../../domain/resource-actions.ts";
 import type { ResourceAssociation } from "../../domain/resources.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
@@ -37,6 +40,7 @@ import { useResourceOpener } from "../resource-opener.ts";
 import { usePlatform, type ActionHandlers } from "../keyboard/keyboard-context.ts";
 import { formatShortcut } from "../keyboard/keymap.ts";
 import { IconButton, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
+import { quickActionIcon } from "./resource-menu.tsx";
 
 interface CommandPaletteProps {
   readonly isOpen: boolean;
@@ -124,6 +128,10 @@ function matchesTerms(haystack: string, terms: string): boolean {
 const ICON = "size-5 shrink-0 text-muted md:size-4";
 
 const ACTION_ICONS: Readonly<Record<string, ReactNode>> = {
+  "viewer.newTab": <Plus className={ICON} />,
+  "viewer.closeTab": <X className={ICON} />,
+  "viewer.reopenTab": <RotateCcw className={ICON} />,
+  "view.toggleViewer": <AppWindow className={ICON} />,
   "threads.switcher": <ArrowDownUp className={ICON} />,
   "pane.focusThreads": <PanelLeft className={ICON} />,
   "pane.focusThread": <MessageSquare className={ICON} />,
@@ -162,6 +170,10 @@ const ACTION_KEYWORDS: Readonly<Record<string, string>> = {
   "app.settings": "settings preferences usage limits workers ai github",
   "app.shortcuts": "keyboard shortcuts keys help cheat sheet hotkeys",
   "view.hints": "hints keys overlay reveal pin",
+  "viewer.newTab": "new tab viewer resources index browser open",
+  "viewer.closeTab": "close tab viewer",
+  "viewer.reopenTab": "reopen closed tab undo close viewer restore",
+  "view.toggleViewer": "toggle viewer resource browser tabs show hide panel",
 };
 
 export function CommandPalette(props: CommandPaletteProps) {
@@ -228,17 +240,36 @@ export function CommandPalette(props: CommandPaletteProps) {
       const activeThreadId = props.activeThread.id;
       for (const res of props.activeThread.resources as readonly ResourceAssociation[]) {
         const hay = `${res.displayName} ${res.subtitle} ${res.type} ${res.state}`;
-        if (!matchesTerms(hay, terms)) continue;
-        results.push({
-          id: `resource:${res.id}`,
-          group: "Resources",
-          title: res.displayName,
-          subtitle: res.subtitle,
-          trailing: <ResourceStateGlyph resource={res} />,
-          keywords: hay,
-          icon: <ResourceTypeIcon type={res.type} className="size-5 md:size-4" />,
-          onSelect: () => opener.open(res, activeThreadId),
-        });
+        if (matchesTerms(hay, terms)) {
+          results.push({
+            id: `resource:${res.id}`,
+            group: "Resources",
+            title: res.displayName,
+            subtitle: res.subtitle,
+            trailing: <ResourceStateGlyph resource={res} />,
+            keywords: hay,
+            icon: <ResourceTypeIcon type={res.type} className="size-5 md:size-4" />,
+            onSelect: () => opener.open(res, activeThreadId),
+          });
+        }
+        // Quick actions show up once you search for them ("merge", "babysit 12"), not as a wall of rows.
+        if (!terms) continue;
+        for (const action of resourceQuickActions(res)) {
+          if (action.group !== "work") continue;
+          const title = `${action.label.replace(/…$/, "")} ${res.displayName}`;
+          const actionHay = `${title} ${action.description} ${res.subtitle}`;
+          if (!matchesTerms(actionHay, terms)) continue;
+          const Icon = quickActionIcon(action.id);
+          results.push({
+            id: `resource-action:${res.id}:${action.id}`,
+            group: "Resources",
+            title,
+            subtitle: action.description,
+            keywords: actionHay,
+            icon: <Icon className={ICON} />,
+            onSelect: () => void opener.runAction(res, activeThreadId, action),
+          });
+        }
       }
     }
 
@@ -269,7 +300,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             ) : (
               (ACTION_ICONS[def.id] ?? <Eye className={ICON} />)
             ),
-          onSelect: handler.run,
+          onSelect: () => handler.run(),
         });
       }
 

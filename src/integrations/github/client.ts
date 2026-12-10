@@ -1020,6 +1020,37 @@ export class GitHubClient {
   }
 
   /**
+   * Merges a pull request the way the merge button does. GitHub refuses when branch protection is not
+   * satisfied (pending or failing checks, a missing review, conflicts); that refusal is the answer,
+   * never something to work around.
+   */
+  async mergePullRequest(params: {
+    owner: string;
+    repo: string;
+    pullNumber: number;
+    method?: "squash" | "merge" | "rebase";
+  }): Promise<{ merged: boolean; sha?: string; reason?: string }> {
+    try {
+      const { data } = await this.#run(() =>
+        this.#octokit.pulls.merge({
+          owner: params.owner,
+          repo: params.repo,
+          pull_number: params.pullNumber,
+          merge_method: params.method ?? "squash",
+        }),
+      );
+      return data.merged ? { merged: true, sha: data.sha } : { merged: false, reason: data.message };
+    } catch (error) {
+      // 405 not mergeable, 409 head changed, 422 validation (e.g. merge method not allowed).
+      const status = (error as { status?: number } | null)?.status;
+      if (status === 405 || status === 409 || status === 422) {
+        return { merged: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Enables GitHub native auto-merge via GraphQL without ever bypassing branch protection.
    */
   async enableAutoMerge(params: {

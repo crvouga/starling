@@ -60,6 +60,30 @@ describe("shortcut parsing & matching", () => {
     expect(shortcutMatches("mod+\\", ev("\\", { metaKey: true }), "mac")).toBe(true);
   });
 
+  it("matches ⌘ brackets by physical key, so Shift tells back/forward from previous/next tab", () => {
+    const bracket = (code: string, key: string, mods: Partial<KeyEventLike>) => ({ ...ev(key, mods), code });
+    // US layout: Shift+] reports "}".
+    const next = bracket("BracketRight", "}", { metaKey: true, shiftKey: true });
+    expect(shortcutMatches("mod+shift+]", next, "mac")).toBe(true);
+    expect(shortcutMatches("mod+]", next, "mac")).toBe(false);
+    const forward = bracket("BracketRight", "]", { metaKey: true });
+    expect(shortcutMatches("mod+]", forward, "mac")).toBe(true);
+    expect(shortcutMatches("mod+shift+]", forward, "mac")).toBe(false);
+    expect(shortcutMatches("mod+shift+[", bracket("BracketLeft", "{", { ctrlKey: true, shiftKey: true }), "other")).toBe(true);
+    // A layout where that key is not a bracket at all still works by position.
+    expect(shortcutMatches("mod+[", bracket("BracketLeft", "ü", { metaKey: true }), "mac")).toBe(true);
+    // Bare brackets (previous / next thread) still follow the typed character.
+    expect(shortcutMatches("[", bracket("BracketLeft", "[", {}), "mac")).toBe(true);
+    expect(shortcutMatches("]", bracket("BracketLeft", "ü", {}), "mac")).toBe(false);
+  });
+
+  it("matches Ctrl+Tab on every platform", () => {
+    expect(shortcutMatches("ctrl+tab", ev("Tab", { ctrlKey: true }), "mac")).toBe(true);
+    expect(shortcutMatches("ctrl+tab", ev("Tab", { ctrlKey: true }), "other")).toBe(true);
+    expect(shortcutMatches("ctrl+shift+tab", ev("Tab", { ctrlKey: true, shiftKey: true }), "mac")).toBe(true);
+    expect(shortcutMatches("ctrl+tab", ev("Tab", { ctrlKey: true, shiftKey: true }), "mac")).toBe(false);
+  });
+
   it("matches arrow aliases", () => {
     expect(shortcutMatches("alt+arrowdown", { ...ev("ArrowDown", { altKey: true }), code: "ArrowDown" }, "other")).toBe(true);
     expect(parseShortcut("alt+down")[0]!.key).toBe("arrowdown");
@@ -201,6 +225,30 @@ describe("IDE-conventional shortcuts", () => {
       const alternate = action.shortcuts.find((s) => !isBrowserUnreachable(s) && !isBareShortcut(s));
       expect(alternate, action.id).toBeDefined();
     }
+  });
+
+  it("gives the viewer a browser's tab keys", () => {
+    const first = (id: string) => getAction(id)?.shortcuts[0];
+    expect(first("viewer.newTab")).toBe("mod+t");
+    expect(first("viewer.closeTab")).toBe("mod+w");
+    expect(first("viewer.reopenTab")).toBe("mod+shift+t");
+    expect(getAction("viewer.nextTab")?.shortcuts).toEqual(["mod+shift+]", "mod+alt+arrowright", "ctrl+tab"]);
+    expect(getAction("viewer.prevTab")?.shortcuts).toEqual(["mod+shift+[", "mod+alt+arrowleft", "ctrl+shift+tab"]);
+    expect(first("viewer.back")).toBe("mod+[");
+    expect(first("viewer.forward")).toBe("mod+]");
+    expect(first("viewer.reload")).toBe("mod+r");
+    expect(getAction("viewer.selectTab")?.shortcuts).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `mod+${n}`));
+  });
+
+  it("falls back to keys that reach a browser tab for new / close / reopen tab", () => {
+    expect(primaryShortcut("viewer.newTab", { inBrowserTab: true })).toBe("alt+t");
+    expect(primaryShortcut("viewer.closeTab", { inBrowserTab: true })).toBe("alt+w");
+    expect(primaryShortcut("viewer.reopenTab", { inBrowserTab: true })).toBe("alt+shift+t");
+    expect(primaryShortcut("viewer.nextTab", { inBrowserTab: true })).toBe("mod+shift+]");
+    expect(primaryShortcut("viewer.closeTab", { inBrowserTab: false })).toBe("mod+w");
+    // ⌥W on macOS types "∑": the physical key is what matches.
+    const optionW = { ...ev("∑", { altKey: true }), code: "KeyW" };
+    expect(shortcutMatches("alt+w", optionW, "mac")).toBe(true);
   });
 
   it("shows the IDE key in a desktop shell and the reachable alternate in a browser tab", () => {

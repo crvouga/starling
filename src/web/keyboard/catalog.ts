@@ -17,7 +17,7 @@
 
 import { isBrowserUnreachable } from "./keymap.ts";
 
-export type ActionGroup = "Navigate" | "Threads" | "Thread" | "Resources" | "View" | "Help";
+export type ActionGroup = "Navigate" | "Threads" | "Thread" | "Resources" | "Viewer" | "View" | "Help";
 
 export interface ActionDef {
   readonly id: string;
@@ -183,6 +183,77 @@ export const ACTIONS = [
     shortcuts: ["mod+shift+a", "a"],
   },
 
+  // ---- Viewer: a browser for the thread's resources, with a browser's keys ----
+  {
+    id: "viewer.newTab",
+    title: "New tab",
+    description: "Open the Resources index in a new viewer tab",
+    group: "Viewer",
+    shortcuts: ["mod+t", "alt+t"],
+  },
+  {
+    id: "viewer.closeTab",
+    title: "Close tab",
+    description: "Close the current viewer tab",
+    group: "Viewer",
+    shortcuts: ["mod+w", "alt+w"],
+  },
+  {
+    id: "viewer.reopenTab",
+    title: "Reopen closed tab",
+    description: "Bring back the viewer tab you closed last",
+    group: "Viewer",
+    shortcuts: ["mod+shift+t", "alt+shift+t"],
+  },
+  {
+    id: "viewer.nextTab",
+    title: "Next tab",
+    description: "Move to the viewer tab on the right",
+    group: "Viewer",
+    shortcuts: ["mod+shift+]", "mod+alt+arrowright", "ctrl+tab"],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.prevTab",
+    title: "Previous tab",
+    description: "Move to the viewer tab on the left",
+    group: "Viewer",
+    shortcuts: ["mod+shift+[", "mod+alt+arrowleft", "ctrl+shift+tab"],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.selectTab",
+    title: "Go to tab 1–8, or the last tab",
+    description: "Jump to a viewer tab by its position",
+    group: "Viewer",
+    shortcuts: ["mod+1", "mod+2", "mod+3", "mod+4", "mod+5", "mod+6", "mod+7", "mod+8", "mod+9"],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.back",
+    title: "Back",
+    description: "Go back in the current viewer tab",
+    group: "Viewer",
+    shortcuts: ["mod+["],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.forward",
+    title: "Forward",
+    description: "Go forward in the current viewer tab",
+    group: "Viewer",
+    shortcuts: ["mod+]"],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.reload",
+    title: "Reload tab",
+    description: "Reload the page in the current viewer tab",
+    group: "Viewer",
+    shortcuts: ["mod+r"],
+    hiddenFromPalette: true,
+  },
+
   // ---- View ---------------------------------------------------------------
   {
     id: "view.toggleThreads",
@@ -197,6 +268,13 @@ export const ACTIONS = [
     description: "Show or hide the right Resources pane",
     group: "View",
     shortcuts: ["mod+alt+b"],
+  },
+  {
+    id: "view.toggleViewer",
+    title: "Toggle Resource Viewer",
+    description: "Show or hide the viewer beside the conversation (its tabs stay open)",
+    group: "View",
+    shortcuts: ["mod+j"],
   },
   {
     id: "view.zen",
@@ -252,10 +330,19 @@ export function getAction(id: string): ActionDef | undefined {
   return ACTION_INDEX.get(id);
 }
 
-/** True when running as an ordinary browser tab, where a few keys (⌘N, ⌘T, ⌘W …) never reach the page. */
+/**
+ * True when running as an ordinary browser tab, where a few keys (⌘N, ⌘T, ⌘W …) never reach the page.
+ * A desktop shell (Electron, Tauri) or Starling installed as an app (its own window, no tab strip)
+ * hands those keys to the page, so there they do what they do in a browser.
+ */
 export function runsInBrowserTab(): boolean {
   if (typeof window === "undefined" || typeof navigator === "undefined") return true;
-  return !/\bElectron\//.test(navigator.userAgent) && !("__TAURI__" in window);
+  if (/\bElectron\//.test(navigator.userAgent) || "__TAURI__" in window) return false;
+  const installed =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: minimal-ui)")
+      .matches;
+  return !installed;
 }
 
 /**
@@ -277,6 +364,7 @@ export const ACTION_GROUP_ORDER: readonly ActionGroup[] = [
   "Threads",
   "Thread",
   "Resources",
+  "Viewer",
   "View",
   "Help",
 ];
@@ -285,12 +373,13 @@ export const ACTION_GROUP_ORDER: readonly ActionGroup[] = [
 export const LIST_SHORTCUTS: readonly { readonly keys: string; readonly label: string }[] = [
   { keys: "↑ ↓ / J K", label: "Move through rows" },
   { keys: "Home / End", label: "First / last row" },
-  { keys: "Enter", label: "Open (Threads: open + focus composer, Resources: open in the viewer; ⌘Enter opens a new tab)" },
+  { keys: "Enter", label: "Open (Threads: open + focus composer, Resources: open in the viewer; ⌘Enter opens a new viewer tab)" },
   { keys: "Space", label: "Peek thread without leaving the list" },
   { keys: "← →", label: "Collapse / expand a section" },
   { keys: "E", label: "Settle or reopen the focused thread" },
   { keys: "S", label: "Snooze or wake the focused thread" },
   { keys: "R", label: "Toggle required / informational on the focused resource" },
+  { keys: "V / F / B / S / P / I", label: "Quick actions on the focused resource (view, fix or resolve, babysit, stack PR, new PR, new issue)" },
   { keys: "A", label: "Add a resource" },
   { keys: "M / Menu / Shift+F10", label: "Open the context menu (also right-click)" },
 ];
