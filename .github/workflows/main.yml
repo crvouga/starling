@@ -13,6 +13,11 @@ on:
         options:
           - staging
           - production
+      rotate_access_token:
+        description: "Issue a new Access service token (the Worker authenticates to machines with it)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -134,6 +139,8 @@ jobs:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
 
       - name: Provision Cloudflare resources (idempotent)
+        env:
+          ROTATE_ACCESS_TOKEN: ${{ github.event.inputs.rotate_access_token == 'true' && '1' || '' }}
         run: npm run provision
 
       - name: Sync Worker secrets

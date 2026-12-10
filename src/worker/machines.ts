@@ -19,6 +19,7 @@ import {
 import {
   assertImageRefs,
   generateMachineCompose,
+  isDigestPinnedRef as isPinned,
   type MachineImageRefs,
   type MachineLimits,
 } from "./machines/compose.ts";
@@ -164,6 +165,26 @@ export class MachineProvisioningError extends Error {
     this.cleanup = cleanup;
     this.orphan = orphan;
   }
+}
+
+/** Every Worker setting user-owned machines need, end to end (enroll, provision, verify). */
+export const MACHINE_SETTINGS = [
+  "MACHINES_CF_API_TOKEN",
+  "MACHINES_CF_ACCOUNT_ID",
+  "MACHINES_CF_ZONE_ID",
+  "MACHINES_DOMAIN",
+  "MACHINES_ACCESS_CLIENT_ID",
+  "MACHINES_ACCESS_CLIENT_SECRET",
+  "CLOUDFLARED_IMAGE_REF",
+  "OPENSANDBOX_IMAGE_REF",
+  "RUNTIME_IMAGE_REF",
+] as const;
+
+export type MachineSettingName = (typeof MACHINE_SETTINGS)[number];
+
+/** Names (never values) of machine settings that are absent, or image refs that are not digest-pinned. */
+export function missingMachineSettings(env: Partial<Record<MachineSettingName, string>>): MachineSettingName[] {
+  return MACHINE_SETTINGS.filter((name) => (name.endsWith("_IMAGE_REF") ? !isPinned(env[name]) : !env[name]?.trim()));
 }
 
 /**
