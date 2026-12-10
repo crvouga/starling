@@ -471,8 +471,41 @@ async function parseWorkersAiSseStream(
   };
 }
 
+/**
+ * Waits between retries of a model call that failed with a transient Workers AI error
+ * (about 30s in total, with jitter). A capacity error ("3040: Capacity temporarily exceeded")
+ * usually clears within seconds, so a run should ride it out instead of failing.
+ */
+export const WORKERS_AI_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 15_000];
+
+const TRANSIENT_WORKERS_AI_ERROR =
+  /\b3040\b|capacity temporarily exceeded|temporarily unavailable|overloaded|too many requests|\berror (?:429|502|503|504)\b/i;
+
+/** Errors worth retrying: Workers AI capacity limits, rate limits and gateway hiccups. */
+export function isTransientWorkersAiError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return TRANSIENT_WORKERS_AI_ERROR.test(message);
+}
+
+function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted || ms <= 0) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
 export interface AgentTurnStepEvent {
-  readonly kind: "tool_start" | "tool_end" | "compacted";
+  /**
+   * `retrying`: the model call hit a transient error and is being retried (`ok` unset while waiting,
+   * `true` once a retry went through, `false` when retries ran out).
+   */
+  readonly kind: "tool_start" | "tool_end" | "compacted" | "retrying";
   readonly toolName?: string;
   readonly callId?: string;
   readonly ok?: boolean;
@@ -515,6 +548,8 @@ export async function runWorkersAiAgentTurn(params: {
   onUsageStep?: (usage: WorkersAiUsage) => void | Promise<void>;
   maxSteps?: number;
   maxOutputTokensPerStep?: number;
+  /** Override the waits between retries of transient model errors (tests). */
+  retryDelaysMs?: readonly number[];
 }): Promise<WorkersAiAgentTurnResult> {
   const model = params.model ?? DEFAULT_WORKERS_AI_MODEL;
   const maxSteps = params.maxSteps ?? WORKERS_AI_RUN_LIMITS.maxStepsPerRun;
@@ -578,25 +613,31 @@ export async function runWorkersAiAgentTurn(params: {
 
     let stepResult: ParsedModelStepResult;
     try {
-      const rawResponse = await params.ai.run(
-        model,
-        {
-          messages: compacted.messages,
-          tools: tools.length > 0 ? tools : undefined,
-          tool_choice: tools.length > 0 ? "auto" : undefined,
-          stream: true,
-          stream_options: { include_usage: true },
-          max_tokens: maxOutputTokens,
-          reasoning_effort: mapReasoningEffortToWorkersAi(params.effort),
-        },
-        {
-          extraHeaders: {
-            "x-session-affinity": params.threadId,
-          },
-        },
-      );
-      stepResult = await consumeWorkersAiResponse(rawResponse, {
+      stepResult = await runModelStepWithRetry({
+        delaysMs: params.retryDelaysMs ?? WORKERS_AI_RETRY_DELAYS_MS,
         signal: params.signal,
+        stepIndex: step,
+        onStepEvent: params.onStepEvent,
+        attempt: async (onTextDelta) => {
+          const rawResponse = await params.ai.run(
+            model,
+            {
+              messages: compacted.messages,
+              tools: tools.length > 0 ? tools : undefined,
+              tool_choice: tools.length > 0 ? "auto" : undefined,
+              stream: true,
+              stream_options: { include_usage: true },
+              max_tokens: maxOutputTokens,
+              reasoning_effort: mapReasoningEffortToWorkersAi(params.effort),
+            },
+            {
+              extraHeaders: {
+                "x-session-affinity": params.threadId,
+              },
+            },
+          );
+          return consumeWorkersAiResponse(rawResponse, { signal: params.signal, onTextDelta });
+        },
         onTextDelta: params.onTextDelta,
       });
     } catch (err) {
@@ -751,6 +792,62 @@ export async function runWorkersAiAgentTurn(params: {
 }
 
 /**
+ * Runs one model call, retrying transient Workers AI errors with backoff. A call is only retried if
+ * it failed before streaming any text, so a retry never repeats output the user already saw.
+ */
+async function runModelStepWithRetry(params: {
+  delaysMs: readonly number[];
+  signal?: AbortSignal;
+  stepIndex: number;
+  onStepEvent?: (event: AgentTurnStepEvent) => void;
+  onTextDelta?: (delta: string) => void;
+  attempt: (onTextDelta: (delta: string) => void) => Promise<ParsedModelStepResult>;
+}): Promise<ParsedModelStepResult> {
+  const callId = `retry_${params.stepIndex}`;
+  const totalAttempts = params.delaysMs.length + 1;
+  for (let attempt = 1; ; attempt++) {
+    let streamed = false;
+    try {
+      const result = await params.attempt((delta) => {
+        streamed = true;
+        params.onTextDelta?.(delta);
+      });
+      if (attempt > 1) {
+        params.onStepEvent?.({
+          kind: "retrying",
+          callId,
+          ok: true,
+          summary: `Workers AI was busy; continued after ${attempt - 1} ${attempt === 2 ? "retry" : "retries"}`,
+        });
+      }
+      return result;
+    } catch (err) {
+      const aborted = params.signal?.aborted || (err instanceof Error && err.name === "AbortError");
+      const delay = params.delaysMs[attempt - 1];
+      if (aborted || streamed || !isTransientWorkersAiError(err)) throw err;
+      if (delay === undefined) {
+        params.onStepEvent?.({
+          kind: "retrying",
+          callId,
+          ok: false,
+          summary: `Workers AI stayed busy after ${totalAttempts} attempts`,
+        });
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(`${message} (Workers AI stayed busy after ${totalAttempts} attempts; try again shortly)`);
+      }
+      const wait = Math.round(delay * (0.8 + Math.random() * 0.4));
+      params.onStepEvent?.({
+        kind: "retrying",
+        callId,
+        summary: `Workers AI is busy. Retrying in ${Math.max(1, Math.round(wait / 1000))}s (attempt ${attempt + 1} of ${totalAttempts})`,
+      });
+      await sleepUnlessAborted(wait, params.signal);
+      if (params.signal?.aborted) throw new DOMException("Workers AI run cancelled", "AbortError");
+    }
+  }
+}
+
+/**
  * Structured JSON output helper using Cloudflare Workers AI native `response_format: json_schema`
  * validated strictly with Zod.
  */
@@ -761,30 +858,35 @@ export async function runWorkersAiStructuredOutput<T>(params: {
   schema: z.ZodType<T>;
   messages: readonly WorkersAiChatMessage[];
   threadId?: string;
+  /** Override the waits between retries of transient model errors (tests). */
+  retryDelaysMs?: readonly number[];
 }): Promise<{ data: T; usage: WorkersAiUsage }> {
   const jsonSchema = z.toJSONSchema(params.schema) as Record<string, unknown>;
   delete jsonSchema.$schema;
 
-  const raw = await params.ai.run(
-    params.model ?? DEFAULT_WORKERS_AI_MODEL,
-    {
-      messages: params.messages,
-      stream: false,
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: params.schemaName,
-          schema: jsonSchema,
-          strict: true,
-        },
-      },
-    },
-    params.threadId
-      ? { extraHeaders: { "x-session-affinity": params.threadId } }
-      : undefined,
-  );
-
-  const parsed = await consumeWorkersAiResponse(raw);
+  const parsed = await runModelStepWithRetry({
+    delaysMs: params.retryDelaysMs ?? WORKERS_AI_RETRY_DELAYS_MS,
+    stepIndex: 0,
+    attempt: async () =>
+      consumeWorkersAiResponse(
+        await params.ai.run(
+          params.model ?? DEFAULT_WORKERS_AI_MODEL,
+          {
+            messages: params.messages,
+            stream: false,
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: params.schemaName,
+                schema: jsonSchema,
+                strict: true,
+              },
+            },
+          },
+          params.threadId ? { extraHeaders: { "x-session-affinity": params.threadId } } : undefined,
+        ),
+      ),
+  });
   const decoded = JSON.parse(parsed.text) as unknown;
   return {
     data: params.schema.parse(decoded),

@@ -12,6 +12,7 @@ import {
   compactConversationMessages,
   consumeWorkersAiResponse,
   createCloudflareRestWorkersAiBinding,
+  isTransientWorkersAiError,
   runWorkersAiAgentTurn,
   runWorkersAiStructuredOutput,
   AGENT_SYSTEM_PROMPT,
@@ -682,6 +683,133 @@ describe("Workers AI agent tool-calling loop (runWorkersAiAgentTurn)", () => {
     expect(recoveredTurn.status).toBe("completed");
     expect(recoveredTurn.finalText).toBe("Recovered cleanly.");
     expect(stepEvents.find((e) => e.kind === "tool_end")?.ok).toBe(false);
+  });
+});
+
+describe("Workers AI transient errors (capacity 3040, rate limits)", () => {
+  const CAPACITY = "3040: Capacity temporarily exceeded, please try again.";
+  const baseTurn = () => ({
+    threadId: "thr_busy",
+    effort: "low" as const,
+    history: [{ role: "user" as const, content: "Hi" }],
+    toolRegistry: new AgentToolRegistry({}),
+    toolContext: makeToolContext(),
+    checkQuota: () => ({ allowed: true }) as const,
+  });
+
+  it("recognises capacity, rate-limit and gateway errors but not other failures", () => {
+    expect(isTransientWorkersAiError(new Error(CAPACITY))).toBe(true);
+    expect(isTransientWorkersAiError(new Error("Cloudflare Workers AI REST error 429: slow down"))).toBe(true);
+    expect(isTransientWorkersAiError(new Error("Cloudflare Workers AI REST error 503: unavailable"))).toBe(true);
+    expect(isTransientWorkersAiError(new Error("Cloudflare Workers AI REST error 400: bad input"))).toBe(false);
+    expect(isTransientWorkersAiError(new Error("5006: Invalid model"))).toBe(false);
+  });
+
+  it("retries a busy model and continues the run, reporting the retries", async () => {
+    let calls = 0;
+    const events: AgentTurnStepEvent[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          calls += 1;
+          if (calls < 3) throw new Error(CAPACITY);
+          return { choices: [{ finish_reason: "stop", message: { content: "Done." } }] };
+        },
+      },
+      retryDelaysMs: [0, 0, 0],
+      onStepEvent: (e) => events.push(e),
+    });
+    expect(result.status).toBe("completed");
+    expect(result.finalText).toBe("Done.");
+    expect(calls).toBe(3);
+    const retries = events.filter((e) => e.kind === "retrying");
+    expect(retries.map((e) => e.ok)).toEqual([undefined, undefined, true]);
+    expect(retries[0]!.summary).toContain("attempt 2 of 4");
+  });
+
+  it("fails with a clear message once retries run out", async () => {
+    let calls = 0;
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          calls += 1;
+          throw new Error(CAPACITY);
+        },
+      },
+      retryDelaysMs: [0, 0],
+    });
+    expect(calls).toBe(3);
+    expect(result.status).toBe("failed");
+    expect(result.errorCode).toBe("WORKERS_AI_ERROR");
+    expect(result.errorMessage).toContain("3040");
+    expect(result.errorMessage).toContain("stayed busy after 3 attempts");
+  });
+
+  it("does not retry non-transient errors or a call that already streamed text", async () => {
+    let calls = 0;
+    const bad = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          calls += 1;
+          throw new Error("5006: Invalid model");
+        },
+      },
+      retryDelaysMs: [0, 0],
+    });
+    expect(bad.status).toBe("failed");
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const deltas: string[] = [];
+    const encoder = new TextEncoder();
+    const midStream = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          calls += 1;
+          let pulls = 0;
+          return new ReadableStream<Uint8Array>({
+            pull(controller) {
+              pulls += 1;
+              if (pulls === 1) {
+                controller.enqueue(
+                  encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "Partial" } }] })}\n\n`),
+                );
+              } else {
+                controller.error(new Error(CAPACITY));
+              }
+            },
+          });
+        },
+      },
+      retryDelaysMs: [0, 0],
+      onTextDelta: (d) => deltas.push(d),
+    });
+    expect(midStream.status).toBe("failed");
+    expect(calls).toBe(1);
+    expect(deltas).toEqual(["Partial"]);
+  });
+
+  it("stops waiting and reports cancelled when the run is cancelled during a retry wait", async () => {
+    const abort = new AbortController();
+    const started = Date.now();
+    const pending = runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          throw new Error(CAPACITY);
+        },
+      },
+      retryDelaysMs: [60_000],
+      signal: abort.signal,
+    });
+    setTimeout(() => abort.abort(), 20);
+    const result = await pending;
+    expect(result.status).toBe("cancelled");
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
 

@@ -585,6 +585,17 @@ export class ThreadRuntime {
         },
         onStepEvent: (ev) => {
           if (ev.kind === "compacted") return;
+          if (ev.kind === "retrying") {
+            this.#store.upsertTimelineItem({
+              id: `ai_${run.runId}_${ev.callId ?? "retry"}`,
+              runId: run.runId,
+              kind: "recovery",
+              title: "Workers AI busy",
+              status: ev.ok === undefined ? "running" : ev.ok ? "completed" : "failed",
+              summary: ev.summary,
+            });
+            return;
+          }
           this.#store.upsertTimelineItem({
             id: `tool_${run.runId}_${ev.callId ?? this.#clock.now()}`,
             runId: run.runId,
