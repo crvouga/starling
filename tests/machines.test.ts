@@ -19,6 +19,7 @@ import {
   machineHostname,
   MachineComposeError,
   MachineProvisioningError,
+  missingMachineSettings,
   parseEnrollmentToken,
   provisionMachine,
   redeemAndProvision,
@@ -219,6 +220,31 @@ async function enroll(store: UserStore, clock: Clock, userId = "user_1", machine
 }
 
 // ---------------------------------------------------------------------------------------------
+
+describe("missingMachineSettings", () => {
+  const pinned = (repo: string) => `docker.io/${repo}@sha256:${"a".repeat(64)}`;
+  const complete = {
+    MACHINES_CF_API_TOKEN: "tok",
+    MACHINES_CF_ACCOUNT_ID: "acct",
+    MACHINES_CF_ZONE_ID: "zone",
+    MACHINES_DOMAIN: "machines.starling.codes",
+    MACHINES_ACCESS_CLIENT_ID: "id.access",
+    MACHINES_ACCESS_CLIENT_SECRET: "secret",
+    CLOUDFLARED_IMAGE_REF: pinned("cloudflare/cloudflared"),
+    OPENSANDBOX_IMAGE_REF: pinned("opensandbox/server"),
+    RUNTIME_IMAGE_REF: pinned("starling/runtime"),
+  };
+
+  it("is empty for a complete configuration", () => {
+    expect(missingMachineSettings(complete)).toEqual([]);
+  });
+
+  it("names absent or blank settings and image refs that are not digest-pinned", () => {
+    expect(
+      missingMachineSettings({ ...complete, MACHINES_CF_API_TOKEN: undefined, MACHINES_CF_ZONE_ID: " ", RUNTIME_IMAGE_REF: "starling/runtime:latest" }),
+    ).toEqual(["MACHINES_CF_API_TOKEN", "MACHINES_CF_ZONE_ID", "RUNTIME_IMAGE_REF"]);
+  });
+});
 
 describe("enrollment credential", () => {
   it("has the documented format and stores only a SHA-256 of the secret", async () => {

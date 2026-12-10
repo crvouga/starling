@@ -26,6 +26,7 @@ Target budgets: PR checks 1-2 minutes, `main` (verify + image + deploy) 5-10 min
   - Zone `starling.codes`: Workers Routes (Edit), DNS (Edit)
   - Store it as `CLOUDFLARE_API_TOKEN` (CI deploy and `npm run provision`).
 - **Recommended: a second, narrower token** for the running Worker (`MACHINES_CF_API_TOKEN`) limited to Account: Cloudflare Tunnel (Edit) and Zone `starling.codes`: DNS (Edit). The Worker needs nothing else to enroll and revoke machines. Per-tunnel token scoping is UNVERIFIED, so this token can manage every tunnel and DNS record in the account; keep it Worker-only.
+- **`npm run setup:machines`** ([`scripts/setup-machines.ts`](../scripts/setup-machines.ts), `-- --env staging` for staging) does all of the machine setup interactively: opens Cloudflare's Create Token page prefilled, checks the pasted token by creating and deleting a test tunnel and DNS record, stores `MACHINES_CF_API_TOKEN` / `MACHINES_CF_ZONE_ID` in the GitHub environment, pins missing image refs, deploys, and confirms `/healthz` reports `machines.ready`. Re-running it is safe; `--reconfigure` replaces the token.
 
 ### 1.2 Clerk and GitHub OAuth
 
@@ -95,6 +96,8 @@ Local dev login stays disabled unless `ALLOW_LOCAL_DEV_LOGIN` is set (never in d
 ---
 
 ## 3. Machine enrollment flow (summary)
+
+`GET /healthz` includes `machines: { ready, missing }` (setting names only, never values); Settings refuses to create an enrollment command while anything is missing.
 
 User-facing description: [`MACHINES.md`](./MACHINES.md). Control-plane behavior ([`src/worker/machines.ts`](../src/worker/machines.ts)):
 

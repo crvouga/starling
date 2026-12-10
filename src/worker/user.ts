@@ -5,7 +5,7 @@ import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
 import type { SyncMutationName } from "../sync/mutations.ts";
 import type { SyncServerMessage } from "../sync/schema.ts";
 import { threadObjectName, type StarlingWorkerEnv } from "./env.ts";
-import { CloudflareApi, MachinesNotConfiguredError } from "./machines.ts";
+import { CloudflareApi, MachinesNotConfiguredError, missingMachineSettings } from "./machines.ts";
 import { wrapCloudflareSql } from "./storage.ts";
 import { UserRuntime } from "./user-runtime.ts";
 import { UserStore } from "./user-store.ts";
@@ -39,8 +39,8 @@ export class User extends DurableObject<StarlingWorkerEnv> {
       cloudflareApi: () => {
         const { MACHINES_CF_API_TOKEN, MACHINES_CF_ACCOUNT_ID, MACHINES_CF_ZONE_ID, MACHINES_DOMAIN } = env;
         if (!MACHINES_CF_API_TOKEN || !MACHINES_CF_ACCOUNT_ID || !MACHINES_CF_ZONE_ID || !MACHINES_DOMAIN) {
-          const required = { MACHINES_CF_API_TOKEN, MACHINES_CF_ACCOUNT_ID, MACHINES_CF_ZONE_ID, MACHINES_DOMAIN };
-          throw new MachinesNotConfiguredError(Object.keys(required).filter((k) => !required[k as keyof typeof required]));
+          const cloudflareSettings = ["MACHINES_CF_API_TOKEN", "MACHINES_CF_ACCOUNT_ID", "MACHINES_CF_ZONE_ID", "MACHINES_DOMAIN"];
+          throw new MachinesNotConfiguredError(missingMachineSettings(env).filter((n) => cloudflareSettings.includes(n)));
         }
         return new CloudflareApi({
           accountId: MACHINES_CF_ACCOUNT_ID,

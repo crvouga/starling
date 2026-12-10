@@ -14,7 +14,7 @@ import { createStarlingApp, handlePreviewRequest, parsePreviewHost, readLocalDev
 import { ComputeHost, Outbound } from "./compute-host.ts";
 import type { StarlingControlPlane } from "./control-plane.ts";
 import { clerkConfigFromEnv, parseOriginList, threadObjectName, type StarlingWorkerEnv } from "./env.ts";
-import { MachineProvisioningError } from "./machines.ts";
+import { MachineProvisioningError, missingMachineSettings } from "./machines.ts";
 import { Thread } from "./thread.ts";
 import { User } from "./user.ts";
 
@@ -44,6 +44,7 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     additionalOrigins,
     previewOrigin: `https://${previewDomain}`,
     workersAiModel: env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL,
+    machinesMissingSettings: missingMachineSettings(env),
     previewSigningSecret,
     githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET ?? "",
     clerkPublishableKey: clerkConfig.publishableKey ?? null,
