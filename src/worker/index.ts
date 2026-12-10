@@ -15,10 +15,10 @@ import { ComputeHost, Outbound } from "./compute-host.ts";
 import type { StarlingControlPlane } from "./control-plane.ts";
 import { clerkConfigFromEnv, parseOriginList, threadObjectName, type StarlingWorkerEnv } from "./env.ts";
 import { MachineProvisioningError } from "./machines.ts";
-import { ThreadDO } from "./thread-do.ts";
-import { UserDO } from "./user-do.ts";
+import { Thread } from "./thread.ts";
+import { User } from "./user.ts";
 
-export { ComputeHost, Outbound, ThreadDO, UserDO };
+export { ComputeHost, Outbound, Thread, User };
 
 function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPlane {
   const appOrigin = env.APP_ORIGIN || "https://starling.codes";

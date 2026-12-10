@@ -16,7 +16,7 @@ import { UserStore } from "./user-store.ts";
  * checkpoint references, preferences, usage and spend limits, automation credentials, durable
  * command outbox). It never runs an agent loop and never carries a token stream.
  */
-export class UserDO extends DurableObject<StarlingWorkerEnv> {
+export class User extends DurableObject<StarlingWorkerEnv> {
   readonly #rt: UserRuntime;
 
   constructor(ctx: DurableObjectState, env: StarlingWorkerEnv) {

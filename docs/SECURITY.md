@@ -6,10 +6,10 @@ This document states the threat model and separates controls **verifiable in thi
 
 ## Protected assets
 
-1. **User identity and sessions**: Clerk session JWTs that grant access to a user's `UserDO`, `ThreadDO`s and sandboxes.
+1. **User identity and sessions**: Clerk session JWTs that grant access to a user's `User` and `Thread` Durable Objects and sandboxes.
 2. **GitHub OAuth tokens**: held by Clerk and fetched server-side on demand. They are never given to browsers, replicas, prompts, sandboxes or user machines.
-3. **Tenant state**: per-user `UserDO` SQLite, per-thread `ThreadDO` SQLite, the browser replica, and tenant-prefixed R2 checkpoints.
-4. **Spend**: Workers AI usage, managed-cloud compute time, concurrency. Limits are enforced by the `UserDO`, outside the agent.
+3. **Tenant state**: per-user `User` SQLite, per-thread `Thread` SQLite, the browser replica, and tenant-prefixed R2 checkpoints.
+4. **Spend**: Workers AI usage, managed-cloud compute time, concurrency. Limits are enforced by the `User` Durable Object, outside the agent.
 5. **User machines**: a connected machine must never run another user's workload and never holds broad credentials.
 6. **Cloudflare account**: the Worker holds a Tunnel+DNS-scoped token only for machine lifecycle; machines hold none.
 
@@ -32,7 +32,7 @@ This document states the threat model and separates controls **verifiable in thi
 | Tenant isolation of objects | A user's DOs are addressed by the verified user id (`USERS.getByName(userId)`, `THREADS` by `<userId>:<threadId>`); a Thread DO checks that the caller owns it (`assertThread`/`authorize`); R2 keys go through `tenantR2Key` (rejects `.`/`..`) | In-repo, property/simulation tests (`tests/architecture.test.ts`: tenant isolation) |
 | Replication boundary | `REPLICATED_TABLES` allowlist, `PRIVATE_SERVER_TABLES`, `FORBIDDEN_REPLICATED_COLUMNS`, `sanitizeRowForReplication` (`src/sync/schema.ts`) | In-repo, `arch:check` + tests |
 | Lease fencing | Generation-numbered leases; `commit_checkpoint`/`renew_lease` from a stale, fenced or released generation are denied; an expired lease is **not** treated as proof the compute stopped | In-repo, simulation + property tests (`tests/scheduling.property.test.ts`) |
-| Spend enforced outside the agent | `reserve_run` in the `UserDO` before any inference (monthly budget, concurrency); cloud placement gated by limits; own-machines-only never allocates cloud compute | In-repo, tests |
+| Spend enforced outside the agent | `reserve_run` in the `User` Durable Object before any inference (monthly budget, concurrency); cloud placement gated by limits; own-machines-only never allocates cloud compute | In-repo, tests |
 | Credential-free sandboxes | The sandbox never holds a GitHub token. The `github_*` tools broker git in the Worker (`src/worker/git-broker.ts`). On managed Cloudflare sandboxes, plain `git` and `gh` also work: the egress entrypoint (`Outbound`) replaces any `Authorization` header on requests to `github.com` (git paths only), `api.github.com`, `codeload.github.com` and `uploads.github.com` with the owning user's token, and never credentials any other host. The owner is the `ownerUserId` the control plane registered, not anything the sandbox says. | In-repo, unit-tested (`tests/compute-host.test.ts`, `tests/github-egress.test.ts`). **Whether the platform routes the sandbox's HTTPS through `Outbound` is unverified** until the probe below passes on a real deploy |
 | Egress policy for managed sandboxes | `decideOutboundRequest`: host allowlist (`registry.npmjs.org`, `github.com`, `api.github.com`, `codeload.github.com`, `uploads.github.com`, `objects.githubusercontent.com`), private/loopback/link-local/metadata addresses denied | Policy unit-tested in-repo; HTTPS interception for container egress is unverified (see limitations) |
 | GitHub request policy | `evaluateGitHubRequest` (`src/domain/github-egress.ts`): credentials only on exact hosts over HTTPS; writes (git push, REST mutations, release uploads) must target a repository in the user's authorized list (all pages) or the thread's `github_repo` resources; admin endpoints (keys, hooks, collaborators, rulesets, secrets, branch protection, org/user mutations, repo settings and deletion) are denied; `POST /graphql` mutations are allowlisted by name (no merge, no delete) and anything unparsable is denied; redirects are never followed with the credential; each request logs method and path only | In-repo, unit-tested |
@@ -52,7 +52,7 @@ This document states the threat model and separates controls **verifiable in thi
 
 ### Automation credentials
 
-External systems trigger threads with `POST /api/automation/threads` and `Authorization: Bearer sta_<base64url(userId)>.<64 hex>`. Only a SHA-256 of the secret is stored in `private_automation_credentials`; the user id prefix only routes to the right `UserDO` and carries no authority. Credentials are listed, created and revoked in Settings → Automation; the secret is shown once. A revoked credential is rejected immediately.
+External systems trigger threads with `POST /api/automation/threads` and `Authorization: Bearer sta_<base64url(userId)>.<64 hex>`. Only a SHA-256 of the secret is stored in `private_automation_credentials`; the user id prefix only routes to the right `User` Durable Object and carries no authority. Credentials are listed, created and revoked in Settings → Automation; the secret is shown once. A revoked credential is rejected immediately.
 
 ---
 
@@ -64,7 +64,7 @@ Full user documentation: [MACHINES.md](./MACHINES.md). Security properties:
 - **Outbound only.** The machine opens a Cloudflare Tunnel; nothing listens on a public interface.
 - **Authenticated API.** The Worker reaches the machine's hostname with a Cloudflare Access service token **and** a per-machine OpenSandbox API key. The Docker socket is never exposed on the network.
 - **Schedulable only after verification.** A machine becomes `online` only after the control plane successfully probes it with those credentials.
-- **Revocation.** Revoking disconnects the tunnel, deletes the tunnel and DNS record, deletes the machine's secrets in the `UserDO`, fences its leases and queues `lease_fenced` commands to holders; the machine can never be scheduled again.
+- **Revocation.** Revoking disconnects the tunnel, deletes the tunnel and DNS record, deletes the machine's secrets in the `User` Durable Object, fences its leases and queues `lease_fenced` commands to holders; the machine can never be scheduled again.
 - **No broad credentials on machines.** No GitHub tokens, no Cloudflare account credentials, no R2 credentials. A machine holds its tunnel token (can run only that tunnel) and its OpenSandbox API key. Checkpoints move through the control plane.
 - **Tenant isolation.** A machine is only ever scheduled for its owning user (`selectCompute` input is that user's own machines); one OpenSandbox server has one API key, so machines are single-tenant by construction.
 - **Explicit resource limits** apply to the Compose services and to each sandbox (CPU/memory).
@@ -94,7 +94,7 @@ Be explicit about what is **not** guaranteed:
 - Per-tunnel scoping of the Worker's Cloudflare API token is unverified: the token can manage every tunnel and DNS record it is scoped to, so keep it Worker-only.
 - One API key per OpenSandbox server (per-tenant keys are Kubernetes-only).
 - A machine's CPU architecture is not reported by the machine; it defaults to `amd64` and is flagged as unverified.
-- `GET /enroll/:token` is unauthenticated and not rate-limited. Tokens carry 256 bits of secret so guessing is infeasible, but bogus tokens can cause empty `UserDO`s to be instantiated.
+- `GET /enroll/:token` is unauthenticated and not rate-limited. Tokens carry 256 bits of secret so guessing is infeasible, but bogus tokens can cause empty `User` Durable Objects to be instantiated.
 - A machine is marked offline after an unreachable release and has to be re-verified manually; there is no polling or heartbeat.
 
 **Managed sandboxes**

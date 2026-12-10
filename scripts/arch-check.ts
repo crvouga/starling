@@ -12,7 +12,7 @@
  *  6. Clerk exclusive authentication & zero integrated viewers in `src/`
  *  7. SQLite replication boundary enforcement (`src/sync/schema.ts`, `primitives.ts`, `react.tsx`)
  *  8. Canonical product vocabulary & glossary integrity (`docs/GLOSSARY.md`, `ThreadSection`, `ThreadsPane.tsx`)
- *  9. Exactly two app-owned Durable Objects (UserDO, ThreadDO) plus the ComputeHost container host;
+ *  9. Exactly two app-owned Durable Objects (User, Thread) plus the ComputeHost container host;
  *     wrangler.jsonc binds/migrates only those and no competing storage (D1/KV/Hyperdrive/Queues/...)
  * 10. Host-agnostic runtimes and stores import nothing Cloudflare-specific (they run unchanged in the in-process World)
  */
@@ -705,7 +705,7 @@ function checkCanonicalVocabulary(): CheckResult {
 // ----------------------------------------------------------------------------
 // Check 9: Exactly two app-owned Durable Objects (+ the ComputeHost container host); no competing storage
 // ----------------------------------------------------------------------------
-const APP_DURABLE_OBJECTS = ["ThreadDO", "UserDO"] as const;
+const APP_DURABLE_OBJECTS = ["Thread", "User"] as const;
 const ALLOWED_DURABLE_OBJECT_CLASSES = new Set<string>([...APP_DURABLE_OBJECTS, "ComputeHost"]);
 const BANNED_WRANGLER_BINDINGS = [
   "d1_databases",
@@ -801,7 +801,7 @@ function checkDurableObjectBudget(srcFiles: readonly string[]): CheckResult {
     }
   }
 
-  return { name: "Exactly two app Durable Objects (UserDO, ThreadDO) + ComputeHost; no competing storage bindings", violations };
+  return { name: "Exactly two app Durable Objects (User, Thread) + ComputeHost; no competing storage bindings", violations };
 }
 
 // ----------------------------------------------------------------------------

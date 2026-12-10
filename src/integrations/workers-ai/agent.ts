@@ -108,7 +108,7 @@ export function estimateTokens(text: string): number {
  * Preserves the stable system prompt prefix (for Workers AI KV prefix cache hits) and
  * the most recent messages while condensing older history into a bounded summary once
  * estimated prompt tokens exceed `triggerTokens`. Original full messages stay untouched
- * in ThreadDO SQLite.
+ * in Thread Durable Object SQLite.
  */
 export function compactConversationMessages(
   messages: readonly WorkersAiChatMessage[],
@@ -173,7 +173,7 @@ export function compactConversationMessages(
   }
 
   const summaryLines: string[] = [
-    `[Compacted summary of ${older.length} earlier conversation entries; full transcript remains persisted in ThreadDO SQLite]`,
+    `[Compacted summary of ${older.length} earlier conversation entries; full transcript remains persisted in Thread Durable Object SQLite]`,
   ];
   for (const entry of older) {
     if (entry.role === "user") {

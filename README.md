@@ -1,6 +1,6 @@
 # Starling
 
-Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **Cloudflare Workers AI**, **SQLite Durable Objects** (`UserDO`, `ThreadDO`), **Local SQLite WASM (OPFS)** reactive sync, **Cloudflare Sandboxes or your own machines (OpenSandbox)**, **Cloudflare R2**, **Clerk + GitHub OAuth**, and **Mockingbird Emulators**.
+Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **Cloudflare Workers AI**, **SQLite Durable Objects** (`User`, `Thread`), **Local SQLite WASM (OPFS)** reactive sync, **Cloudflare Sandboxes or your own machines (OpenSandbox)**, **Cloudflare R2**, **Clerk + GitHub OAuth**, and **Mockingbird Emulators**.
 
 > **Threads are where work happens. Resources are what work involves.**
 
@@ -59,10 +59,10 @@ On macOS `mod` is `⌘` and `alt` is `⌥`; elsewhere they are `Ctrl` and `Alt`.
 
 ## Architecture Summary
 
-- **Two app-owned Durable Objects** (`src/worker/`): `UserDO` is the per-user relational database (threads, hierarchy, status, resources, sandboxes, machines, leases, checkpoint refs, preferences, usage and spend limits, automation credentials). `ThreadDO` is one conversation (messages, tool calls, agent context, streaming, queues, run history, recovery) and runs the agent loop. They talk through narrow, idempotent, durably delivered ops and commands. No D1, KV, Queues or other databases. `ComputeHost` is only the container host for managed sandboxes.
+- **Two app-owned Durable Objects** (`src/worker/`): `User` is the per-user relational database (threads, hierarchy, status, resources, sandboxes, machines, leases, checkpoint refs, preferences, usage and spend limits, automation credentials). `Thread` is one conversation (messages, tool calls, agent context, streaming, queues, run history, recovery) and runs the agent loop. They talk through narrow, idempotent, durably delivered ops and commands. No D1, KV, Queues or other databases. `ComputeHost` is only the container host for managed sandboxes.
 - **One browser database** (`src/sync/`, `src/web/`): React 19 + HeroUI v3 SPA over a single reactive SQLite WASM (OPFS) replica per user. The user source syncs at startup; a thread's source is fetched on demand, each with its own revision. Typed `defineQuery`/`defineMutation`, optimistic transactions, a durable pending queue and rebase.
-- **Logical sandboxes, two compute backends** (`src/compute/`): a sandbox exists only when a thread first needs execution and is independent of where it runs: managed Cloudflare Sandboxes or the user's own OpenSandbox machine (Settings -> Compute -> Connect Machine, one `curl | docker compose` command, no daemon). The `UserDO` schedules and fences leases; portable R2 checkpoints move work between any two backends.
-- **Zero idle compute**: no polling or heartbeats; alarms only for concrete deadlines; sandboxes checkpoint and release when idle; spend limits are enforced by the `UserDO` before inference or placement.
+- **Logical sandboxes, two compute backends** (`src/compute/`): a sandbox exists only when a thread first needs execution and is independent of where it runs: managed Cloudflare Sandboxes or the user's own OpenSandbox machine (Settings -> Compute -> Connect Machine, one `curl | docker compose` command, no daemon). The `User` Durable Object schedules and fences leases; portable R2 checkpoints move work between any two backends.
+- **Zero idle compute**: no polling or heartbeats; alarms only for concrete deadlines; sandboxes checkpoint and release when idle; spend limits are enforced by the `User` Durable Object before inference or placement.
 - **Workers AI only** (`src/integrations/workers-ai/agent.ts`): default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`, hard step/token/budget caps.
 - **Zero-viewer browser-tab model**: resources open in separate tabs (GitHub, isolated `<sandboxId>-<port>.preview.starling.codes` previews, Mockingbird dashboards, CSP-hardened `/resources/...`).
 - **Credential isolation**: GitHub tokens are fetched from Clerk server-side only; Git is brokered by the Worker, so neither sandboxes nor user machines ever hold GitHub, Cloudflare or R2 credentials.
