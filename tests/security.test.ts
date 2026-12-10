@@ -50,6 +50,7 @@ function createTestControlPlane(options?: {
   allowLocalDevLogin?: boolean;
   clerkPublishableKey?: string | null;
   clerkSecretKey?: string | null;
+  machinesMissingSettings?: readonly string[];
 }) {
   const allowLocalDevLogin = options?.allowLocalDevLogin ?? true;
   const clerkPublishableKey = options?.clerkPublishableKey ?? null;
@@ -62,6 +63,7 @@ function createTestControlPlane(options?: {
     appOrigin: "https://starling.codes",
     previewOrigin: "https://preview.starling.codes",
     workersAiModel: DEFAULT_WORKERS_AI_MODEL,
+    machinesMissingSettings: options?.machinesMissingSettings,
     previewSigningSecret: PREVIEW_SECRET,
     githubWebhookSecret: WEBHOOK_SECRET,
     clerkPublishableKey,
@@ -362,6 +364,20 @@ describe("Security: Tenant isolation, Sync boundary & HTTP API authorization", (
 
     expect((await app.request("https://starling.codes/auth/github/start")).status).toBe(404);
     expect((await app.request("https://starling.codes/auth/github/callback?code=fake_code&state=fake_state")).status).toBe(404);
+  });
+});
+
+describe("Security: /healthz machine readiness", () => {
+  it("reports which machine settings are missing by name only, and ready once none are", async () => {
+    const missing = createTestControlPlane({ machinesMissingSettings: ["MACHINES_CF_API_TOKEN", "MACHINES_CF_ZONE_ID"] });
+    const body = (await (await missing.app.request("/healthz")).json()) as { machines?: unknown };
+    expect(body.machines).toEqual({ ready: false, missing: ["MACHINES_CF_API_TOKEN", "MACHINES_CF_ZONE_ID"] });
+
+    const ready = createTestControlPlane({ machinesMissingSettings: [] });
+    expect(((await (await ready.app.request("/healthz")).json()) as { machines?: unknown }).machines).toEqual({ ready: true, missing: [] });
+
+    // Hosts that do not track it (local dev) leave the field out instead of claiming anything.
+    expect("machines" in ((await (await createTestControlPlane().app.request("/healthz")).json()) as object)).toBe(false);
   });
 });
 

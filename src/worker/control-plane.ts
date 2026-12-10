@@ -81,6 +81,8 @@ export interface StarlingControlPlane {
   readonly additionalOrigins?: readonly string[];
   readonly previewOrigin: string;
   readonly workersAiModel: string;
+  /** Names of machine settings this deployment lacks (empty = ready); absent where not applicable (local host). */
+  readonly machinesMissingSettings?: readonly string[];
   readonly previewSigningSecret: string;
   readonly githubWebhookSecret: string;
   readonly clerkPublishableKey: string | null;

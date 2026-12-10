@@ -106,6 +106,10 @@ export function createStarlingApp(cp: StarlingControlPlane) {
       previewOrigin: cp.previewOrigin,
       workersAiModel: cp.workersAiModel,
       authMode: clerkActive ? "clerk" : cp.allowLocalDevLogin ? "local_dev" : "unconfigured",
+      // Setting names only (never values), so `npm run setup:machines` can confirm a deploy took.
+      ...(cp.machinesMissingSettings
+        ? { machines: { ready: cp.machinesMissingSettings.length === 0, missing: cp.machinesMissingSettings } }
+        : {}),
       timestamp: new Date().toISOString(),
     }),
   );

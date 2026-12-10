@@ -22,6 +22,7 @@
     "verify": "npm run arch:check && npm run check && npm test && npm run build",
     "deploy": "wrangler deploy",
     "setup:github-auth": "node scripts/setup-github-auth.ts",
+    "setup:machines": "node scripts/setup-machines.ts",
     "demo:test": "vitest run tests/commerce-demo.test.ts",
     "provision": "node scripts/provision-cloudflare.ts",
     "test:nightly": "FAST_CHECK_NUM_RUNS=5000 vitest run"
