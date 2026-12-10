@@ -5,7 +5,7 @@ import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
 import type { SyncMutationName } from "../sync/mutations.ts";
 import type { SyncServerMessage } from "../sync/schema.ts";
 import { threadObjectName, type StarlingWorkerEnv } from "./env.ts";
-import { CloudflareApi } from "./machines.ts";
+import { CloudflareApi, MachinesNotConfiguredError } from "./machines.ts";
 import { wrapCloudflareSql } from "./storage.ts";
 import { UserRuntime } from "./user-runtime.ts";
 import { UserStore } from "./user-store.ts";
@@ -36,15 +36,19 @@ export class User extends DurableObject<StarlingWorkerEnv> {
         else await ctx.storage.setAlarm(atMs);
       },
       keepAlive: (p) => ctx.waitUntil(p),
-      cloudflareApi: () =>
-        env.MACHINES_CF_API_TOKEN && env.MACHINES_CF_ACCOUNT_ID && env.MACHINES_CF_ZONE_ID && env.MACHINES_DOMAIN
-          ? new CloudflareApi({
-              accountId: env.MACHINES_CF_ACCOUNT_ID,
-              apiToken: env.MACHINES_CF_API_TOKEN,
-              zoneId: env.MACHINES_CF_ZONE_ID,
-              machinesDomain: env.MACHINES_DOMAIN,
-            })
-          : null,
+      cloudflareApi: () => {
+        const { MACHINES_CF_API_TOKEN, MACHINES_CF_ACCOUNT_ID, MACHINES_CF_ZONE_ID, MACHINES_DOMAIN } = env;
+        if (!MACHINES_CF_API_TOKEN || !MACHINES_CF_ACCOUNT_ID || !MACHINES_CF_ZONE_ID || !MACHINES_DOMAIN) {
+          const required = { MACHINES_CF_API_TOKEN, MACHINES_CF_ACCOUNT_ID, MACHINES_CF_ZONE_ID, MACHINES_DOMAIN };
+          throw new MachinesNotConfiguredError(Object.keys(required).filter((k) => !required[k as keyof typeof required]));
+        }
+        return new CloudflareApi({
+          accountId: MACHINES_CF_ACCOUNT_ID,
+          apiToken: MACHINES_CF_API_TOKEN,
+          zoneId: MACHINES_CF_ZONE_ID,
+          machinesDomain: MACHINES_DOMAIN,
+        });
+      },
       config: {
         appOrigin: env.APP_ORIGIN,
         imageRefs: {

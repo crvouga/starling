@@ -20,7 +20,7 @@ import type {
   LocalWebhookSimulationInput,
   StarlingControlPlane,
 } from "./control-plane.ts";
-import { handleEnrollRequest } from "./machines.ts";
+import { handleEnrollRequest, isMachinesNotConfiguredMessage } from "./machines.ts";
 
 const LOCAL_DEV_COOKIE_NAME = "starling_local_dev";
 const LOCAL_DEV_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -679,6 +679,9 @@ function mapDomainError(
     return c.json({ error: err.message }, 403);
   }
   const message = err instanceof Error ? err.message : String(err);
+  if (isMachinesNotConfiguredMessage(message)) {
+    return c.json({ error: message }, 503);
+  }
   if (message.includes("not found") || message.includes("does not exist")) {
     return c.json({ error: message }, 404);
   }

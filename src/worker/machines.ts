@@ -166,6 +166,26 @@ export class MachineProvisioningError extends Error {
   }
 }
 
+/**
+ * The deployment lacks what machine enrollment needs (Cloudflare credentials or pinned image refs).
+ * Raised before a token is minted so the user never gets a command that cannot work. `missing`
+ * holds config names only, never values.
+ */
+export class MachinesNotConfiguredError extends Error {
+  override readonly name = "MachinesNotConfiguredError";
+  readonly missing: readonly string[];
+  constructor(missing: readonly string[]) {
+    super(
+      `Connecting your own machines is not set up on this deployment${missing.length ? ` (missing: ${missing.join(", ")})` : ""}.`,
+    );
+    this.missing = missing;
+  }
+}
+
+/** Matches `MachinesNotConfiguredError` by message, since class identity does not survive Durable Object RPC. */
+export const isMachinesNotConfiguredMessage = (message: string): boolean =>
+  message.startsWith("Connecting your own machines is not set up on this deployment");
+
 export const OPENSANDBOX_ORIGIN_SERVICE = "http://opensandbox:8080";
 
 /**

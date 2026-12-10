@@ -166,6 +166,7 @@ jobs:
           OPENSANDBOX_IMAGE_REF: ${{ vars.OPENSANDBOX_IMAGE_REF }}
           CLOUDFLARED_IMAGE_REF: ${{ vars.CLOUDFLARED_IMAGE_REF }}
           MACHINES_CF_ZONE_ID: ${{ vars.MACHINES_CF_ZONE_ID }}
+          MACHINES_CF_API_TOKEN_SET: ${{ secrets.MACHINES_CF_API_TOKEN != '' && '1' || '' }}
           WRANGLER_ENV_FLAG: ${{ steps.target.outputs.wrangler_env }}
         run: |
           ARGS=(--tag "sha-${GITHUB_SHA::12}" --message "main ${GITHUB_SHA}")
@@ -175,6 +176,14 @@ jobs:
           ARGS+=(--var "OPENSANDBOX_IMAGE_REF:${OPENSANDBOX_IMAGE_REF}")
           ARGS+=(--var "CLOUDFLARED_IMAGE_REF:${CLOUDFLARED_IMAGE_REF}")
           ARGS+=(--var "MACHINES_CF_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}")
+          if [ -z "${MACHINES_CF_ZONE_ID:-}" ]; then
+            # Same zone the Worker routes live on; the deploy token can already read it.
+            MACHINES_CF_ZONE_ID="$(curl -fsS --max-time 15 -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              "https://api.cloudflare.com/client/v4/zones?name=starling.codes&account.id=${CLOUDFLARE_ACCOUNT_ID}" \
+              | node -e 'let b="";process.stdin.on("data",d=>b+=d).on("end",()=>{const z=JSON.parse(b).result??[];process.stdout.write(z.length===1?z[0].id:"")})' || true)"
+          fi
+          [ -n "${MACHINES_CF_ZONE_ID:-}" ] || echo "::warning::MACHINES_CF_ZONE_ID could not be resolved; connecting personal machines will be unavailable."
+          [ -n "${MACHINES_CF_API_TOKEN_SET:-}" ] || echo "::warning::MACHINES_CF_API_TOKEN secret is not set; connecting personal machines will be unavailable (see docs/DEPLOYMENT.md)."
           ARGS+=(--var "MACHINES_CF_ZONE_ID:${MACHINES_CF_ZONE_ID}")
           if [ -n "${VITE_CLERK_PUBLISHABLE_KEY:-}" ]; then
             ARGS+=(--var "CLERK_PUBLISHABLE_KEY:${VITE_CLERK_PUBLISHABLE_KEY}")
