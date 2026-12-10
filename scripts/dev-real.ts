@@ -21,12 +21,16 @@
  *      `clerk auth login` in your browser first if needed). You can also write them by hand:
  *        CLERK_PUBLISHABLE_KEY=pk_test_...
  *        CLERK_SECRET_KEY=sk_test_...
+ *   5. Makes sure the Clerk development instance signs in to GitHub with its OWN OAuth app (Clerk's shared
+ *      dev credentials cannot grant repo access). If it has none, opens GitHub's prefilled "New OAuth App"
+ *      page and saves the Client ID / secret you paste into Clerk (`clerk config patch --instance dev`).
  *
  * Flags: --port <n> (default 8787), --fresh (wipe local state first).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
@@ -262,13 +266,123 @@ async function ensureClerkKeys(): Promise<Record<string, string>> {
   return vars;
 }
 
+function ask(question: string): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((done) =>
+    rl.question(`    ${question} `, (answer) => {
+      rl.close();
+      done(answer.trim());
+    }),
+  );
+}
+
+/** Reads a value without echoing it. */
+function askHidden(question: string): Promise<string> {
+  return new Promise((done) => {
+    const stdin = process.stdin;
+    process.stdout.write(`    ${question} `);
+    let value = "";
+    stdin.setRawMode?.(true);
+    stdin.resume();
+    const onData = (buf: Buffer) => {
+      for (const ch of buf.toString("utf8")) {
+        if (ch === "\r" || ch === "\n") {
+          stdin.setRawMode?.(false);
+          stdin.pause();
+          stdin.off("data", onData);
+          process.stdout.write("\n");
+          done(value.trim());
+          return;
+        }
+        if (ch === "\u0003") process.exit(130);
+        if (ch === "\u007f") value = value.slice(0, -1);
+        else value += ch;
+      }
+    };
+    stdin.on("data", onData);
+  });
+}
+
+/** `generous-tortoise-1971.clerk.accounts.dev` from `pk_test_<base64("<host>$")>`. */
+function clerkFrontendApi(publishableKey: string): string | null {
+  try {
+    const host = Buffer.from(publishableKey.replace(/^pk_(test|live)_/, ""), "base64").toString("utf8");
+    return host.replace(/\$$/, "") || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Clerk's shared development GitHub credentials sign you in but never release a GitHub token (and cannot
+ * request repo scopes), so every GitHub feature fails. Give the dev instance its own OAuth app once.
+ */
+async function ensureGitHubOAuthApp(publishableKey: string): Promise<void> {
+  const pulled = clerk(["config", "pull", "--app", CLERK_APP_ID, "--instance", "dev", "--keys", "connection_oauth_github"]);
+  let current: { enabled?: boolean; client_id?: string } | undefined;
+  try {
+    const text = String(pulled.stdout ?? "");
+    current = (JSON.parse(text.slice(text.indexOf("{"))) as { connection_oauth_github?: typeof current })
+      .connection_oauth_github;
+  } catch {
+    step("Could not read the Clerk GitHub connection; skipping that check.");
+    return;
+  }
+  if (current?.enabled && current.client_id) return;
+
+  const frontendApi = clerkFrontendApi(publishableKey);
+  const callbackUrl = frontendApi ? `https://${frontendApi}/v1/oauth_callback` : "<your Clerk dev Frontend API>/v1/oauth_callback";
+  const newAppUrl =
+    "https://github.com/settings/applications/new?" +
+    new URLSearchParams({
+      "oauth_application[name]": "Starling (localhost)",
+      "oauth_application[url]": APP_ORIGIN,
+      "oauth_application[callback_url]": callbackUrl,
+    }).toString();
+
+  if (!interactive) {
+    step("WARNING: Clerk dev uses shared GitHub credentials, so GitHub features will not work.");
+    console.log(`    Create an OAuth app (${newAppUrl}) and run this in a terminal to save it.`);
+    return;
+  }
+  step("Clerk dev signs in to GitHub with shared credentials, which cannot access repos. One-time fix:");
+  console.log(`    1. Open (fields are prefilled) and click "Register application":\n       ${newAppUrl}`);
+  console.log(`       Callback URL: ${callbackUrl}`);
+  console.log('    2. Click "Generate a new client secret", then paste both values here.\n');
+  const clientId = await ask("Client ID:");
+  const clientSecret = await askHidden("Client secret (hidden):");
+  if (!clientId || !clientSecret) {
+    step("Skipped. GitHub features will not work until the Clerk dev instance has its own OAuth app.");
+    return;
+  }
+  // The secret goes through a private temp file, never argv (visible in the process list).
+  const dir = mkdtempSync(resolve(tmpdir(), "starling-clerk-"));
+  const body = resolve(dir, "patch.json");
+  try {
+    writeFileSync(
+      body,
+      JSON.stringify({ connection_oauth_github: { enabled: true, client_id: clientId, client_secret: clientSecret } }),
+      { mode: 0o600 },
+    );
+    const args = ["config", "patch", "--app", CLERK_APP_ID, "--instance", "dev", "--file", body, "--yes"];
+    const dry = clerk([...args, "--dry-run"]);
+    if (dry.status !== 0) fail(["Clerk rejected the GitHub OAuth app (dry run). Check the Client ID and secret."]);
+    const applied = clerk(args);
+    if (applied.status !== 0) fail(["Could not save the GitHub OAuth app in Clerk."]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  step(`Saved GitHub OAuth app ${clientId} to the Clerk dev instance. In the app, click "Re-authorize" once.`);
+}
+
 async function setup(): Promise<Record<string, string>> {
   console.log("\n  Starling Localhost — setup");
   ensureDependencies();
   await ensureDocker();
   await ensureCloudflare();
   const vars = await ensureClerkKeys();
-  step("Docker, Cloudflare and Clerk are ready.");
+  await ensureGitHubOAuthApp(vars.CLERK_PUBLISHABLE_KEY!);
+  step("Docker, Cloudflare, Clerk and GitHub are ready.");
   return vars;
 }
 

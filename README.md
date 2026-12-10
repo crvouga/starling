@@ -24,7 +24,7 @@ Requires **Node.js `>= 22.12`** (verified on Node 24 and 26) and **Docker**.
 npm run Localhost                      # http://localhost:8787
 ```
 
-That is the whole setup. On every run the script installs dependencies when `package-lock.json` changed, checks Docker (starting Docker Desktop if it is stopped), logs you in to Cloudflare if needed (`wrangler login` opens your browser; Workers AI runs and bills on your account), and fetches the Clerk **development** keys into the gitignored `.dev.vars` if they are missing (`clerk env pull`, after `clerk auth login` in your browser if needed). It refuses production Clerk keys.
+That is the whole setup. On every run the script installs dependencies when `package-lock.json` changed, checks Docker (starting Docker Desktop if it is stopped), logs you in to Cloudflare if needed (`wrangler login` opens your browser; Workers AI runs and bills on your account), and fetches the Clerk **development** keys into the gitignored `.dev.vars` if they are missing (`clerk env pull`, after `clerk auth login` in your browser if needed). It refuses production Clerk keys. It also makes sure the Clerk development instance signs in to GitHub with its own OAuth app (Clerk's shared dev credentials never release a GitHub token): if not, it opens GitHub's prefilled *New OAuth App* page and saves the Client ID and secret you paste. Browser logins work from a remote dev machine too: paste the `http://localhost:…` address the browser lands on into the terminal.
 
 Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI auto-settlement needs a deployed environment) and own-machine enrollment. The first sandbox builds `container/Dockerfile`, which takes a few minutes.
 
