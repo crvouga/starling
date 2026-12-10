@@ -100,11 +100,16 @@ export function resolveWorkersAiModelSpec(modelId?: string | null): WorkersAiMod
 
 /**
  * Hard server-side execution and inference bounds enforced outside the agent loop.
+ *
+ * Every step re-sends the whole (compacted, <= ~24k-token) context plus the tool schemas, so a run's
+ * token use grows roughly with steps x context. The token budget therefore counts *billable* tokens
+ * (uncached input + output; prefix-cache hits are ~50x cheaper) and is sized so the step cap, not the
+ * token cap, is what normally ends a long run. The monthly USD budget remains the real spend guard.
  */
 export const WORKERS_AI_RUN_LIMITS = {
-  maxStepsPerRun: 12,
+  maxStepsPerRun: 40,
   maxOutputTokensPerStep: 4_096,
-  maxTotalTokensPerRun: 64_000,
+  maxTotalTokensPerRun: 1_000_000,
   compactionTriggerTokens: 24_000,
   compactionKeepRecentMessages: 8,
   maxToolOutputChars: 8_000,

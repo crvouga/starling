@@ -542,7 +542,9 @@ export async function runWorkersAiAgentTurn(params: {
       };
     }
 
-    const quota = await params.checkQuota(step, totalInputTokens + totalOutputTokens);
+    // Budget billable tokens: re-reading a cached prompt prefix every step costs ~2% of fresh input.
+    const billableTokens = Math.max(0, totalInputTokens - totalCachedInputTokens) + totalOutputTokens;
+    const quota = await params.checkQuota(step, billableTokens);
     if (!quota.allowed) {
       return {
         status: "quota_exceeded",

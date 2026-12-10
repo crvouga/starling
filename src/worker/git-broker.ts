@@ -64,6 +64,8 @@ export async function cloneIntoSandbox(
   const tarball = await gh.downloadTarball(params.owner, params.repo, head.sha);
 
   const archive = `${STATE_DIR}/clone-${head.sha.slice(0, 12)}.tgz`;
+  // A fresh sandbox (or a restored checkpoint) may not have the staging directory yet.
+  await run(port, ["mkdir", "-p", STATE_DIR]);
   await port.writeFile(archive, tarball);
   await run(port, ["mkdir", "-p", dir]);
   await run(port, ["tar", "-xzf", archive, "--strip-components=1", "-C", dir]);
