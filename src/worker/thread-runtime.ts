@@ -203,6 +203,13 @@ export class ThreadRuntime {
           await this.#flushOutbox();
           return { deduplicated: false, patch: out.patch, result: { cancelled: out.cancelledRunIds } };
         }
+        case "cancelQueuedCommand": {
+          const input = MUTATION_REGISTRY.cancelQueuedCommand.inputSchema.parse(params.input);
+          this.#assertThread(meta, input.threadId);
+          const out = this.#store.cancelQueued(params.mutationId, input.queuedId);
+          await this.#flushOutbox();
+          return { deduplicated: false, patch: out.patch, result: { cancelled: out.cancelled } };
+        }
         case "resolveApproval": {
           const input = MUTATION_REGISTRY.resolveApproval.inputSchema.parse(params.input);
           this.#assertThread(meta, input.threadId);
@@ -507,6 +514,8 @@ export class ThreadRuntime {
     if (denied) return this.#finish(run.runId, { status: "failed", errorCode: denied.code, errorMessage: denied.message });
 
     const usage = { input: 0, cached: 0, output: 0 };
+    // Per serving model: a run that falls back to another model is billed at that model's price.
+    const usageByModel = new Map<string, { inputTokens: number; cachedInputTokens: number; outputTokens: number }>();
     const assistantMessageId = `assistant_${run.runId}_main`;
     const createdAtMs = this.#clock.now();
     let accumulated = "";
@@ -578,6 +587,17 @@ export class ThreadRuntime {
         },
         onStepEvent: (ev) => {
           if (ev.kind === "compacted") return;
+          if (ev.kind === "retrying") {
+            this.#store.upsertTimelineItem({
+              id: `ai_${run.runId}_${ev.callId ?? "retry"}`,
+              runId: run.runId,
+              kind: "recovery",
+              title: "Workers AI busy",
+              status: ev.ok === undefined ? "running" : ev.ok ? "completed" : "failed",
+              summary: ev.summary,
+            });
+            return;
+          }
           this.#store.upsertTimelineItem({
             id: `tool_${run.runId}_${ev.callId ?? this.#clock.now()}`,
             runId: run.runId,
@@ -588,10 +608,15 @@ export class ThreadRuntime {
             output: ev.kind === "tool_end" ? ev.output : undefined,
           });
         },
-        onUsageStep: (u) => {
+        onUsageStep: (u, servedBy) => {
           usage.input += u.inputTokens;
           usage.cached += u.cachedInputTokens;
           usage.output += u.outputTokens;
+          const m = usageByModel.get(servedBy) ?? { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+          m.inputTokens += u.inputTokens;
+          m.cachedInputTokens += u.cachedInputTokens;
+          m.outputTokens += u.outputTokens;
+          usageByModel.set(servedBy, m);
         },
       });
     } catch (err) {
@@ -619,6 +644,10 @@ export class ThreadRuntime {
       threadId: meta.threadId,
       runId: run.runId,
       model,
+      usageByModel:
+        usageByModel.size > 1 || (usageByModel.size === 1 && !usageByModel.has(model))
+          ? [...usageByModel].map(([m, u]) => ({ model: m, ...u }))
+          : undefined,
       stepsExecuted: result.stepsExecuted,
       inputTokens: usage.input,
       cachedInputTokens: usage.cached,

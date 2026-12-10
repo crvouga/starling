@@ -738,6 +738,25 @@ describe("LocalReplicaEngine: per-source revisions and isolation", () => {
     expect(engine.getStreamOverlaysForThread("thr_a")).toHaveLength(0);
   });
 
+  it("drops a run's streaming reply when the run ends without finalizing it (interrupted or failed)", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    server.say("thr_a", "go");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    const threadSnap = server.thread("thr_a").getSnapshot();
+    engine.applySnapshot(threadSnap);
+    const runId = String((threadSnap.tables.runs ?? []).at(-1)!.id);
+
+    engine.applyStreamOverlay({ threadId: "thr_a", messageId: `assistant_${runId}_main`, runId, text: "I'll pull", streaming: true, createdAtMs: 5 });
+    expect(engine.getStreamOverlaysForThread("thr_a")).toHaveLength(1);
+    const { patch } = server.thread("thr_a").finishRun({ runId, status: "failed", errorCode: "RUN_INTERRUPTED", errorMessage: "restart" });
+    expect(engine.applyPatch(patch!).touchedTables).toContain("messages");
+    expect(engine.getStreamOverlaysForThread("thr_a")).toHaveLength(0);
+  });
+
   it("persists per-source revisions and the pending queue across crash/reopen on file-backed SQLite", () => {
     const dir = mkdtempSync(join(tmpdir(), "starling-sync-crash-"));
     tempDirs.push(dir);

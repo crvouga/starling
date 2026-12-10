@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { getAction } from "./catalog.ts";
+import { primaryShortcut } from "./catalog.ts";
 import { useKeyboard } from "./keyboard-context.ts";
 import { Keycaps } from "./Keycaps.tsx";
 import { shortcutKeycaps } from "./keymap.ts";
@@ -95,7 +95,7 @@ function collectHints(platform: "mac" | "other"): Hint[] {
     let caps: string[] | null = null;
     const actionId = el.dataset.shortcut;
     if (actionId) {
-      const shortcut = getAction(actionId)?.shortcuts[0];
+      const shortcut = primaryShortcut(actionId);
       if (shortcut) caps = shortcutKeycaps(shortcut, platform);
     } else if (el.dataset.shortcutText) {
       caps = el.dataset.shortcutText.split(" ");

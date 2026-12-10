@@ -35,22 +35,11 @@ export const WORKERS_AI_DEFAULT_MODEL_SPEC: WorkersAiModelSpec = {
 
 /**
  * Documented comparison of Workers AI coding candidates verified in `@cloudflare/workers-types`.
- * Starling uses a single default model (no multi-model router or fallback chains).
+ * Starling picks one model per thread; FALLBACK models below are only used when that model is out of
+ * capacity (see `workersAiModelChain`).
  */
 export const WORKERS_AI_EVALUATED_CANDIDATES: readonly WorkersAiModelSpec[] = [
   WORKERS_AI_DEFAULT_MODEL_SPEC,
-  {
-    id: "@cf/zai-org/glm-5.3-flash",
-    displayName: "GLM-5.3 Flash",
-    contextWindowTokens: 1_000_000,
-    inputUsdPerMillion: 1.4,
-    cachedInputUsdPerMillion: 0.14,
-    outputUsdPerMillion: 4.4,
-    supportsToolCalling: true,
-    supportsPrefixCaching: true,
-    supportsStructuredOutputs: true,
-    notes: "Strong agentic coding and tool calling, ~4x higher token cost than DeepSeek V4.1 Flash.",
-  },
   {
     id: "@cf/moonshotai/kimi-k2.7-code",
     displayName: "Kimi K2.7 Code",
@@ -88,6 +77,38 @@ export const WORKERS_AI_EVALUATED_CANDIDATES: readonly WorkersAiModelSpec[] = [
     notes: "Ultra-low cost MoE model, smaller context window for complex multi-file coding.",
   },
 ];
+
+/**
+ * Models a run switches to, in order, when its model keeps failing with a capacity error
+ * ("3040: Capacity temporarily exceeded"). All support tool calling and streaming, hold a compacted
+ * conversation (compaction starts at 24K tokens), and cost no more per token than the default model,
+ * so falling back never makes a run pricier than its budget reservation.
+ */
+export const WORKERS_AI_FALLBACK_MODELS: readonly string[] = [
+  "@cf/openai/gpt-oss-120b",
+  "@cf/qwen/qwen3-30b-a3b-fp8",
+];
+
+/**
+ * Models Cloudflare has retired (calls fail with "5028: … was deprecated"), mapped to what threads
+ * that picked them run on now. Threads keep the id they chose; runs use the replacement.
+ */
+export const RETIRED_WORKERS_AI_MODELS: Readonly<Record<string, string>> = {
+  "@cf/zai-org/glm-5.3-flash": DEFAULT_WORKERS_AI_MODEL,
+};
+
+/** The model a run should call for `model`: its replacement when Cloudflare has retired it. */
+export function currentWorkersAiModel(model: string): string {
+  return RETIRED_WORKERS_AI_MODELS[model] ?? model;
+}
+
+/**
+ * The model to use first, then the fallbacks (without repeats). A thread on a non-default model also
+ * falls back to the default model before the cheaper fallbacks.
+ */
+export function workersAiModelChain(model: string): readonly string[] {
+  return [...new Set([currentWorkersAiModel(model), DEFAULT_WORKERS_AI_MODEL, ...WORKERS_AI_FALLBACK_MODELS])];
+}
 
 /** Resolves published pricing and context capabilities for a Workers AI model id, defaulting to the primary spec. */
 export function resolveWorkersAiModelSpec(modelId?: string | null): WorkersAiModelSpec {

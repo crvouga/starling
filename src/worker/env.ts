@@ -20,6 +20,8 @@ export interface StarlingWorkerEnv {
   /** Comma-separated extra trusted browser origins (e.g. the workers.dev URL). */
   ADDITIONAL_APP_ORIGINS?: string;
   PREVIEW_DOMAIN: string;
+  /** Full preview origin when it is not `https://<PREVIEW_DOMAIN>` (local dev: `http://preview.localhost:8787`). */
+  PREVIEW_ORIGIN?: string;
 
   CLERK_APPLICATION_ID?: string;
   CLERK_PUBLISHABLE_KEY?: string;
@@ -52,11 +54,14 @@ export interface StarlingWorkerEnv {
   CLOUDFLARED_IMAGE_REF?: string;
 }
 
+/** `http://` is only accepted for loopback (local `wrangler dev`); everything else must be `https://`. */
+const LOOPBACK_HTTP_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
+
 export function parseOriginList(raw: string | undefined): string[] {
   return (raw ?? "")
     .split(",")
     .map((o) => o.trim())
-    .filter((o) => o.startsWith("https://"));
+    .filter((o) => o.startsWith("https://") || LOOPBACK_HTTP_ORIGIN.test(o));
 }
 
 export function clerkConfigFromEnv(env: StarlingWorkerEnv): ClerkAuthConfig {

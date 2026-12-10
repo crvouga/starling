@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "@heroui/styles";
+@import "@heroui-pro/react/css";
 
 @layer base {
   :root,
@@ -153,4 +154,87 @@
 
 .safe-bottom {
   padding-bottom: env(safe-area-inset-bottom);
+}
+
+/*
+ * Checkboxes: HeroUI stacks the control above its label (flex-col). Keep the box and label on one line,
+ * centered — unless the checkbox carries field-level help text, which relies on the stacked layout.
+ */
+.checkbox:not(:has(> [data-slot="description"], > [data-slot="field-error"])) {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.625rem;
+}
+
+/* Accordion: animate height (grid 0fr → 1fr) and fade. Closed content is also `inert`. */
+.collapse-grid {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition:
+    grid-template-rows 260ms cubic-bezier(0.25, 1, 0.5, 1),
+    opacity 200ms ease-out;
+}
+
+.collapse-grid[data-open="false"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 260ms cubic-bezier(0.25, 1, 0.5, 1),
+    opacity 160ms ease-in;
+}
+
+.collapse-grid__inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Hide closed content once the close animation ends, so it leaves the a11y tree and hit-testing. */
+.collapse-grid[data-open="false"] > .collapse-grid__inner {
+  visibility: hidden;
+  transition: visibility 0s linear 260ms;
+}
+
+/* Section counts give a small nudge when a thread or resource moves in or out. */
+@keyframes count-bump {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.count-bump {
+  animation: count-bump 320ms ease-out;
+}
+
+/* A row's status line changed in place (e.g. "Running tool" → "Ready"): a soft fade, no movement. */
+@keyframes swap-in {
+  from {
+    opacity: 0.25;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.swap-in {
+  animation: swap-in 240ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapse-grid,
+  .collapse-grid[data-open="false"],
+  .collapse-grid[data-open="false"] > .collapse-grid__inner {
+    transition: none;
+  }
+
+  .count-bump,
+  .swap-in {
+    animation: none;
+  }
 }

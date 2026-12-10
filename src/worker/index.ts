@@ -42,7 +42,7 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
   return {
     appOrigin,
     additionalOrigins,
-    previewOrigin: `https://${previewDomain}`,
+    previewOrigin: env.PREVIEW_ORIGIN || `https://${previewDomain}`,
     workersAiModel: env.WORKERS_AI_MODEL || DEFAULT_WORKERS_AI_MODEL,
     machinesMissingSettings: missingMachineSettings(env),
     previewSigningSecret,

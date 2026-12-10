@@ -122,6 +122,43 @@ export function shortcutMatches(shortcut: string, event: KeyEventLike, platform:
 }
 
 // ---------------------------------------------------------------------------
+// Keys a web page never receives
+// ---------------------------------------------------------------------------
+
+/**
+ * Shortcuts that browsers handle before the page ever sees them (new window / tab, close tab, reopen tab,
+ * switch tab, quit), in Chrome, Edge, Firefox and Safari. VS Code for the Web has the same limits.
+ * Starling binds IDE-conventional keys even where they shadow a browser feature, but an action bound
+ * to one of these also needs an alternate that works in a tab (see `primaryShortcut` in catalog.ts).
+ * `mod` is ⌘ on macOS, Ctrl elsewhere.
+ */
+export const BROWSER_UNREACHABLE_SHORTCUTS: readonly string[] = [
+  "mod+n",
+  "mod+shift+n",
+  "mod+t",
+  "mod+shift+t",
+  "mod+w",
+  "mod+shift+w",
+  "mod+q",
+  "ctrl+tab",
+  "ctrl+shift+tab",
+  "mod+pageup",
+  "mod+pagedown",
+];
+
+const UNREACHABLE_CHORDS: readonly ParsedChord[] = BROWSER_UNREACHABLE_SHORTCUTS.map(parseChord);
+
+/** True when `shortcut` (a single chord) is one a page in a browser tab can never receive. */
+export function isBrowserUnreachable(shortcut: string): boolean {
+  const chords = parseShortcut(shortcut);
+  if (chords.length !== 1) return false;
+  const chord = chords[0]!;
+  return UNREACHABLE_CHORDS.some(
+    (u) => u.key === chord.key && u.mod === chord.mod && u.alt === chord.alt && u.ctrl === chord.ctrl && u.shift === chord.shift,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Sequence ("g t") matching
 // ---------------------------------------------------------------------------
 

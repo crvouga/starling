@@ -8,7 +8,7 @@ import {
   type IdGenerator,
   type ReasoningEffort,
 } from "../domain/types.ts";
-import { interpretUserMessage, MUTATION_REGISTRY } from "../sync/mutations.ts";
+import { findQueuedMessageId, interpretUserMessage, MUTATION_REGISTRY } from "../sync/mutations.ts";
 import {
   REPLICATED_TABLE_SCHEMAS,
   sanitizeRowForReplication,
@@ -515,6 +515,33 @@ export class ThreadStore {
     return { patch, cancelledRunIds: active };
   }
 
+  /**
+   * Drops one queued follow-up and its transcript message, so the agent never sees it.
+   * A no-op (still acked) if the runner already promoted it.
+   */
+  cancelQueued(mutationId: string, queuedId: string): { patch: SyncPatch | null; cancelled: boolean } {
+    const meta = this.getMeta();
+    const queued = this.#sql
+      .exec<{ text: string; created_at_ms: number }>(
+        "SELECT text, created_at_ms FROM queued_commands WHERE id = ?",
+        queuedId,
+      )
+      .toArray()[0];
+    const exists = queued !== undefined;
+    const { patch } = this.#commit(mutationId, () => {
+      if (!queued || !meta) return;
+      const messageId = findQueuedMessageId(this.#sql, meta.threadId, queued);
+      if (messageId) {
+        this.#sql.exec("DELETE FROM messages WHERE id = ?", messageId);
+        this.#touch("messages", messageId);
+      }
+      this.#sql.exec("DELETE FROM queued_commands WHERE id = ?", queuedId);
+      this.#touch("queued_commands", queuedId);
+    });
+    if (exists) this.enqueueOp(this.buildStateReport());
+    return { patch, cancelled: exists };
+  }
+
   resolveApproval(
     mutationId: string,
     params: { approvalId: string; decision: "approved" | "denied" },
@@ -636,6 +663,23 @@ export class ThreadStore {
         params.runId,
       );
       this.#touch("runs", params.runId);
+      // Steps still marked in progress can't finish once their run is over (interrupted by a
+      // restart, failed or stopped): close them so they stop spinning and keep their duration.
+      const unfinished = this.#sql
+        .exec<{ id: string }>(
+          "SELECT id FROM timeline_items WHERE run_id = ? AND status IN ('running', 'waiting_approval')",
+          params.runId,
+        )
+        .toArray();
+      for (const { id } of unfinished) {
+        this.#sql.exec(
+          "UPDATE timeline_items SET status = 'failed', summary = ?, updated_at_ms = ? WHERE id = ?",
+          params.status === "cancelled" ? "Stopped" : params.errorCode === "RUN_INTERRUPTED" ? "Interrupted" : "Didn't finish",
+          nowMs,
+          id,
+        );
+        this.#touch("timeline_items", id);
+      }
       if (params.status !== "cancelled" && params.promoteNext !== false) {
         const q = this.#sql
           .exec<{ id: string; text: string; effort: ReasoningEffort }>(
@@ -677,6 +721,26 @@ export class ThreadStore {
       });
       if (out.next) next = out.next;
     });
+    // Steps left "running" by runs that already ended (before steps were closed with their run).
+    const stale = this.#sql
+      .exec<{ id: string }>(
+        `SELECT t.id FROM timeline_items t LEFT JOIN runs r ON r.id = t.run_id
+         WHERE t.status IN ('running', 'waiting_approval') AND (r.id IS NULL OR r.status NOT IN ${RUN_ACTIVE_SQL})`,
+      )
+      .toArray();
+    if (stale.length > 0) {
+      const nowMs = this.#clock.now();
+      this.#commit(undefined, () => {
+        for (const { id } of stale) {
+          this.#sql.exec(
+            "UPDATE timeline_items SET status = 'failed', summary = 'Interrupted', updated_at_ms = ? WHERE id = ?",
+            nowMs,
+            id,
+          );
+          this.#touch("timeline_items", id);
+        }
+      });
+    }
     return { failed: orphans, next };
   }
 

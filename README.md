@@ -9,50 +9,54 @@ Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **
 ## 3-Step Onboarding
 
 1. **Sign in with GitHub** — Single sign-in via Clerk (`app_3NDv5ePG46m06SIFWzAEdUqx9oY`) authenticates your session and authorizes GitHub access (`repo`, `workflow`, `read:org`, `read:user`, `user:email`). Zero API keys to paste.
-2. **Create a thread** — Click **+** (or press `⌘⇧N`) and optionally attach stateful resources inline (`@repo:owner/name`, `@pr:owner/name#12`, `@issue:owner/name#7`, `@file:src/app.ts`, `@emulator:postgres`, `@url:https://...`).
-3. **Send a message** — Built-in **Cloudflare Workers AI** (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`) begins working immediately with live streaming, deterministic thread status tracking, and resources that open directly in browser tabs.
+2. **Create a thread** — Click **+** (or press `⌘N`; `⌘⇧O` in a browser tab) and optionally attach stateful resources inline (`@repo:owner/name`, `@pr:owner/name#12`, `@issue:owner/name#7`, `@file:src/app.ts`, `@emulator:postgres`, `@url:https://...`).
+3. **Send a message** — Built-in **Cloudflare Workers AI** (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`) begins working immediately with live streaming, deterministic thread status tracking, and resources that open in a viewer beside the conversation (⌘-click for a browser tab).
 
 ---
 
 ## Quickstart (Localhost)
 
-Requires **Node.js `>= 22.12`** (verified on Node 24 and 26).
+Requires **Node.js `>= 22.12`** (verified on Node 24 and 26) and **Docker**.
+
+`npm run Localhost` runs the **production Worker against real development resources**: workerd via `wrangler dev` (User/Thread Durable Objects, sync, the agent loop), **Clerk** sign-in with GitHub (development instance), the real **GitHub API** with your token, **Cloudflare Workers AI** on your account, and sandboxes as **Cloudflare Containers in local Docker**. State persists in `.wrangler/real-dev/state` (`--fresh` wipes it).
 
 ```bash
-npm install
-npm run Localhost
+npm run Localhost                      # http://localhost:8787
 ```
 
-Open `http://127.0.0.1:8787` and sign in via **Localhost Dev Mode** (or pull Clerk development keys locally with `npx -y clerk@latest link --app app_3NDv5ePG46m06SIFWzAEdUqx9oY && npx -y clerk@latest env pull`).
+That is the whole setup. On every run the script installs dependencies when `package-lock.json` changed, checks Docker (starting Docker Desktop if it is stopped), logs you in to Cloudflare if needed (`wrangler login` opens your browser; Workers AI runs and bills on your account), and fetches the Clerk **development** keys into the gitignored `.dev.vars` if they are missing (`clerk env pull`, after `clerk auth login` in your browser if needed). It refuses production Clerk keys. It also makes sure the Clerk development instance signs in to GitHub with its own OAuth app (Clerk's shared dev credentials never release a GitHub token): if not, it opens GitHub's prefilled *New OAuth App* page and saves the Client ID and secret you paste. Browser logins work from a remote dev machine too: paste the `http://localhost:…` address the browser lands on into the terminal.
 
-- **HeroUI Pro (optional)**: `@heroui-pro/react` is an optional dependency. If you hold a license, authenticate via `npx heroui-pro login` (or `HEROUI_AUTH_TOKEN`) before `npm install`; otherwise [`vite.config.ts`](vite.config.ts) automatically uses the MIT-licensed HeroUI v3 OSS kit ([`src/web/ui/oss-kit.tsx`](src/web/ui/oss-kit.tsx)).
-- **Local server**: `npm run Localhost` runs the production `UserRuntime`/`ThreadRuntime` in-process (`src/local/`) with a scripted AI and temp-directory sandboxes; it is a simulation of Cloudflare, not Cloudflare. The simulated agent understands `/exec <cmd>`, `/pr owner/repo#N`, `/delegate <task>` (spawns a sub-agent), `/ui` (renders an A2UI surface) and `/fail` (a failed run, shown inline).
+Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI auto-settlement needs a deployed environment) and own-machine enrollment. The first sandbox builds `container/Dockerfile`, which takes a few minutes.
+
+`npm run Localhost:sim` is the in-process **simulation** used by the e2e tests: production `UserRuntime`/`ThreadRuntime` over `node:sqlite` with a scripted AI, temp-directory sandboxes, a fake GitHub and Localhost Dev Mode sign-in. It needs no accounts. The simulated agent understands `/exec <cmd>`, `/pr owner/repo#N`, `/delegate <task>` (spawns a sub-agent), `/ui` (renders an A2UI surface) and `/fail` (a failed run, shown inline).
+
+- **HeroUI Pro (required)**: the chat is built on `@heroui-pro/react`'s AI components (`ChatConversation`, `ChatMessage`, `PromptInput`, `ChatTool`, `Markdown` …). Installing it needs the license token: keep it in `~/.config/starling/heroui-auth-token` (mode 600; `npm run Localhost` reads it for `npm ci`) or export `HEROUI_AUTH_TOKEN` before `npm ci`. CI reads the `HEROUI_AUTH_TOKEN` Actions secret. Without it the build stops with instructions ([`vite.config.ts`](vite.config.ts)).
 - **Built-in AI**: Starling runs exclusively on Cloudflare Workers AI—no third-party AI SDKs or user-supplied API keys are required.
 
 ---
 
 ## Keyboard-First IDE
 
-Every workspace action is reachable without a mouse, and every shortcut is discoverable on screen:
+Every workspace action is reachable without a mouse, with the shortcuts you already know from desktop IDEs (VS Code, Cursor, Zed; Slack for switching conversations). They take precedence over the browser's use of the same keys. A few keys never reach a web page in a browser tab (`⌘N`, `⌘T`, `⌘W`, `Ctrl+Tab`; VS Code for the Web has the same limits). Actions on those keys also get an alternate, and that's what hints and menus show in a tab. Single keys and `G` sequences are extra aliases that only fire when you are not typing.
 
-- **Hold `⌘` (macOS) / `Ctrl` (Windows, Linux) or `Alt` for ~⅓ s** — shortcut badges appear on top of every control; release (or press any key) to hide them. Run *Always show shortcut hints* from `⌘K` to pin them on permanently.
-- **`?` or `⌘/`** — full cheat sheet, generated from the same catalog ([`src/web/keyboard/catalog.ts`](src/web/keyboard/catalog.ts)) that drives the key dispatcher, so it cannot drift.
-- **Right-click / `M` / Menu key / `Shift+F10`** — context menus on threads, resources, sections, messages and the conversation background; menus support arrow keys, `→`/`←` for submenus, single-key hotkeys, and `Esc`.
+- **Hold `⌘` (macOS) / `Ctrl` (Windows, Linux) or `Alt` for ~⅓ s**: shortcut badges appear on top of every control. Release (or press any key) to hide them. Run *Always show shortcut hints* from `⌘K` to pin them on permanently.
+- **`⌘/` or `?`**: full cheat sheet, generated from the same catalog ([`src/web/keyboard/catalog.ts`](src/web/keyboard/catalog.ts)) that drives the key dispatcher, so it cannot drift.
+- **Right-click / `M` / Menu key / `Shift+F10`**: context menus on threads, resources, sections, messages and the conversation background. Menus support arrow keys, `→`/`←` for submenus, single-key hotkeys, and `Esc`.
 
 | Keys | Action |
 | --- | --- |
-| `⌘K` · `⌘P` / `/` | Command palette · go to thread |
-| `⌥1` / `⌥2` / `⌥3` (or `G T` / `G C` / `G R`) | Focus Threads / composer / Resources |
-| `⌥↑` `⌥↓` (or `[` `]`) | Previous / next thread, from anywhere (even while typing) |
-| `G A` | Next thread needing Attention |
-| `⌘⇧N` / `C` | New thread |
-| `⌘⇧E` / `E` | Settle or reopen · `⌘⇧H` / `S` snooze or wake |
-| `⌘⇧X` · `⌥Y` / `⌥N` | Stop run · approve / deny the pending request |
-| `⌘B` · `⌘.` · `⌘\` | Toggle Threads · Resources · Zen mode (hide both) |
+| `⌘K` / `⌘⇧P` / `F1` · `⌘P` | Command palette · quick open a thread |
+| `⌘⇧E` / `⌘L` / `⌘⇧R` | Focus Threads / composer / Resources |
+| `⌥↑` `⌥↓` (or `[` `]`) · `⌥⇧↓` | Previous / next thread · next thread needing Attention |
+| `⌘N` (`⌘⇧O` in a browser tab) | New thread |
+| `⌘⇧D` · `⌘⇧H` | Settle or reopen · snooze or wake |
+| `⌘.` · `⌘⇧↵` / `⌘⇧⌫` | Stop run · approve / deny the pending request |
+| `⌘B` · `⌘⌥B` · `⌘\` | Toggle Threads · Resources · Zen mode (hide both) |
+| `⌘,` · `⌘⇧U` · `⌘⇧L` | Settings · Usage · light/dark theme |
 | `Enter` / `⌘Enter` / `Esc` (composer) | Send or queue · steer · leave composer for the conversation |
-| `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists |
+| `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists (`Enter` opens a resource in the viewer, `⌘Enter` in a new tab) |
 
-On macOS `mod` is `⌘` and `alt` is `⌥`; elsewhere they are `Ctrl` and `Alt`. Bare-key shortcuts (`C`, `E`, `G T`, `[`, …) only fire when you are not typing in a text field and no dialog or menu is open. Only one row per list is in the Tab order, so `Tab` hops between panes instead of walking every thread.
+On macOS `⌘` and `⌥` are shown; elsewhere they are `Ctrl` and `Alt`. Single-key aliases (`C` new, `E` settle, `S` snooze, `T` quick open, `G T` / `G R` focus, `[` `]`, `?`) only fire when you are not typing in a text field and no dialog or menu is open. Only one row per list is in the Tab order, so `Tab` hops between panes instead of walking every thread.
 
 ---
 
@@ -63,7 +67,7 @@ On macOS `mod` is `⌘` and `alt` is `⌥`; elsewhere they are `Ctrl` and `Alt`.
 - **Logical sandboxes, two compute backends** (`src/compute/`): a sandbox exists only when a thread first needs execution and is independent of where it runs: managed Cloudflare Sandboxes or the user's own OpenSandbox machine (Settings -> Compute -> Connect Machine, one `curl | docker compose` command, no daemon). The `User` Durable Object schedules and fences leases; portable R2 checkpoints move work between any two backends.
 - **Zero idle compute**: no polling or heartbeats; alarms only for concrete deadlines; sandboxes checkpoint and release when idle; spend limits are enforced by the `User` Durable Object before inference or placement.
 - **Workers AI only** (`src/integrations/workers-ai/agent.ts`): default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`, hard step/token/budget caps.
-- **Zero-viewer browser-tab model**: resources open in separate tabs (GitHub, isolated `<sandboxId>-<port>.preview.starling.codes` previews, Mockingbird dashboards, CSP-hardened `/resources/...`).
+- **URL resources, one viewer**: every resource is a URL (isolated `<sandboxId>-<port>.preview.starling.codes` previews, Mockingbird dashboards, CSP-hardened `/resources/...`, GitHub). Clicking opens it in a sandboxed viewer pane beside the conversation; ⌘/Ctrl-click opens a browser tab. Sites that refuse framing (e.g. github.com) open in a tab.
 - **Credential isolation**: GitHub tokens are fetched from Clerk server-side only; Git is brokered by the Worker, so neither sandboxes nor user machines ever hold GitHub, Cloudflare or R2 credentials.
 
 Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), including the explicit decisions and limitations.

@@ -93,7 +93,7 @@ export function KeyboardProvider(props: { readonly children: ReactNode }) {
         }
         return;
       }
-      // Shift alone does not cancel; any real key (⌘K, ⌥1, Esc …) means the user acted.
+      // Shift alone does not cancel; any real key (⌘K, Esc …) means the user acted.
       if (e.key !== "Shift") hide();
     };
     const onKeyUp = (e: KeyboardEvent) => {

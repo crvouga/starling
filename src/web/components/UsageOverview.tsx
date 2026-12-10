@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Button, Chip, Drawer, Input, Separator } from "@heroui/react";
+import { Button, Chip, Input, Separator } from "@heroui/react";
 import {
   Activity,
-  ChevronRight,
   Cpu,
   Database,
   Gauge,
@@ -35,7 +34,6 @@ import {
 import { useQuery } from "../../sync/react.tsx";
 import type { UserUsageReport } from "../../worker/user-store.ts";
 import { api } from "../api.ts";
-import { IconButton } from "../ui/icons.tsx";
 
 const NO_PARAMS: Record<string, never> = {};
 const NO_SANDBOXES: SandboxUsageView[] = [];
@@ -642,48 +640,5 @@ function UsageRow(props: {
         {props.value}
       </span>
     </div>
-  );
-}
-
-interface UsageDrawerProps {
-  readonly isOpen: boolean;
-  readonly onOpenChange: (open: boolean) => void;
-  readonly profile: UserProfile;
-  readonly onUpdatePreferences: (patch: Partial<UserPreferences>) => Promise<void>;
-  readonly onSelectThread: (threadId: string) => void;
-}
-
-export function UsageDrawer(props: UsageDrawerProps) {
-  return (
-    <Drawer isOpen={props.isOpen} onOpenChange={props.onOpenChange}>
-      <Drawer.Backdrop>
-        <Drawer.Content placement="right">
-          <Drawer.Dialog
-            aria-label="Usage and limits"
-            className="safe-top flex h-full w-full max-w-md flex-col rounded-none p-0"
-          >
-            <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/60 pr-2 pl-4 md:h-12">
-              <Drawer.Heading className="text-lg font-semibold tracking-tight md:text-[0.9375rem]">
-                Usage &amp; Limits
-              </Drawer.Heading>
-              <IconButton
-                label="Close usage and limits"
-                icon={ChevronRight}
-                onPress={() => props.onOpenChange(false)}
-              />
-            </div>
-
-            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
-              <UsageOverview
-                isActive={props.isOpen}
-                profile={props.profile}
-                onUpdatePreferences={props.onUpdatePreferences}
-                onSelectThread={props.onSelectThread}
-              />
-            </div>
-          </Drawer.Dialog>
-        </Drawer.Content>
-      </Drawer.Backdrop>
-    </Drawer>
   );
 }

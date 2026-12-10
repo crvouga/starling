@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AuthenticateWithRedirectCallback,
   ClerkProvider,
@@ -13,7 +13,12 @@ import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
 import { Bird, CircleAlert, Gauge, GitBranch, Moon, Settings, Sun, UserRound } from "lucide-react";
 import { formatUsd } from "../domain/cost.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../domain/lifecycle.ts";
-import type { ResourceRole } from "../domain/resources.ts";
+import {
+  isKnownUnframeableUrl,
+  resolveResourceDestinationUrl,
+  type ResourceAssociation,
+  type ResourceRole,
+} from "../domain/resources.ts";
 import { DEFAULT_USER_PREFERENCES } from "../domain/types.ts";
 import type { ThemeMode, UserPreferences } from "../domain/types.ts";
 import type { ThreadSummary } from "../domain/thread.ts";
@@ -21,6 +26,7 @@ import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import {
   createThreadMutation,
   interruptRunMutation,
+  cancelQueuedCommandMutation,
   reactivateThreadMutation,
   removeResourceMutation,
   resolveApprovalMutation,
@@ -44,10 +50,9 @@ import { api, setAuthTokenProvider, type MeResponse } from "./api.ts";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { MenuProvider, type MenuEntry } from "./components/ContextMenu.tsx";
 import { ResourcesPane } from "./components/ResourcesPane.tsx";
-import { SettingsModal } from "./components/SettingsModal.tsx";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal.tsx";
 import { ThreadPane } from "./components/ThreadPane.tsx";
 import { ThreadsPane } from "./components/ThreadsPane.tsx";
-import { UsageDrawer } from "./components/UsageDrawer.tsx";
 import { buildThreadMenu } from "./components/thread-menu.tsx";
 import {
   useActionHandlers,
@@ -55,6 +60,9 @@ import {
   useKeyboard,
   type ActionHandlers,
 } from "./keyboard/keyboard-context.ts";
+import { primaryShortcut } from "./keyboard/catalog.ts";
+import { ResourceViewer, type ResourceViewerState } from "./components/ResourceViewer.tsx";
+import { isSignedPreview, ResourceOpenerContext, type ResourceOpener } from "./resource-opener.ts";
 import { KeyboardProvider } from "./keyboard/KeyboardProvider.tsx";
 import { focusPaneItem } from "./keyboard/list-navigation.ts";
 import { IconButton } from "./ui/icons.tsx";
@@ -97,6 +105,12 @@ const RIGHT_MIN_WIDTH = 200;
 const RIGHT_MAX_WIDTH = 440;
 const RIGHT_STORAGE_KEY = "starling:right-sidebar-width";
 const RIGHT_OPEN_STORAGE_KEY = "starling:right-sidebar-open";
+
+/** The resource viewer starts as an even split with the thread; dragging gives it a fixed width. */
+const VIEWER_MIN_WIDTH = 320;
+/** The conversation never gets narrower than this while the viewer is open. */
+const THREAD_MIN_WIDTH = 360;
+const VIEWER_STORAGE_KEY = "starling:viewer-width";
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
@@ -175,7 +189,11 @@ interface ResizeHandleProps {
   readonly onReset: () => void;
 }
 
+/** Two presses this close together reset the width (see onPointerDown). */
+const DOUBLE_PRESS_MS = 400;
+
 function ResizeHandle(props: ResizeHandleProps) {
+  const lastPressRef = useRef(0);
   return (
     <div
       role="separator"
@@ -188,9 +206,17 @@ function ResizeHandle(props: ResizeHandleProps) {
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.preventDefault();
+        // A press starts a drag, which covers the page with an overlay, so the browser's dblclick
+        // never reaches the handle: detect the double press here instead.
+        const now = e.timeStamp;
+        if (now - lastPressRef.current < DOUBLE_PRESS_MS) {
+          lastPressRef.current = 0;
+          props.onReset();
+          return;
+        }
+        lastPressRef.current = now;
         props.onPointerStart(e.clientX);
       }}
-      onDoubleClick={props.onReset}
       onKeyDown={(e) => {
         const step = 16;
         if (e.key === "ArrowLeft") {
@@ -662,7 +688,14 @@ function WorkspaceShell(props: WorkspaceProps) {
   const [settleRequestSeq, setSettleRequestSeq] = useState(0);
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [usageOpen, setUsageOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
+  /** Why the last message was rejected (it is rolled back, so without this the send looks like a no-op). */
+  const [sendError, setSendError] = useState<string | null>(null);
+  /** Usage lives in Settings → Usage; every usage entry point is a quick link to that tab. */
+  const openSettings = useCallback((tab: SettingsTab) => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
   const [repos, setRepos] = useState<GitHubRepoSummary[]>([]);
   const [repoAuthError, setRepoAuthError] = useState<string | null>(props.githubAuthError ?? null);
   const [pendingSettleId, setPendingSettleId] = useState<string | null>(null);
@@ -684,21 +717,111 @@ function WorkspaceShell(props: WorkspaceProps) {
   );
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
   const [mobileResourcesOpen, setMobileResourcesOpen] = useState(false);
-  const [activeDrag, setActiveDrag] = useState<"left" | "right" | null>(null);
+  const [activeDrag, setActiveDrag] = useState<"left" | "right" | "viewer" | null>(null);
+  // null = split the space between the sidebars evenly with the thread.
+  const [viewerWidth, setViewerWidth] = useState<number | null>(() => {
+    try {
+      const parsed = Number(localStorage.getItem(VIEWER_STORAGE_KEY));
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
+  const workspaceRowRef = useRef<HTMLDivElement>(null);
+  const [workspaceRowWidth, setWorkspaceRowWidth] = useState(0);
+  useLayoutEffect(() => {
+    const row = workspaceRowRef.current;
+    if (!row) return;
+    setWorkspaceRowWidth(row.clientWidth);
+    const observer = new ResizeObserver(() => setWorkspaceRowWidth(row.clientWidth));
+    observer.observe(row);
+    return () => observer.disconnect();
+  });
   const dragOriginRef = useRef<{
-    side: "left" | "right";
+    side: "left" | "right" | "viewer";
     startX: number;
     startWidth: number;
   } | null>(null);
 
   // Active thread & usage summary read straight from local SQLite WASM (<1ms, zero network request!)
   const activeThread = useQuery(getThreadSnapshot, { threadId: selectedThreadId }, null);
+
+  // ---- Resource viewer: a resource's URL beside the conversation (one per thread) ----
+  const [viewers, setViewers] = useState<Record<string, ResourceViewerState>>({});
+  const viewerOpenSeq = useRef(0);
+  const activeViewer = selectedThreadId ? (viewers[selectedThreadId] ?? null) : null;
+  const closeViewer = useCallback((threadId: string) => {
+    setViewers((prev) => {
+      if (!(threadId in prev)) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
+  }, []);
+  const openResourceInNewTab = useCallback((resource: ResourceAssociation, threadId: string) => {
+    if (isSignedPreview(resource)) {
+      // Open synchronously so the browser attributes the tab to the user's gesture, then mint the URL.
+      const tab = window.open("about:blank", "_blank");
+      if (tab) tab.opener = null;
+      void api
+        .createThreadPreview(threadId, resource.metadata.port!)
+        .then(({ url }) => {
+          if (tab) tab.location.href = url;
+          else window.open(url, "_blank", "noopener,noreferrer");
+        })
+        .catch(() => tab?.close());
+      return;
+    }
+    window.open(resolveResourceDestinationUrl(resource, threadId), "_blank", "noopener,noreferrer");
+  }, []);
+  const resourceOpener = useMemo<ResourceOpener>(
+    () => ({
+      open(resource, threadId, options) {
+        const href = resolveResourceDestinationUrl(resource, threadId);
+        const absolute = new URL(href, window.location.href).toString();
+        if (options?.newTab || (!isSignedPreview(resource) && isKnownUnframeableUrl(absolute))) {
+          openResourceInNewTab(resource, threadId);
+          return;
+        }
+        const seq = ++viewerOpenSeq.current;
+        // On phones the viewer covers the screen; get the resources drawer out of its way.
+        setMobileResourcesOpen(false);
+        const update = (patch: Partial<ResourceViewerState>) =>
+          setViewers((prev) => {
+            const current = prev[threadId];
+            // A later open (or close) wins over this one's async result.
+            if (!current || seq !== viewerOpenSeq.current || current.resource.id !== resource.id) return prev;
+            return { ...prev, [threadId]: { ...current, ...patch } };
+          });
+        setViewers((prev) => ({ ...prev, [threadId]: { threadId, resource, src: null, status: "preparing" } }));
+        if (isSignedPreview(resource)) {
+          api
+            .createThreadPreview(threadId, resource.metadata.port!)
+            .then(({ url }) => update({ src: url, status: "loading" }))
+            .catch((err: unknown) =>
+              update({ status: "blocked", message: err instanceof Error ? err.message : String(err) }),
+            );
+        } else if (new URL(absolute).origin === window.location.origin) {
+          update({ src: href, status: "loading" });
+        } else {
+          api
+            .frameCheck(absolute)
+            .then((check) =>
+              update(check.embeddable ? { src: absolute, status: "loading" } : { status: "blocked", message: check.reason }),
+            )
+            .catch(() => update({ src: absolute, status: "loading" }));
+        }
+      },
+    }),
+    [openResourceInNewTab],
+  );
   const usageSummary = useQuery(getUsageSummary, NO_PARAMS, null);
 
   // ---- Optimistic Local-First SQLite Mutations ----
   const createThreadMut = useMutation(createThreadMutation);
   const sendMessageMut = useMutation(sendMessageMutation);
   const interruptMut = useMutation(interruptRunMutation);
+  const cancelQueuedMut = useMutation(cancelQueuedCommandMutation);
   const resolveApprovalMut = useMutation(resolveApprovalMutation);
   const snoozeMut = useMutation(snoozeThreadMutation);
   const unsnoozeMut = useMutation(unsnoozeThreadMutation);
@@ -797,6 +920,9 @@ function WorkspaceShell(props: WorkspaceProps) {
       const deltaX = e.clientX - origin.startX;
       if (origin.side === "left") {
         setLeftWidth(clamp(origin.startWidth + deltaX, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH));
+      } else if (origin.side === "viewer") {
+        // The handle sits on the viewer's left edge: dragging left widens it.
+        setViewerWidth(Math.max(VIEWER_MIN_WIDTH, Math.round(origin.startWidth - deltaX)));
       } else {
         setRightWidth(clamp(origin.startWidth - deltaX, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH));
       }
@@ -819,11 +945,28 @@ function WorkspaceShell(props: WorkspaceProps) {
     };
   }, [activeDrag]);
 
-  const startResize = (side: "left" | "right", clientX: number) => {
+  // Space between the open sidebars, shared by the thread and the viewer.
+  // Each resize handle is 6px wide with -2px margins on both sides, so it takes 2px of the row.
+  const centerWidth =
+    workspaceRowWidth -
+    (isDesktopSidebars && leftSidebarOpen ? leftWidth + 2 : 0) -
+    (isDesktopSidebars && rightSidebarOpen ? rightWidth + 2 : 0) -
+    (isDesktopSidebars && activeViewer ? 2 : 0);
+  const viewerMaxWidth = Math.max(VIEWER_MIN_WIDTH, centerWidth - THREAD_MIN_WIDTH);
+  const shownViewerWidth = clamp(viewerWidth ?? centerWidth / 2, VIEWER_MIN_WIDTH, viewerMaxWidth);
+
+  useEffect(() => {
+    try {
+      if (viewerWidth === null) localStorage.removeItem(VIEWER_STORAGE_KEY);
+      else localStorage.setItem(VIEWER_STORAGE_KEY, String(viewerWidth));
+    } catch {}
+  }, [viewerWidth]);
+
+  const startResize = (side: "left" | "right" | "viewer", clientX: number) => {
     dragOriginRef.current = {
       side,
       startX: clientX,
-      startWidth: side === "left" ? leftWidth : rightWidth,
+      startWidth: side === "left" ? leftWidth : side === "right" ? rightWidth : shownViewerWidth,
     };
     setActiveDrag(side);
   };
@@ -1035,21 +1178,21 @@ function WorkspaceShell(props: WorkspaceProps) {
       {
         id: "toggle-threads",
         label: "Toggle Threads sidebar",
-        shortcut: "mod+b",
+        shortcut: primaryShortcut("view.toggleThreads"),
         onSelect: handleToggleThreadsSidebar,
       },
       {
         id: "toggle-resources",
         label: "Toggle Resources pane",
-        shortcut: "mod+.",
+        shortcut: primaryShortcut("view.toggleResources"),
         onSelect: handleToggleResourcesSidebar,
       },
-      { id: "zen", label: "Toggle Zen mode", shortcut: "mod+\\", onSelect: toggleZenMode },
+      { id: "zen", label: "Toggle Zen mode", shortcut: primaryShortcut("view.zen"), onSelect: toggleZenMode },
       { id: "sep-view", type: "separator" },
-      { id: "theme", label: "Toggle Light/Dark theme", shortcut: "mod+shift+l", onSelect: handleToggleTheme },
-      { id: "shortcuts", label: "Keyboard shortcuts", shortcut: "?", onSelect: () => keyboard.setSheetOpen(true) },
-      { id: "usage", label: "Usage & limits", shortcut: "mod+shift+u", onSelect: () => setUsageOpen(true) },
-      { id: "settings", label: "Open Settings", shortcut: "mod+,", onSelect: () => setSettingsOpen(true) },
+      { id: "theme", label: "Toggle Light/Dark theme", shortcut: primaryShortcut("view.theme"), onSelect: handleToggleTheme },
+      { id: "shortcuts", label: "Keyboard shortcuts", shortcut: primaryShortcut("app.shortcuts"), onSelect: () => keyboard.setSheetOpen(true) },
+      { id: "usage", label: "Usage & limits", shortcut: primaryShortcut("app.usage"), onSelect: () => openSettings("usage") },
+      { id: "settings", label: "Open Settings", shortcut: primaryShortcut("app.settings"), onSelect: () => openSettings("account") },
     ],
     [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleZenMode, handleToggleTheme, keyboard],
   );
@@ -1166,15 +1309,13 @@ function WorkspaceShell(props: WorkspaceProps) {
     "app.usage": {
       run: () => {
         setPaletteOpen(false);
-        setSettingsOpen(false);
-        setUsageOpen(true);
+        openSettings("usage");
       },
     },
     "app.settings": {
       run: () => {
         setPaletteOpen(false);
-        setUsageOpen(false);
-        setSettingsOpen(true);
+        openSettings("account");
       },
     },
     "app.shortcuts": { run: () => keyboard.setSheetOpen(!keyboard.sheetOpen) },
@@ -1201,6 +1342,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   ) => {
     const text = (overrideText ?? draft).trim();
     if (!text) return;
+    setSendError(null);
 
     try {
       if (!selectedThreadId) {
@@ -1242,6 +1384,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       const key = selectedThreadId ?? "__new__";
       if (!overrideText) setDrafts((prev) => ({ ...prev, [key]: prev[key] || text }));
       console.error("Message was not accepted", err);
+      setSendError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1269,7 +1412,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       {props.renderAccountControl ? (
         <div className="flex size-10 items-center justify-center">{props.renderAccountControl()}</div>
       ) : (
-        <IconButton label="Account" icon={UserRound} tooltip="Account" onPress={() => setSettingsOpen(true)} />
+        <IconButton label="Account" icon={UserRound} tooltip="Account" onPress={() => openSettings("account")} />
       )}
       <IconButton
         label="Usage and budget"
@@ -1278,14 +1421,14 @@ function WorkspaceShell(props: WorkspaceProps) {
         shortcutId="app.usage"
         tooltip={`${formatUsd(spentUsd, { compact: true })} of ${formatUsd(capUsd, { decimals: 2 })} this month (${usagePct}%)`}
         className={usageTone}
-        onPress={() => setUsageOpen(true)}
+        onPress={() => openSettings("usage")}
       />
       <IconButton
         label="Settings"
         tooltip={`Settings (${settingsShortcut})`}
         icon={Settings}
         shortcutId="app.settings"
-        onPress={() => setSettingsOpen(true)}
+        onPress={() => openSettings("account")}
       />
       <IconButton
         label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
@@ -1298,337 +1441,394 @@ function WorkspaceShell(props: WorkspaceProps) {
   );
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      {/* GitHub authorization revoked, expired, or missing scopes — needs the user */}
-      {(effectiveGitHubError || (props.missingGitHubScopes?.length ?? 0) > 0) && (
-        <div
-          role="alert"
-          className="flex items-center justify-between gap-3 border-b border-warning/30 bg-warning-soft/30 py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <CircleAlert aria-hidden="true" className="size-4 shrink-0 text-warning" />
-            <span className="truncate">
-              {effectiveGitHubError ??
-                `GitHub authorization missing scope(s): ${props.missingGitHubScopes?.join(", ")}.`}
-            </span>
-          </div>
-          <Button
-            size="lg"
-            variant="secondary"
-            onPress={() =>
-              props.onReauthorizeGitHub ? void props.onReauthorizeGitHub() : handleFullSignOut()
-            }
-            className="shrink-0"
+    <ResourceOpenerContext.Provider value={resourceOpener}>
+      <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
+        {/* GitHub authorization revoked, expired, or missing scopes — needs the user */}
+        {(effectiveGitHubError || (props.missingGitHubScopes?.length ?? 0) > 0) && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 border-b border-warning/30 bg-warning-soft/30 py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs"
           >
-            Re-authorize
-          </Button>
-        </div>
-      )}
-
-      {/* Monthly budget threshold alert — warning (>=80%) or exceeded (>=100%) */}
-      {usageSummary && (usageSummary.budgetStatus === "warning" || usageSummary.budgetStatus === "exceeded") && (
-        <div
-          role="alert"
-          data-testid="budget-alert-banner"
-          className={`flex items-center justify-between gap-3 border-b py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs ${
-            usageSummary.budgetStatus === "exceeded"
-              ? "border-danger/30 bg-danger-soft/30"
-              : "border-warning/30 bg-warning-soft/30"
-          }`}
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <CircleAlert
-              aria-hidden="true"
-              className={`size-4 shrink-0 ${
-                usageSummary.budgetStatus === "exceeded" ? "text-danger" : "text-warning"
-              }`}
-            />
-            <span className="truncate">
-              {usageSummary.budgetStatus === "exceeded"
-                ? `Monthly budget limit reached (${formatUsd(usageSummary.committedUsd, { compact: true })} / ${formatUsd(usageSummary.monthlyBudgetUsd, { decimals: 2 })}). New agent runs and cloud sandboxes are paused.`
-                : `Approaching monthly budget limit (${formatUsd(usageSummary.committedUsd, { compact: true })} / ${formatUsd(usageSummary.monthlyBudgetUsd, { decimals: 2 })} · ${usageSummary.budgetUtilizationPct}% used).`}
-            </span>
-          </div>
-          <Button
-            size="sm"
-            variant="secondary"
-            onPress={() => setUsageOpen(true)}
-            className="shrink-0"
-          >
-            View usage &amp; limits
-          </Button>
-        </div>
-      )}
-
-      {/* Main 3-Pane IDE Surface: Threads | Thread | Resources */}
-      <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
-        {activeDrag !== null && (
-          <div aria-hidden="true" className="fixed inset-0 z-50 cursor-col-resize select-none" />
-        )}
-
-        {/* Pane 1: Threads (Desktop resizable column) */}
-        {isDesktopSidebars && leftSidebarOpen && (
-          <>
-            <div
-              style={{ width: `${leftWidth}px` }}
-              className="flex h-full shrink-0 overflow-hidden"
-            >
-              <ThreadsPane
-                threads={threads}
-                selectedThreadId={selectedThreadId}
-                onSelectThread={handleSelectThread}
-                onCreateThread={handleNewThread}
-                onClose={() => setLeftSidebarOpen(false)}
-                onOpenThread={openThreadAndCompose}
-                getThreadMenu={getThreadMenu}
-                onExit={focusComposer}
-                revealSeq={revealSeq}
-                footer={workspaceControls}
-              />
+            <div className="flex min-w-0 items-center gap-2.5">
+              <CircleAlert aria-hidden="true" className="size-4 shrink-0 text-warning" />
+              <span className="truncate">
+                {effectiveGitHubError ??
+                  `GitHub authorization missing scope(s): ${props.missingGitHubScopes?.join(", ")}.`}
+              </span>
             </div>
-            <ResizeHandle
-              label="Resize threads sidebar"
-              side="left"
-              value={leftWidth}
-              min={LEFT_MIN_WIDTH}
-              max={LEFT_MAX_WIDTH}
-              dragging={activeDrag === "left"}
-              onPointerStart={(clientX) => startResize("left", clientX)}
-              onAdjust={(delta) =>
-                setLeftWidth((prev) => clamp(prev + delta, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH))
+            <Button
+              size="lg"
+              variant="secondary"
+              onPress={() =>
+                props.onReauthorizeGitHub ? void props.onReauthorizeGitHub() : handleFullSignOut()
               }
-              onReset={() => setLeftWidth(LEFT_DEFAULT_WIDTH)}
+              className="shrink-0"
+            >
+              Re-authorize
+            </Button>
+          </div>
+        )}
+
+        {sendError && (
+          <div
+            role="alert"
+            data-testid="send-error-banner"
+            className="flex items-center justify-between gap-3 border-b border-danger/30 bg-danger-soft/30 py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <CircleAlert aria-hidden="true" className="size-4 shrink-0 text-danger" />
+              <span className="truncate">Message not sent: {sendError}</span>
+            </div>
+            <Button size="sm" variant="secondary" onPress={() => setSendError(null)} className="shrink-0">
+              Dismiss
+            </Button>
+          </div>
+        )}
+
+        {/* Monthly budget threshold alert — warning (>=80%) or exceeded (>=100%) */}
+        {usageSummary && (usageSummary.budgetStatus === "warning" || usageSummary.budgetStatus === "exceeded") && (
+          <div
+            role="alert"
+            data-testid="budget-alert-banner"
+            className={`flex items-center justify-between gap-3 border-b py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs ${
+              usageSummary.budgetStatus === "exceeded"
+                ? "border-danger/30 bg-danger-soft/30"
+                : "border-warning/30 bg-warning-soft/30"
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <CircleAlert
+                aria-hidden="true"
+                className={`size-4 shrink-0 ${
+                  usageSummary.budgetStatus === "exceeded" ? "text-danger" : "text-warning"
+                }`}
+              />
+              <span className="truncate">
+                {usageSummary.budgetStatus === "exceeded"
+                  ? `Monthly budget limit reached (${formatUsd(usageSummary.committedUsd, { compact: true })} / ${formatUsd(usageSummary.monthlyBudgetUsd, { decimals: 2 })}). New agent runs and cloud sandboxes are paused.`
+                  : `Approaching monthly budget limit (${formatUsd(usageSummary.committedUsd, { compact: true })} / ${formatUsd(usageSummary.monthlyBudgetUsd, { decimals: 2 })} · ${usageSummary.budgetUtilizationPct}% used).`}
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              onPress={() => openSettings("usage")}
+              className="shrink-0"
+            >
+              View usage &amp; limits
+            </Button>
+          </div>
+        )}
+
+        {/* Main 3-Pane IDE Surface: Threads | Thread | Resources */}
+        <div ref={workspaceRowRef} className="relative flex min-h-0 flex-1 w-full overflow-hidden">
+          {activeDrag !== null && (
+            <div aria-hidden="true" className="fixed inset-0 z-50 cursor-col-resize select-none" />
+          )}
+
+          {/* Pane 1: Threads (Desktop resizable column) */}
+          {isDesktopSidebars && leftSidebarOpen && (
+            <>
+              <div
+                style={{ width: `${leftWidth}px` }}
+                className="flex h-full shrink-0 overflow-hidden"
+              >
+                <ThreadsPane
+                  threads={threads}
+                  selectedThreadId={selectedThreadId}
+                  onSelectThread={handleSelectThread}
+                  onCreateThread={handleNewThread}
+                  onClose={() => setLeftSidebarOpen(false)}
+                  onOpenThread={openThreadAndCompose}
+                  getThreadMenu={getThreadMenu}
+                  onExit={focusComposer}
+                  revealSeq={revealSeq}
+                  footer={workspaceControls}
+                />
+              </div>
+              <ResizeHandle
+                label="Resize threads sidebar"
+                side="left"
+                value={leftWidth}
+                min={LEFT_MIN_WIDTH}
+                max={LEFT_MAX_WIDTH}
+                dragging={activeDrag === "left"}
+                onPointerStart={(clientX) => startResize("left", clientX)}
+                onAdjust={(delta) =>
+                  setLeftWidth((prev) => clamp(prev + delta, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH))
+                }
+                onReset={() => setLeftWidth(LEFT_DEFAULT_WIDTH)}
+              />
+            </>
+          )}
+
+          {/* Mobile Threads Drawer */}
+          {!isDesktopSidebars && (
+            <Drawer isOpen={mobileThreadsOpen} onOpenChange={setMobileThreadsOpen}>
+              <Drawer.Backdrop>
+                <Drawer.Content placement="left">
+                  <Drawer.Dialog className="h-full w-[88vw] max-w-96 rounded-none p-0">
+                    <ThreadsPane
+                      threads={threads}
+                      selectedThreadId={selectedThreadId}
+                      onSelectThread={handleSelectThread}
+                      onCreateThread={handleNewThread}
+                      onClose={() => setMobileThreadsOpen(false)}
+                      onOpenThread={openThreadAndCompose}
+                      getThreadMenu={getThreadMenu}
+                      onExit={focusComposer}
+                      revealSeq={revealSeq}
+                      footer={workspaceControls}
+                    />
+                  </Drawer.Dialog>
+                </Drawer.Content>
+              </Drawer.Backdrop>
+            </Drawer>
+          )}
+
+          {/* Pane 2: Selected Thread */}
+          <ThreadPane
+            thread={activeThread}
+            draft={draft}
+            onDraftChange={(val) => setDrafts((prev) => ({ ...prev, [activeDraftKey]: val }))}
+            availableRepos={repos}
+            sending={sending}
+            onSendMessage={(mode) => void handleSendMessage(mode)}
+            onInterrupt={() => {
+              if (!selectedThreadId) return;
+              void interruptMut.mutate({ threadId: selectedThreadId });
+            }}
+            onResolveApproval={(approvalId, decision) => {
+              if (!selectedThreadId) return;
+              void resolveApprovalMut.mutate({
+                threadId: selectedThreadId,
+                approvalId,
+                decision,
+              });
+            }}
+            onSnooze={(rule: SnoozeRuleInput) => {
+              if (!selectedThreadId) return;
+              void snoozeMut.mutate({
+                threadId: selectedThreadId,
+                rule:
+                  rule.kind === "until_time"
+                    ? {
+                        kind: "until_time",
+                        wakeAtMs: rule.wakeAtMs,
+                        reason: rule.reason,
+                      }
+                    : {
+                        kind: "until_event",
+                        eventTypes: [...rule.eventTypes],
+                        resourceId: rule.resourceId,
+                        reason: rule.reason,
+                      },
+              });
+            }}
+            onUnsnooze={() => {
+              if (!selectedThreadId) return;
+              void unsnoozeMut.mutate({ threadId: selectedThreadId });
+            }}
+            onSettle={(acknowledgedObligations) => {
+              if (!selectedThreadId) return;
+              void settleMut.mutate({
+                threadId: selectedThreadId,
+                acknowledgedObligations: [...acknowledgedObligations],
+              });
+            }}
+            onReactivate={() => {
+              if (!selectedThreadId) return;
+              void reactivateMut.mutate({ threadId: selectedThreadId });
+            }}
+            threadsPaneOpen={isDesktopSidebars ? leftSidebarOpen : mobileThreadsOpen}
+            onToggleThreadsPane={handleToggleThreadsSidebar}
+            resourcesPaneOpen={isDesktopSidebars ? rightSidebarOpen : mobileResourcesOpen}
+            onToggleResourcesPane={handleToggleResourcesSidebar}
+            settleRequestSeq={settleRequestSeq}
+            composerFocusSeq={composerFocusSeq}
+            onOpenUsage={() => openSettings("usage")}
+            contextMenuItems={threadContextMenu}
+            threadsById={threadsById}
+            onSelectThread={navigateToThread}
+            onSendText={(text) => void handleSendMessage("send", text)}
+            onCancelQueued={(queuedId) => {
+              if (!selectedThreadId) return;
+              void cancelQueuedMut
+                .mutate({ threadId: selectedThreadId, queuedId })
+                .catch((err) => console.error("Could not remove queued message", err));
+            }}
+            onSendQueuedNow={(queuedId, text) => {
+              if (!selectedThreadId) return;
+              const threadId = selectedThreadId;
+              void cancelQueuedMut
+                .mutate({ threadId, queuedId })
+                .then(() => handleSendMessage("steer", text))
+                .catch((err) => console.error("Could not send queued message", err));
+            }}
+          />
+
+          {/* Resource viewer: beside the conversation on desktop, full screen on mobile */}
+          {activeViewer && isDesktopSidebars && (
+            <ResizeHandle
+              label="Resize resource viewer"
+              side="right"
+              value={shownViewerWidth}
+              min={VIEWER_MIN_WIDTH}
+              max={viewerMaxWidth}
+              dragging={activeDrag === "viewer"}
+              onPointerStart={(clientX) => startResize("viewer", clientX)}
+              onAdjust={(delta) => setViewerWidth(clamp(shownViewerWidth + delta, VIEWER_MIN_WIDTH, viewerMaxWidth))}
+              onReset={() => setViewerWidth(null)}
             />
-          </>
-        )}
+          )}
+          {activeViewer && (
+            <ResourceViewer
+              key={`${activeViewer.threadId}:${activeViewer.resource.id}`}
+              state={activeViewer}
+              style={isDesktopSidebars && workspaceRowWidth > 0 ? { width: `${shownViewerWidth}px` } : undefined}
+              className={
+                isDesktopSidebars
+                  ? workspaceRowWidth > 0
+                    ? "shrink-0"
+                    : "flex-1"
+                  : "fixed inset-0 z-40"
+              }
+              onClose={() => {
+                closeViewer(activeViewer.threadId);
+                focusComposer();
+              }}
+              onOpenInNewTab={() => openResourceInNewTab(activeViewer.resource, activeViewer.threadId)}
+            />
+          )}
 
-        {/* Mobile Threads Drawer */}
-        {!isDesktopSidebars && (
-          <Drawer isOpen={mobileThreadsOpen} onOpenChange={setMobileThreadsOpen}>
-            <Drawer.Backdrop>
-              <Drawer.Content placement="left">
-                <Drawer.Dialog className="h-full w-[88vw] max-w-96 rounded-none p-0">
-                  <ThreadsPane
-                    threads={threads}
-                    selectedThreadId={selectedThreadId}
-                    onSelectThread={handleSelectThread}
-                    onCreateThread={handleNewThread}
-                    onClose={() => setMobileThreadsOpen(false)}
-                    onOpenThread={openThreadAndCompose}
-                    getThreadMenu={getThreadMenu}
-                    onExit={focusComposer}
-                    revealSeq={revealSeq}
-                    footer={workspaceControls}
-                  />
-                </Drawer.Dialog>
-              </Drawer.Content>
-            </Drawer.Backdrop>
-          </Drawer>
-        )}
+          {/* Pane 3: Resources (Desktop resizable column — exact right-hand mirror of Threads sidebar) */}
+          {isDesktopSidebars && rightSidebarOpen && (
+            <>
+              <ResizeHandle
+                label="Resize resources sidebar"
+                side="right"
+                value={rightWidth}
+                min={RIGHT_MIN_WIDTH}
+                max={RIGHT_MAX_WIDTH}
+                dragging={activeDrag === "right"}
+                onPointerStart={(clientX) => startResize("right", clientX)}
+                onAdjust={(delta) =>
+                  setRightWidth((prev) => clamp(prev + delta, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH))
+                }
+                onReset={() => setRightWidth(RIGHT_DEFAULT_WIDTH)}
+              />
+              <div
+                style={{ width: `${rightWidth}px` }}
+                className="flex h-full shrink-0 overflow-hidden"
+              >
+                <ResourcesPane
+                  thread={activeThread}
+                  onClose={() => setRightSidebarOpen(false)}
+                  onToggleRole={(resourceId: string, role: ResourceRole) => {
+                    if (!activeThread) return;
+                    void setRoleMut.mutate({
+                      threadId: activeThread.id,
+                      resourceId,
+                      role,
+                    });
+                  }}
+                  onRemoveResource={(resourceId: string) => {
+                    if (!activeThread) return;
+                    void removeResourceMut.mutate({
+                      threadId: activeThread.id,
+                      resourceId,
+                    });
+                  }}
+                  onSendIntent={(text) => {
+                    void handleSendMessage("send", text);
+                  }}
+                  onAddMentionPrefix={handleAddMentionPrefix}
+                  emulatorMode={props.emulatorMode}
+                  onExit={focusComposer}
+                />
+              </div>
+            </>
+          )}
 
-        {/* Pane 2: Selected Thread */}
-        <ThreadPane
-          thread={activeThread}
-          draft={draft}
-          onDraftChange={(val) => setDrafts((prev) => ({ ...prev, [activeDraftKey]: val }))}
-          availableRepos={repos}
-          sending={sending}
-          onSendMessage={(mode) => void handleSendMessage(mode)}
-          onInterrupt={() => {
-            if (!selectedThreadId) return;
-            void interruptMut.mutate({ threadId: selectedThreadId });
-          }}
-          onResolveApproval={(approvalId, decision) => {
-            if (!selectedThreadId) return;
-            void resolveApprovalMut.mutate({
-              threadId: selectedThreadId,
-              approvalId,
-              decision,
-            });
-          }}
-          onSnooze={(rule: SnoozeRuleInput) => {
-            if (!selectedThreadId) return;
-            void snoozeMut.mutate({
-              threadId: selectedThreadId,
-              rule:
-                rule.kind === "until_time"
-                  ? {
-                      kind: "until_time",
-                      wakeAtMs: rule.wakeAtMs,
-                      reason: rule.reason,
-                    }
-                  : {
-                      kind: "until_event",
-                      eventTypes: [...rule.eventTypes],
-                      resourceId: rule.resourceId,
-                      reason: rule.reason,
-                    },
-            });
-          }}
-          onUnsnooze={() => {
-            if (!selectedThreadId) return;
-            void unsnoozeMut.mutate({ threadId: selectedThreadId });
-          }}
-          onSettle={(acknowledgedObligations) => {
-            if (!selectedThreadId) return;
-            void settleMut.mutate({
-              threadId: selectedThreadId,
-              acknowledgedObligations: [...acknowledgedObligations],
-            });
-          }}
-          onReactivate={() => {
-            if (!selectedThreadId) return;
-            void reactivateMut.mutate({ threadId: selectedThreadId });
-          }}
-          threadsPaneOpen={isDesktopSidebars ? leftSidebarOpen : mobileThreadsOpen}
-          onToggleThreadsPane={handleToggleThreadsSidebar}
-          resourcesPaneOpen={isDesktopSidebars ? rightSidebarOpen : mobileResourcesOpen}
-          onToggleResourcesPane={handleToggleResourcesSidebar}
-          settleRequestSeq={settleRequestSeq}
-          composerFocusSeq={composerFocusSeq}
-          onOpenUsage={() => setUsageOpen(true)}
-          contextMenuItems={threadContextMenu}
-          threadsById={threadsById}
+          {/* Mobile Resources Drawer (exact right-hand mirror of Mobile Threads Drawer) */}
+          {!isDesktopSidebars && (
+            <Drawer isOpen={mobileResourcesOpen} onOpenChange={setMobileResourcesOpen}>
+              <Drawer.Backdrop>
+                <Drawer.Content placement="right">
+                  <Drawer.Dialog className="h-full w-[88vw] max-w-96 rounded-none p-0">
+                    <ResourcesPane
+                      thread={activeThread}
+                      onClose={() => setMobileResourcesOpen(false)}
+                      onToggleRole={(resourceId: string, role: ResourceRole) => {
+                        if (!activeThread) return;
+                        void setRoleMut.mutate({
+                          threadId: activeThread.id,
+                          resourceId,
+                          role,
+                        });
+                      }}
+                      onRemoveResource={(resourceId: string) => {
+                        if (!activeThread) return;
+                        void removeResourceMut.mutate({
+                          threadId: activeThread.id,
+                          resourceId,
+                        });
+                      }}
+                      onSendIntent={(text) => {
+                        setMobileResourcesOpen(false);
+                        void handleSendMessage("send", text);
+                      }}
+                      onAddMentionPrefix={handleAddMentionPrefix}
+                      emulatorMode={props.emulatorMode}
+                      onExit={focusComposer}
+                    />
+                  </Drawer.Dialog>
+                </Drawer.Content>
+              </Drawer.Backdrop>
+            </Drawer>
+          )}
+        </div>
+
+        {/* Command Palette (⌘K / ⌘⇧P, ⌘P threads) */}
+        <CommandPalette
+          isOpen={paletteOpen}
+          onOpenChange={setPaletteOpen}
+          query={paletteQuery}
+          onQueryChange={setPaletteQuery}
+          threads={threads}
+          activeThread={activeThread}
+          resolvedTheme={resolvedTheme}
+          handlers={actionHandlers}
           onSelectThread={navigateToThread}
-          onSendText={(text) => void handleSendMessage("send", text)}
+          onSnooze={(rule) => {
+            if (selectedThreadId) snoozeThread(selectedThreadId, rule);
+          }}
+          onSendIntent={(text) => {
+            void handleSendMessage("send", text);
+          }}
         />
 
-        {/* Pane 3: Resources (Desktop resizable column — exact right-hand mirror of Threads sidebar) */}
-        {isDesktopSidebars && rightSidebarOpen && (
-          <>
-            <ResizeHandle
-              label="Resize resources sidebar"
-              side="right"
-              value={rightWidth}
-              min={RIGHT_MIN_WIDTH}
-              max={RIGHT_MAX_WIDTH}
-              dragging={activeDrag === "right"}
-              onPointerStart={(clientX) => startResize("right", clientX)}
-              onAdjust={(delta) =>
-                setRightWidth((prev) => clamp(prev + delta, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH))
-              }
-              onReset={() => setRightWidth(RIGHT_DEFAULT_WIDTH)}
-            />
-            <div
-              style={{ width: `${rightWidth}px` }}
-              className="flex h-full shrink-0 overflow-hidden"
-            >
-              <ResourcesPane
-                thread={activeThread}
-                onClose={() => setRightSidebarOpen(false)}
-                onToggleRole={(resourceId: string, role: ResourceRole) => {
-                  if (!activeThread) return;
-                  void setRoleMut.mutate({
-                    threadId: activeThread.id,
-                    resourceId,
-                    role,
-                  });
-                }}
-                onRemoveResource={(resourceId: string) => {
-                  if (!activeThread) return;
-                  void removeResourceMut.mutate({
-                    threadId: activeThread.id,
-                    resourceId,
-                  });
-                }}
-                onSendIntent={(text) => {
-                  void handleSendMessage("send", text);
-                }}
-                onAddMentionPrefix={handleAddMentionPrefix}
-                emulatorMode={props.emulatorMode}
-                onExit={focusComposer}
-              />
-            </div>
-          </>
-        )}
+        {/* Settings (Usage & limits is its "usage" tab) */}
+        <SettingsModal
+          isOpen={settingsOpen}
+          onOpenChange={setSettingsOpen}
+          tab={settingsTab}
+          onTabChange={setSettingsTab}
+          profile={profile}
+          authMode={props.authMode}
+          workersAiModel={props.workersAiModel}
+          missingGitHubScopes={props.missingGitHubScopes}
+          githubAuthError={effectiveGitHubError}
+          onUpdatePreferences={handleUpdatePreferences}
+          onSelectThread={(threadId) => {
+            navigateToThread(threadId);
+            setSettingsOpen(false);
+          }}
+          onThemeChange={handleThemeChange}
+          onLogout={handleFullSignOut}
+        />
 
-        {/* Mobile Resources Drawer (exact right-hand mirror of Mobile Threads Drawer) */}
-        {!isDesktopSidebars && (
-          <Drawer isOpen={mobileResourcesOpen} onOpenChange={setMobileResourcesOpen}>
-            <Drawer.Backdrop>
-              <Drawer.Content placement="right">
-                <Drawer.Dialog className="h-full w-[88vw] max-w-96 rounded-none p-0">
-                  <ResourcesPane
-                    thread={activeThread}
-                    onClose={() => setMobileResourcesOpen(false)}
-                    onToggleRole={(resourceId: string, role: ResourceRole) => {
-                      if (!activeThread) return;
-                      void setRoleMut.mutate({
-                        threadId: activeThread.id,
-                        resourceId,
-                        role,
-                      });
-                    }}
-                    onRemoveResource={(resourceId: string) => {
-                      if (!activeThread) return;
-                      void removeResourceMut.mutate({
-                        threadId: activeThread.id,
-                        resourceId,
-                      });
-                    }}
-                    onSendIntent={(text) => {
-                      setMobileResourcesOpen(false);
-                      void handleSendMessage("send", text);
-                    }}
-                    onAddMentionPrefix={handleAddMentionPrefix}
-                    emulatorMode={props.emulatorMode}
-                    onExit={focusComposer}
-                  />
-                </Drawer.Dialog>
-              </Drawer.Content>
-            </Drawer.Backdrop>
-          </Drawer>
-        )}
       </div>
-
-      {/* Command Palette (⌘K / ⌘P) */}
-      <CommandPalette
-        isOpen={paletteOpen}
-        onOpenChange={setPaletteOpen}
-        query={paletteQuery}
-        onQueryChange={setPaletteQuery}
-        threads={threads}
-        activeThread={activeThread}
-        resolvedTheme={resolvedTheme}
-        handlers={actionHandlers}
-        onSelectThread={navigateToThread}
-        onSnooze={(rule) => {
-          if (selectedThreadId) snoozeThread(selectedThreadId, rule);
-        }}
-        onSendIntent={(text) => {
-          void handleSendMessage("send", text);
-        }}
-      />
-
-      {/* Settings & Usage Modal */}
-      <SettingsModal
-        isOpen={settingsOpen}
-        onOpenChange={setSettingsOpen}
-        profile={profile}
-        authMode={props.authMode}
-        workersAiModel={props.workersAiModel}
-        missingGitHubScopes={props.missingGitHubScopes}
-        githubAuthError={effectiveGitHubError}
-        onUpdatePreferences={handleUpdatePreferences}
-        onSelectThread={(threadId) => {
-          navigateToThread(threadId);
-          setSettingsOpen(false);
-        }}
-        onThemeChange={handleThemeChange}
-        onLogout={handleFullSignOut}
-      />
-
-      {/* First-class Usage & Limits Drawer */}
-      <UsageDrawer
-        isOpen={usageOpen}
-        onOpenChange={setUsageOpen}
-        profile={profile}
-        onUpdatePreferences={handleUpdatePreferences}
-        onSelectThread={(threadId) => {
-          navigateToThread(threadId);
-          setUsageOpen(false);
-        }}
-      />
-    </div>
+    </ResourceOpenerContext.Provider>
   );
 }

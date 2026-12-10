@@ -29,13 +29,11 @@ import {
 } from "lucide-react";
 import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
-import {
-  resolveResourceDestinationUrl,
-  type ResourceAssociation,
-} from "../../domain/resources.ts";
+import type { ResourceAssociation } from "../../domain/resources.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
-import { ACTIONS } from "../keyboard/catalog.ts";
+import { ACTIONS, primaryShortcut } from "../keyboard/catalog.ts";
+import { useResourceOpener } from "../resource-opener.ts";
 import { usePlatform, type ActionHandlers } from "../keyboard/keyboard-context.ts";
 import { formatShortcut } from "../keyboard/keymap.ts";
 import { IconButton, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
@@ -168,6 +166,7 @@ const ACTION_KEYWORDS: Readonly<Record<string, string>> = {
 
 export function CommandPalette(props: CommandPaletteProps) {
   const platform = usePlatform();
+  const opener = useResourceOpener();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -238,13 +237,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           trailing: <ResourceStateGlyph resource={res} />,
           keywords: hay,
           icon: <ResourceTypeIcon type={res.type} className="size-5 md:size-4" />,
-          onSelect: () => {
-            window.open(
-              resolveResourceDestinationUrl(res, activeThreadId),
-              "_blank",
-              "noopener,noreferrer",
-            );
-          },
+          onSelect: () => opener.open(res, activeThreadId),
         });
       }
     }
@@ -255,7 +248,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         if ("hiddenFromPalette" in def && def.hiddenFromPalette) continue;
         const handler = props.handlers[def.id];
         if (!handler || handler.enabled === false) continue;
-        const primary = def.shortcuts[0];
+        const primary = primaryShortcut(def.id);
         catalogItems.push({
           id: `action:${def.id}`,
           group: "Actions",
@@ -342,7 +335,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
 
     return results;
-  }, [parsed, props]);
+  }, [parsed, props, opener]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -585,7 +578,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 <span>Select</span>
               </span>
               <span className="ml-auto">
-                {platform === "mac" ? "⌘" : "Ctrl+"}P threads · {platform === "mac" ? "⌘" : "Ctrl+"}K palette · ? shortcuts
+                {platform === "mac" ? "⌘" : "Ctrl+"}P threads · {platform === "mac" ? "⌘" : "Ctrl+"}K palette · {platform === "mac" ? "⌘" : "Ctrl+"}/ shortcuts
               </span>
             </div>
           </Modal.Dialog>

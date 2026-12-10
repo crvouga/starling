@@ -1,6 +1,7 @@
 import { CheckCheck, Clock, Copy, MessageSquareText, RotateCcw, SquarePen } from "lucide-react";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
 import type { MenuEntry } from "./ContextMenu.tsx";
+import { primaryShortcut } from "../keyboard/catalog.ts";
 
 /** Snooze presets shared by the Thread header, thread rows, and the keyboard `S` shortcut. */
 export function snoozeEntries(onSnooze: (rule: SnoozeRuleInput) => void): MenuEntry[] {
@@ -133,7 +134,7 @@ export function buildThreadMenu(options: ThreadMenuOptions): MenuEntry[] {
         id: "new-thread",
         label: "New thread",
         icon: <SquarePen className="size-3.5" />,
-        shortcut: "mod+shift+n",
+        shortcut: primaryShortcut("thread.new"),
         onSelect: options.onNewThread,
       },
     );

@@ -62,6 +62,35 @@ async function writeWebResponse(res: ServerResponse, webRes: Response): Promise<
   res.end(webRes.body ? Buffer.from(await webRes.arrayBuffer()) : undefined);
 }
 
+/** Listen, turning "port taken" into one readable error instead of an unhandled 'error' event. */
+function listen(server: ReturnType<typeof createServer>, port: number, host: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", (err: NodeJS.ErrnoException) => {
+      reject(
+        err.code === "EADDRINUSE"
+          ? new Error(
+              `Port ${port} on ${host} is already in use (another Starling may be running). ` +
+                `Stop it (\`ss -ltnp | grep :${port}\` shows the PID) or pass --port / --preview-port.`,
+            )
+          : err,
+      );
+    });
+    server.listen(port, host, () => resolve());
+  });
+}
+
+const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+
+/**
+ * When served on a loopback address, the same server is reachable as `localhost`, `127.0.0.1` and `[::1]`.
+ * Browsers send whichever one is in the address bar as the Origin, so all of them must pass the CSRF check.
+ */
+export function loopbackAliases(host: string, port: number): string[] {
+  const normalized = host === "::1" ? "[::1]" : host;
+  if (!LOOPBACK_HOSTS.includes(normalized)) return [];
+  return LOOPBACK_HOSTS.filter((h) => h !== normalized).map((h) => `http://${h}:${port}`);
+}
+
 /**
  * The local development/e2e host: the real Hono app over the in-process `World`, plus the pieces a
  * Worker gets from the platform (WebSocket hubs, the isolated preview origin, alarms via timers).
@@ -72,7 +101,11 @@ export async function startLocalServer(options: LocalServerOptions): Promise<Loc
   const previewDomain = "preview.localhost";
   const previewOrigin = `http://${previewDomain}:${options.previewPort}`;
   const world = options.world ?? new World({ realTimers: true, appOrigin, clock: systemClock, ids: createRandomIdGenerator, github: async () => createFakeGitHub() });
-  const cp = createLocalControlPlane(world, { appOrigin, previewOrigin });
+  const cp = createLocalControlPlane(world, {
+    appOrigin,
+    additionalOrigins: loopbackAliases(host, options.port),
+    previewOrigin,
+  });
   const app = createStarlingApp(cp);
 
   const main = createServer(async (req, res) => {
@@ -146,8 +179,8 @@ export async function startLocalServer(options: LocalServerOptions): Promise<Loc
   });
   preview.on("upgrade", (_req, socket) => socket.destroy()); // Preview WebSockets (HMR) are not proxied locally.
 
-  await new Promise<void>((r) => main.listen(options.port, host, r));
-  await new Promise<void>((r) => preview.listen(options.previewPort, host, r));
+  await listen(main, options.port, host);
+  await listen(preview, options.previewPort, host);
 
   return {
     cp,

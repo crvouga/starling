@@ -6,10 +6,13 @@ export const ITEM_ATTR = "data-kb-item";
 const ITEM_SELECTOR = `[${ITEM_ATTR}]`;
 const PAGE_STEP = 8;
 
+/** Rendered and not inside a collapsed (inert) accordion. */
+function isNavigable(el: HTMLElement): boolean {
+  return el.getClientRects().length > 0 && el.closest("[inert]") === null;
+}
+
 export function listItems(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(ITEM_SELECTOR)).filter(
-    (el) => el.getClientRects().length > 0,
-  );
+  return Array.from(container.querySelectorAll<HTMLElement>(ITEM_SELECTOR)).filter(isNavigable);
 }
 
 export function closestItem(target: EventTarget | null, container: HTMLElement): HTMLElement | null {
@@ -69,11 +72,14 @@ export function useRovingTabindex(containerRef: RefObject<HTMLElement | null>): 
     const container = containerRef.current;
     if (!container) return;
     const items = Array.from(container.querySelectorAll<HTMLElement>(ITEM_SELECTOR));
-    const remembered = lastFocused.current && items.includes(lastFocused.current) ? lastFocused.current : null;
+    const remembered =
+      lastFocused.current && items.includes(lastFocused.current) && isNavigable(lastFocused.current)
+        ? lastFocused.current
+        : null;
     const preferred =
       remembered ??
-      items.find((el) => el.getAttribute("aria-current") === "page" && el.getClientRects().length > 0) ??
-      items.find((el) => el.getClientRects().length > 0) ??
+      items.find((el) => el.getAttribute("aria-current") === "page" && isNavigable(el)) ??
+      items.find(isNavigable) ??
       null;
     for (const el of items) el.tabIndex = el === preferred ? 0 : -1;
   });

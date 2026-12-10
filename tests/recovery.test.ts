@@ -96,6 +96,35 @@ describe("cross-object recovery (no fake atomicity)", () => {
     expect(threadRow(world, "thr_c").agent_error_code).toBe("RUN_INTERRUPTED");
   });
 
+  it("a restart closes the interrupted run's in-progress steps, and older stuck steps, so nothing spins forever", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let started = 0;
+    const ai = createScriptedAi(async () => {
+      started++;
+      await gate;
+      return { text: "late answer" };
+    });
+    world = new World({ ai });
+    await world.mutate(ALICE, "createThread", { threadId: "thr_s" });
+    await world.send(ALICE, "thr_s", "clone it");
+    for (let i = 0; i < 100 && started === 0; i++) await new Promise((r) => setImmediate(r));
+    const runId = String(rows(await world.threadSnapshot(ALICE, "thr_s") as never, "runs").at(-1)!.id);
+    const store = world.threadStore(ALICE, "thr_s");
+    store.upsertTimelineItem({ id: "tool_clone", runId, kind: "tool_call", title: "github_clone", status: "running" });
+    // A step left running by a run that already ended before this fix existed.
+    store.upsertTimelineItem({ id: "tool_old", runId: "run_gone", kind: "tool_call", title: "exec_command", status: "running" });
+
+    await world.restartThread(ALICE, "thr_s");
+    release();
+    await world.settle();
+
+    const timeline = rows(await world.threadSnapshot(ALICE, "thr_s") as never, "timeline_items");
+    for (const id of ["tool_clone", "tool_old"]) {
+      expect(timeline.find((t) => t.id === id)).toMatchObject({ status: "failed", summary: "Interrupted" });
+    }
+  });
+
   it("interrupting a run cancels it and settles reserved spend", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -113,6 +142,40 @@ describe("cross-object recovery (no fake atomicity)", () => {
     expect(rows(await world.threadSnapshot(ALICE, "thr_i") as never, "runs").at(-1)!.status).toBe("cancelled");
     expect(rows(await world.threadSnapshot(ALICE, "thr_i") as never, "messages").some((m) => m.role === "assistant")).toBe(false);
     expect(world.userStore(ALICE).getUsageReport().reservedUsd ?? 0).toBe(0);
+  });
+});
+
+describe("queued follow-ups", () => {
+  it("a queued message can be cancelled before the active run finishes, so it never runs", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const ai = createScriptedAi(async () => {
+      await gate;
+      return { text: "done" };
+    });
+    world = new World({ ai });
+    await world.mutate(ALICE, "createThread", { threadId: "thr_q" });
+    await world.send(ALICE, "thr_q", "long task");
+    await new Promise((r) => setTimeout(r, 20));
+    await world.send(ALICE, "thr_q", "keep follow-up", { queuedId: "q_keep" });
+    await world.send(ALICE, "thr_q", "drop follow-up", { queuedId: "q_drop" });
+    const queued = async () => rows((await world.threadSnapshot(ALICE, "thr_q")) as never, "queued_commands").map((r) => r.id);
+    expect(await queued()).toEqual(["q_keep", "q_drop"]);
+
+    await world.mutate(ALICE, "cancelQueuedCommand", { threadId: "thr_q", queuedId: "q_drop" });
+    expect(await queued()).toEqual(["q_keep"]);
+    const texts = rows((await world.threadSnapshot(ALICE, "thr_q")) as never, "messages").map((m) => m.text);
+    expect(texts).toContain("keep follow-up");
+    expect(texts).not.toContain("drop follow-up");
+    // Cancelling something that is already gone is a harmless no-op.
+    await world.mutate(ALICE, "cancelQueuedCommand", { threadId: "thr_q", queuedId: "q_drop" });
+
+    release();
+    await world.settle();
+    expect(await queued()).toEqual([]);
+    const prompts = ai.calls.map((c) => JSON.stringify(c));
+    expect(prompts.some((p) => p.includes("keep follow-up"))).toBe(true);
+    expect(prompts.some((p) => p.includes("drop follow-up"))).toBe(false);
   });
 });
 

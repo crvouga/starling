@@ -148,7 +148,7 @@ A checkpoint is taken at the end of a turn when the workspace is dirty, before a
 
 ## Previews
 
-A preview is just another resource of the thread's sandbox. URLs name the **logical** sandbox: `https://<sandboxId>-<port>.<PREVIEW_DOMAIN>/`. On each request the Worker resolves the sandbox's *current* assignment through the User DO and forwards over the execution port (HTTP and WebSocket upgrades, so HMR works), so the URL is stable across relocation between machines or clouds. A sandbox with no active lease answers `503` and does **not** allocate compute. Each preview has its own origin; the IDE never embeds previews (no iframes) and opens them in separate tabs.
+A preview is just another resource of the thread's sandbox. URLs name the **logical** sandbox: `https://<sandboxId>-<port>.<PREVIEW_DOMAIN>/`. On each request the Worker resolves the sandbox's *current* assignment through the User DO and forwards over the execution port (HTTP and WebSocket upgrades, so HMR works), so the URL is stable across relocation between machines or clouds. A sandbox with no active lease answers `503` and does **not** allocate compute. Each preview has its own origin; the IDE shows it in the sandboxed Resource Viewer `<iframe>` (or a separate tab on ⌘/Ctrl-click), so preview JavaScript never runs on the IDE origin.
 
 Authentication: `POST /api/threads/:id/preview` (Clerk-authenticated) returns a URL carrying an HMAC ticket scoped to `(userId, sandboxId, port, expiry)`. The preview host exchanges it for a host-only `HttpOnly; Secure` cookie and strips it from the URL; the ticket is never forwarded into the sandbox.
 

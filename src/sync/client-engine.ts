@@ -55,6 +55,9 @@ export interface PatchApplyResult {
   readonly rev: number;
 }
 
+/** Run statuses that still have a runner; any other status means the run is over. */
+const ACTIVE_RUN_STATUSES = new Set(["running", "queued", "waiting_approval", "waiting_input"]);
+
 const SERVER_TOUCHED_DDL = `
   CREATE TABLE IF NOT EXISTS _sync_server_touched (
     source TEXT NOT NULL,
@@ -402,6 +405,14 @@ export class LocalReplicaEngine {
 
     for (const op of patch.ops) {
       if (op.table === "messages" && op.op === "upsert") this.#streamOverlays.delete(op.pk);
+      // A run that ended without finalizing its reply (interrupted, failed) must not leave a
+      // forever-"streaming" message behind.
+      if (op.table === "runs" && op.op === "upsert" && !ACTIVE_RUN_STATUSES.has(String(op.row.status))) {
+        for (const [id, ov] of this.#streamOverlays) {
+          if (ov.runId === op.pk) this.#streamOverlays.delete(id);
+        }
+        touchedSet.add("messages");
+      }
     }
     return { status: "applied", touchedTables: Array.from(touchedSet), rev: patch.rev };
   }

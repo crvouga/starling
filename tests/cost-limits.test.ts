@@ -328,6 +328,39 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
     expect(world.user(USER).getUsageReport().counters.agentInputTokens).toBe(1000);
   });
 
+  it("prices a run that fell back to another model per serving model, keeping the thread's model", async () => {
+    world = new World();
+    await threads(["thr_fb"]);
+    const fallback = "@cf/moonshotai/kimi-k2.7-code";
+    world.user(USER).applyThreadOp(
+      op<"settle_run">({
+        kind: "settle_run",
+        threadId: "thr_fb",
+        runId: "run_fb",
+        model: DEFAULT_WORKERS_AI_MODEL,
+        inputTokens: 3000,
+        cachedInputTokens: 0,
+        outputTokens: 300,
+        stepsExecuted: 2,
+        usageByModel: [
+          { model: DEFAULT_WORKERS_AI_MODEL, inputTokens: 1000, cachedInputTokens: 0, outputTokens: 100 },
+          { model: fallback, inputTokens: 2000, cachedInputTokens: 0, outputTokens: 200 },
+        ],
+      }),
+    );
+    const report = world.user(USER).getUsageReport();
+    expect(report.counters.agentInputTokens).toBe(3000);
+    expect(report.counters.agentOutputTokens).toBe(300);
+    expect(report.counters.agentRuns).toBe(1);
+    expect(report.counters.agentSteps).toBe(2);
+    const byModel = Object.fromEntries(report.models.map((m) => [m.model, m]));
+    expect(byModel[fallback]!.estimatedUsd).toBeGreaterThan(byModel[DEFAULT_WORKERS_AI_MODEL]!.estimatedUsd);
+    const row = threadRow(world, "thr_fb");
+    expect(row.model).toBe(DEFAULT_WORKERS_AI_MODEL);
+    // DeepSeek: 1000 in × $0.30/M + 100 out × $1.20/M; Kimi: 2000 in × $1.50/M + 200 out × $4.50/M.
+    expect(Number(row.estimated_ai_usd)).toBeCloseTo(0.00042 + 0.0039, 9);
+  });
+
   it("a Thread DO crash mid-run does not leak its budget reservation", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -412,7 +445,7 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
     world = new World();
     await threads(["thr_ds", "thr_glm", "thr_own"]);
 
-    const glmModel = "@cf/zai-org/glm-5.3-flash";
+    const glmModel = "@cf/moonshotai/kimi-k2.7-code";
     world.user(USER).applyThreadOp(
       op<"settle_run">({
         kind: "settle_run",

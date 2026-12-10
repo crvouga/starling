@@ -4,6 +4,7 @@ import {
   DEFAULT_WORKERS_AI_MODEL,
   mapReasoningEffortToWorkersAi,
   WORKERS_AI_RUN_LIMITS,
+  workersAiModelChain,
 } from "../src/domain/ai-config.ts";
 import { checkInferenceQuota } from "../src/domain/cost.ts";
 import { AgentToolRegistry, type AgentToolContext } from "../src/integrations/agent/tools.ts";
@@ -12,6 +13,7 @@ import {
   compactConversationMessages,
   consumeWorkersAiResponse,
   createCloudflareRestWorkersAiBinding,
+  isTransientWorkersAiError,
   runWorkersAiAgentTurn,
   runWorkersAiStructuredOutput,
   AGENT_SYSTEM_PROMPT,
@@ -682,6 +684,259 @@ describe("Workers AI agent tool-calling loop (runWorkersAiAgentTurn)", () => {
     expect(recoveredTurn.status).toBe("completed");
     expect(recoveredTurn.finalText).toBe("Recovered cleanly.");
     expect(stepEvents.find((e) => e.kind === "tool_end")?.ok).toBe(false);
+  });
+});
+
+describe("Workers AI transient errors (capacity 3040, rate limits)", () => {
+  const CAPACITY = "3040: Capacity temporarily exceeded, please try again.";
+  const baseTurn = () => ({
+    threadId: "thr_busy",
+    effort: "low" as const,
+    history: [{ role: "user" as const, content: "Hi" }],
+    toolRegistry: new AgentToolRegistry({}),
+    toolContext: makeToolContext(),
+    checkQuota: () => ({ allowed: true }) as const,
+    fallbackModels: [] as string[],
+  });
+
+  it("recognises capacity, rate-limit and gateway errors but not other failures", () => {
+    expect(isTransientWorkersAiError(new Error(CAPACITY))).toBe(true);
+    expect(isTransientWorkersAiError(new Error("Cloudflare Workers AI REST error 429: slow down"))).toBe(true);
+    expect(isTransientWorkersAiError(new Error("Cloudflare Workers AI REST error 503: unavailable"))).toBe(true);
+    expect(isTransientWorkersAiError(new Error("Cloudflare Workers AI REST error 400: bad input"))).toBe(false);
+    expect(isTransientWorkersAiError(new Error("5006: Invalid model"))).toBe(false);
+  });
+
+  it("retries a busy model and continues the run, reporting the retries", async () => {
+    let calls = 0;
+    const events: AgentTurnStepEvent[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          calls += 1;
+          if (calls < 3) throw new Error(CAPACITY);
+          return { choices: [{ finish_reason: "stop", message: { content: "Done." } }] };
+        },
+      },
+      retryDelaysMs: [0, 0, 0],
+      onStepEvent: (e) => events.push(e),
+    });
+    expect(result.status).toBe("completed");
+    expect(result.finalText).toBe("Done.");
+    expect(calls).toBe(3);
+    const retries = events.filter((e) => e.kind === "retrying");
+    expect(retries.map((e) => e.ok)).toEqual([undefined, undefined, true]);
+    expect(retries[0]!.summary).toContain("attempt 2 of 4");
+  });
+
+  it("falls back to the next model when the model stays at capacity, and stays on it for the turn", async () => {
+    const calls: string[] = [];
+    const events: AgentTurnStepEvent[] = [];
+    const usageModels: string[] = [];
+    const registry = new AgentToolRegistry({
+      async fs_read() {
+        return { content: "file" };
+      },
+    });
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      fallbackModels: ["@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8"],
+      toolRegistry: registry,
+      ai: {
+        async run(model) {
+          calls.push(model);
+          if (model === DEFAULT_WORKERS_AI_MODEL) throw new Error(CAPACITY);
+          if (calls.filter((m) => m !== DEFAULT_WORKERS_AI_MODEL).length === 1) {
+            return {
+              choices: [
+                {
+                  finish_reason: "tool_calls",
+                  message: {
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: "tc_1",
+                        type: "function",
+                        function: { name: "fs_read", arguments: JSON.stringify({ sandboxId: "sbx_1", path: "a.ts" }) },
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          }
+          return { choices: [{ finish_reason: "stop", message: { content: "Done on fallback." } }] };
+        },
+      },
+      retryDelaysMs: [0],
+      onStepEvent: (e) => events.push(e),
+      onUsageStep: (_usage, model) => {
+        usageModels.push(model);
+      },
+    });
+    expect(result.status).toBe("completed");
+    expect(result.finalText).toBe("Done on fallback.");
+    // Two tries on the busy model, then the fallback serves both steps (no going back mid-turn).
+    expect(calls).toEqual([
+      DEFAULT_WORKERS_AI_MODEL,
+      DEFAULT_WORKERS_AI_MODEL,
+      "@cf/openai/gpt-oss-120b",
+      "@cf/openai/gpt-oss-120b",
+    ]);
+    expect(usageModels).toEqual(["@cf/openai/gpt-oss-120b", "@cf/openai/gpt-oss-120b"]);
+    const retries = events.filter((e) => e.kind === "retrying");
+    expect(retries.some((e) => e.summary.includes("Switching to GPT-OSS 120B"))).toBe(true);
+    expect(retries.at(-1)).toMatchObject({
+      ok: true,
+      summary: "DeepSeek V4.1 Flash was unavailable; continued with GPT-OSS 120B",
+    });
+  });
+
+  it("moves to the next model at once when a model has been retired (5028), without retrying it", async () => {
+    const calls: string[] = [];
+    const events: AgentTurnStepEvent[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      model: "@cf/moonshotai/kimi-k2.7-code",
+      fallbackModels: [DEFAULT_WORKERS_AI_MODEL, "@cf/openai/gpt-oss-120b"],
+      ai: {
+        async run(model) {
+          calls.push(model);
+          if (model === "@cf/moonshotai/kimi-k2.7-code") {
+            throw new Error("5028: @cf/moonshotai/kimi-k2.7-code was deprecated on 2026-11-20.");
+          }
+          return { choices: [{ finish_reason: "stop", message: { content: "Done." } }] };
+        },
+      },
+      retryDelaysMs: [0, 0, 0],
+      onStepEvent: (e) => events.push(e),
+    });
+    expect(result.status).toBe("completed");
+    expect(calls).toEqual(["@cf/moonshotai/kimi-k2.7-code", DEFAULT_WORKERS_AI_MODEL]);
+    expect(events.some((e) => e.kind === "retrying" && e.summary.includes("no longer available"))).toBe(true);
+  });
+
+  it("runs threads that picked a retired model on its replacement", async () => {
+    const calls: string[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      model: "@cf/zai-org/glm-5.3-flash",
+      ai: {
+        async run(model) {
+          calls.push(model);
+          return { choices: [{ finish_reason: "stop", message: { content: "Done." } }] };
+        },
+      },
+    });
+    expect(result.status).toBe("completed");
+    expect(calls).toEqual([DEFAULT_WORKERS_AI_MODEL]);
+    expect(workersAiModelChain("@cf/zai-org/glm-5.3-flash")[0]).toBe(DEFAULT_WORKERS_AI_MODEL);
+  });
+
+  it("fails only after every model in the chain stayed busy", async () => {
+    const calls: string[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      fallbackModels: ["@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8"],
+      ai: {
+        async run(model) {
+          calls.push(model);
+          throw new Error(CAPACITY);
+        },
+      },
+      retryDelaysMs: [0],
+    });
+    expect(result.status).toBe("failed");
+    expect(new Set(calls)).toEqual(
+      new Set([DEFAULT_WORKERS_AI_MODEL, "@cf/openai/gpt-oss-120b", "@cf/qwen/qwen3-30b-a3b-fp8"]),
+    );
+    expect(calls).toHaveLength(6);
+    expect(result.errorMessage).toContain("DeepSeek V4.1 Flash, GPT-OSS 120B, Qwen3 30B A3B FP8");
+  });
+
+  it("fails with a clear message once retries run out", async () => {
+    let calls = 0;
+    const result = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          calls += 1;
+          throw new Error(CAPACITY);
+        },
+      },
+      retryDelaysMs: [0, 0],
+    });
+    expect(calls).toBe(3);
+    expect(result.status).toBe("failed");
+    expect(result.errorCode).toBe("WORKERS_AI_ERROR");
+    expect(result.errorMessage).toContain("3040");
+    expect(result.errorMessage).toContain("stayed busy on DeepSeek V4.1 Flash");
+  });
+
+  it("does not retry non-transient errors or a call that already streamed text", async () => {
+    let calls = 0;
+    const bad = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          calls += 1;
+          throw new Error("5006: Invalid model");
+        },
+      },
+      retryDelaysMs: [0, 0],
+    });
+    expect(bad.status).toBe("failed");
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const deltas: string[] = [];
+    const encoder = new TextEncoder();
+    const midStream = await runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          calls += 1;
+          let pulls = 0;
+          return new ReadableStream<Uint8Array>({
+            pull(controller) {
+              pulls += 1;
+              if (pulls === 1) {
+                controller.enqueue(
+                  encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "Partial" } }] })}\n\n`),
+                );
+              } else {
+                controller.error(new Error(CAPACITY));
+              }
+            },
+          });
+        },
+      },
+      retryDelaysMs: [0, 0],
+      onTextDelta: (d) => deltas.push(d),
+    });
+    expect(midStream.status).toBe("failed");
+    expect(calls).toBe(1);
+    expect(deltas).toEqual(["Partial"]);
+  });
+
+  it("stops waiting and reports cancelled when the run is cancelled during a retry wait", async () => {
+    const abort = new AbortController();
+    const started = Date.now();
+    const pending = runWorkersAiAgentTurn({
+      ...baseTurn(),
+      ai: {
+        async run() {
+          throw new Error(CAPACITY);
+        },
+      },
+      retryDelaysMs: [60_000],
+      signal: abort.signal,
+    });
+    setTimeout(() => abort.abort(), 20);
+    const result = await pending;
+    expect(result.status).toBe("cancelled");
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
 

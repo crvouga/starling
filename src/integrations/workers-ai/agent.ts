@@ -2,7 +2,10 @@ import { z } from "zod";
 import {
   DEFAULT_WORKERS_AI_MODEL,
   mapReasoningEffortToWorkersAi,
+  resolveWorkersAiModelSpec,
   WORKERS_AI_RUN_LIMITS,
+  currentWorkersAiModel,
+  workersAiModelChain,
 } from "../../domain/ai-config.ts";
 import type { QuotaDecision } from "../../domain/cost.ts";
 import { redactSecrets } from "../../domain/security.ts";
@@ -471,8 +474,55 @@ async function parseWorkersAiSseStream(
   };
 }
 
+/**
+ * Waits between retries of a model call that failed with a transient Workers AI error, for the last
+ * model in the fallback chain (about 30s in total, with jitter).
+ */
+export const WORKERS_AI_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 15_000];
+
+/**
+ * Quick retries on a model that still has a fallback after it. A model at capacity
+ * ("3040: Capacity temporarily exceeded") often stays there for minutes, so after these the step
+ * switches to the next model instead of waiting.
+ */
+export const WORKERS_AI_SWITCH_DELAYS_MS: readonly number[] = [1_000, 2_000];
+
+const TRANSIENT_WORKERS_AI_ERROR =
+  /\b3040\b|capacity temporarily exceeded|temporarily unavailable|overloaded|too many requests|\berror (?:429|502|503|504)\b/i;
+
+const UNAVAILABLE_WORKERS_AI_MODEL_ERROR = /\b5028\b|\b5007\b|was deprecated|no such model|model (?:was )?not found/i;
+
+/** The model itself is gone (retired or unknown): don't retry it, move to the next model right away. */
+export function isUnavailableWorkersAiModelError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return UNAVAILABLE_WORKERS_AI_MODEL_ERROR.test(message);
+}
+
+/** Errors worth retrying: Workers AI capacity limits, rate limits and gateway hiccups. */
+export function isTransientWorkersAiError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return TRANSIENT_WORKERS_AI_ERROR.test(message);
+}
+
+function sleepUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted || ms <= 0) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    }
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+
 export interface AgentTurnStepEvent {
-  readonly kind: "tool_start" | "tool_end" | "compacted";
+  /**
+   * `retrying`: the model call hit a transient error and is being retried or moved to a fallback model
+   * (`ok` unset while waiting, `true` once a call went through, `false` when every model stayed busy).
+   */
+  readonly kind: "tool_start" | "tool_end" | "compacted" | "retrying";
   readonly toolName?: string;
   readonly callId?: string;
   readonly ok?: boolean;
@@ -512,11 +562,21 @@ export async function runWorkersAiAgentTurn(params: {
   signal?: AbortSignal;
   onTextDelta?: (delta: string) => void;
   onStepEvent?: (event: AgentTurnStepEvent) => void;
-  onUsageStep?: (usage: WorkersAiUsage) => void | Promise<void>;
+  /** Called after every model call with its usage and the model that served it (may be a fallback). */
+  onUsageStep?: (usage: WorkersAiUsage, model: string) => void | Promise<void>;
   maxSteps?: number;
   maxOutputTokensPerStep?: number;
+  /** Models to fall back to, in order, when the model stays at capacity. Defaults to WORKERS_AI_FALLBACK_MODELS. */
+  fallbackModels?: readonly string[];
+  /** Override the waits between retries of transient model errors, for every model (tests). */
+  retryDelaysMs?: readonly number[];
 }): Promise<WorkersAiAgentTurnResult> {
   const model = params.model ?? DEFAULT_WORKERS_AI_MODEL;
+  const models = params.fallbackModels
+    ? [currentWorkersAiModel(model), ...params.fallbackModels.filter((m) => m !== currentWorkersAiModel(model))]
+    : workersAiModelChain(model);
+  // Once a model is at capacity the rest of the turn stays on the fallback that worked.
+  let modelIndex = 0;
   const maxSteps = params.maxSteps ?? WORKERS_AI_RUN_LIMITS.maxStepsPerRun;
   const maxOutputTokens = params.maxOutputTokensPerStep ?? WORKERS_AI_RUN_LIMITS.maxOutputTokensPerStep;
   const tools = buildWorkersAiToolSchemas(params.toolRegistry);
@@ -578,27 +638,37 @@ export async function runWorkersAiAgentTurn(params: {
 
     let stepResult: ParsedModelStepResult;
     try {
-      const rawResponse = await params.ai.run(
-        model,
-        {
-          messages: compacted.messages,
-          tools: tools.length > 0 ? tools : undefined,
-          tool_choice: tools.length > 0 ? "auto" : undefined,
-          stream: true,
-          stream_options: { include_usage: true },
-          max_tokens: maxOutputTokens,
-          reasoning_effort: mapReasoningEffortToWorkersAi(params.effort),
-        },
-        {
-          extraHeaders: {
-            "x-session-affinity": params.threadId,
-          },
-        },
-      );
-      stepResult = await consumeWorkersAiResponse(rawResponse, {
+      const served = await runModelStepWithFallback({
+        models,
+        startIndex: modelIndex,
+        retryDelaysMs: params.retryDelaysMs,
         signal: params.signal,
+        stepIndex: step,
+        onStepEvent: params.onStepEvent,
+        attempt: async (stepModel, onTextDelta) => {
+          const rawResponse = await params.ai.run(
+            stepModel,
+            {
+              messages: compacted.messages,
+              tools: tools.length > 0 ? tools : undefined,
+              tool_choice: tools.length > 0 ? "auto" : undefined,
+              stream: true,
+              stream_options: { include_usage: true },
+              max_tokens: maxOutputTokens,
+              reasoning_effort: mapReasoningEffortToWorkersAi(params.effort),
+            },
+            {
+              extraHeaders: {
+                "x-session-affinity": params.threadId,
+              },
+            },
+          );
+          return consumeWorkersAiResponse(rawResponse, { signal: params.signal, onTextDelta });
+        },
         onTextDelta: params.onTextDelta,
       });
+      stepResult = served.result;
+      modelIndex = served.modelIndex;
     } catch (err) {
       if (params.signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
         return {
@@ -639,11 +709,14 @@ export async function runWorkersAiAgentTurn(params: {
     totalCachedInputTokens += stepCached;
     totalOutputTokens += stepOutput;
 
-    await params.onUsageStep?.({
-      inputTokens: stepInput,
-      cachedInputTokens: stepCached,
-      outputTokens: stepOutput,
-    });
+    await params.onUsageStep?.(
+      {
+        inputTokens: stepInput,
+        cachedInputTokens: stepCached,
+        outputTokens: stepOutput,
+      },
+      models[modelIndex]!,
+    );
 
     if (stepResult.text) {
       finalText = finalText ? `${finalText}\n${stepResult.text}` : stepResult.text;
@@ -750,6 +823,98 @@ export async function runWorkersAiAgentTurn(params: {
   };
 }
 
+function modelName(model: string): string {
+  const spec = resolveWorkersAiModelSpec(model);
+  return spec.id === model ? spec.displayName.replace(/\s*\(Workers AI\)$/, "") : model;
+}
+
+/**
+ * Runs one model call. Transient Workers AI errors (capacity, rate limits) are retried with backoff,
+ * and a model that stays at capacity hands the call to the next model in `models`. A call is only
+ * retried if it failed before streaming any text, so a retry never repeats output the user already saw.
+ */
+async function runModelStepWithFallback(params: {
+  models: readonly string[];
+  startIndex: number;
+  /** Overrides the per-model waits (tests); otherwise quick retries, and a long backoff on the last model. */
+  retryDelaysMs?: readonly number[];
+  signal?: AbortSignal;
+  stepIndex: number;
+  onStepEvent?: (event: AgentTurnStepEvent) => void;
+  onTextDelta?: (delta: string) => void;
+  attempt: (model: string, onTextDelta: (delta: string) => void) => Promise<ParsedModelStepResult>;
+}): Promise<{ result: ParsedModelStepResult; modelIndex: number }> {
+  const callId = `retry_${params.stepIndex}`;
+  const first = params.models[params.startIndex]!;
+  let retried = false;
+  for (let index = params.startIndex; index < params.models.length; index++) {
+    const model = params.models[index]!;
+    const next = params.models[index + 1];
+    const delays =
+      params.retryDelaysMs ?? (next === undefined ? WORKERS_AI_RETRY_DELAYS_MS : WORKERS_AI_SWITCH_DELAYS_MS);
+    const totalAttempts = delays.length + 1;
+    for (let attempt = 1; ; attempt++) {
+      let streamed = false;
+      try {
+        const result = await params.attempt(model, (delta) => {
+          streamed = true;
+          params.onTextDelta?.(delta);
+        });
+        if (retried) {
+          params.onStepEvent?.({
+            kind: "retrying",
+            callId,
+            ok: true,
+            summary:
+              model === first
+                ? `${modelName(model)} was busy; continued after retrying`
+                : `${modelName(first)} was unavailable; continued with ${modelName(model)}`,
+          });
+        }
+        return { result, modelIndex: index };
+      } catch (err) {
+        const aborted = params.signal?.aborted || (err instanceof Error && err.name === "AbortError");
+        if (aborted || streamed) throw err;
+        if (isUnavailableWorkersAiModelError(err) && next !== undefined) {
+          retried = true;
+          params.onStepEvent?.({
+            kind: "retrying",
+            callId,
+            summary: `${modelName(model)} is no longer available. Switching to ${modelName(next)}`,
+          });
+          break;
+        }
+        if (!isTransientWorkersAiError(err)) throw err;
+        retried = true;
+        const delay = delays[attempt - 1];
+        if (delay === undefined) {
+          if (next !== undefined) {
+            params.onStepEvent?.({
+              kind: "retrying",
+              callId,
+              summary: `${modelName(model)} is at capacity. Switching to ${modelName(next)}`,
+            });
+            break;
+          }
+          const tried = params.models.slice(params.startIndex).map(modelName).join(", ");
+          params.onStepEvent?.({ kind: "retrying", callId, ok: false, summary: `Every model stayed busy (${tried})` });
+          const message = err instanceof Error ? err.message : String(err);
+          throw new Error(`${message} (Workers AI stayed busy on ${tried}; try again shortly)`);
+        }
+        const wait = Math.round(delay * (0.8 + Math.random() * 0.4));
+        params.onStepEvent?.({
+          kind: "retrying",
+          callId,
+          summary: `${modelName(model)} is busy. Retrying in ${Math.max(1, Math.round(wait / 1000))}s (attempt ${attempt + 1} of ${totalAttempts})`,
+        });
+        await sleepUnlessAborted(wait, params.signal);
+        if (params.signal?.aborted) throw new DOMException("Workers AI run cancelled", "AbortError");
+      }
+    }
+  }
+  throw new Error("No Workers AI model available");
+}
+
 /**
  * Structured JSON output helper using Cloudflare Workers AI native `response_format: json_schema`
  * validated strictly with Zod.
@@ -761,30 +926,37 @@ export async function runWorkersAiStructuredOutput<T>(params: {
   schema: z.ZodType<T>;
   messages: readonly WorkersAiChatMessage[];
   threadId?: string;
+  /** Override the waits between retries of transient model errors (tests). */
+  retryDelaysMs?: readonly number[];
 }): Promise<{ data: T; usage: WorkersAiUsage }> {
   const jsonSchema = z.toJSONSchema(params.schema) as Record<string, unknown>;
   delete jsonSchema.$schema;
 
-  const raw = await params.ai.run(
-    params.model ?? DEFAULT_WORKERS_AI_MODEL,
-    {
-      messages: params.messages,
-      stream: false,
-      response_format: {
-        type: "json_schema",
-        json_schema: {
-          name: params.schemaName,
-          schema: jsonSchema,
-          strict: true,
-        },
-      },
-    },
-    params.threadId
-      ? { extraHeaders: { "x-session-affinity": params.threadId } }
-      : undefined,
-  );
-
-  const parsed = await consumeWorkersAiResponse(raw);
+  const { result: parsed } = await runModelStepWithFallback({
+    models: workersAiModelChain(params.model ?? DEFAULT_WORKERS_AI_MODEL),
+    startIndex: 0,
+    retryDelaysMs: params.retryDelaysMs,
+    stepIndex: 0,
+    attempt: async (model) =>
+      consumeWorkersAiResponse(
+        await params.ai.run(
+          model,
+          {
+            messages: params.messages,
+            stream: false,
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: params.schemaName,
+                schema: jsonSchema,
+                strict: true,
+              },
+            },
+          },
+          params.threadId ? { extraHeaders: { "x-session-affinity": params.threadId } } : undefined,
+        ),
+      ),
+  });
   const decoded = JSON.parse(parsed.text) as unknown;
   return {
     data: params.schema.parse(decoded),

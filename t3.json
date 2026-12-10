@@ -5,6 +5,11 @@
       "name": "Localhost",
       "command": "npm run Localhost",
       "icon": "play"
+    },
+    {
+      "name": "Localhost (simulation)",
+      "command": "npm run Localhost:sim",
+      "icon": "play"
     }
   ]
 }

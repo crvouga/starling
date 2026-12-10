@@ -1,7 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { ScrollShadow, Separator, Surface } from "@heroui/react";
 import {
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
@@ -9,6 +8,7 @@ import {
   CircleCheck,
   Copy,
   ExternalLink,
+  PanelRight,
   GitMerge,
   Moon,
   MoreHorizontal,
@@ -30,6 +30,7 @@ import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { getThreadSandbox } from "../../sync/queries.ts";
 import { useQuery } from "../../sync/react.tsx";
 import { api, type SimulateWebhookParams } from "../api.ts";
+import { resourceLinkClick, useResourceOpener } from "../resource-opener.ts";
 import {
   humanizeState,
   ICON_BUTTON_CLASS,
@@ -39,6 +40,7 @@ import {
   SectionIcon,
 } from "../ui/icons.tsx";
 import { usePaneKeyHandler, useRovingTabindex } from "../keyboard/list-navigation.ts";
+import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer } from "../ui/motion.tsx";
 import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
 
 interface ResourcesPaneProps {
@@ -99,6 +101,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
 
   const asideRef = useRef<HTMLElement | null>(null);
   const menu = useMenu();
+  const opener = useResourceOpener();
   useRovingTabindex(asideRef);
 
   const toggleSection = (key: ResourceSection) => {
@@ -117,27 +120,6 @@ export function ResourcesPane(props: ResourcesPaneProps) {
           : "Workspace is busy — try again when the agent is idle",
       );
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  /** Previews are served from signed, short-lived URLs minted per click and opened in a NEW tab. */
-  const openPreview = async (resource: ResourceAssociation) => {
-    const port = resource.metadata.port;
-    if (!thread || !port) return;
-    // Open synchronously so the browser attributes the tab to the user's click.
-    const tab = window.open("about:blank", "_blank");
-    if (tab) tab.opener = null;
-    setBusy(true);
-    setNotice(null);
-    try {
-      const { url } = await api.createThreadPreview(thread.id, port);
-      if (tab) tab.location.href = url;
-      else window.open(url, "_blank", "noopener,noreferrer");
-    } catch (err) {
-      tab?.close();
       setNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -176,16 +158,22 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     const entries: MenuEntry[] = [
       {
         id: "open",
-        label: "Open in new tab",
-        icon: <ExternalLink />,
+        label: "Open",
+        icon: <PanelRight />,
         shortcut: "enter",
         hotkey: "o",
         onSelect: () => {
-          if (resource.type === "preview" && !resource.url && resource.metadata.port) {
-            void openPreview(resource);
-          } else {
-            window.open(href, "_blank", "noopener,noreferrer");
-          }
+          if (thread) opener.open(resource, thread.id);
+        },
+      },
+      {
+        id: "open_tab",
+        label: "Open in new tab",
+        icon: <ExternalLink />,
+        shortcut: "mod+enter",
+        hotkey: "t",
+        onSelect: () => {
+          if (thread) opener.open(resource, thread.id, { newTab: true });
         },
       },
       {
@@ -416,11 +404,10 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     }
   });
 
-  const renderResourceList = (items: readonly ResourceAssociation[], colored: boolean) => (
+  const renderResourceList = (items: readonly ResourceAssociation[], colored: boolean, group: string) => (
     <ul aria-label="Associated resources" className="space-y-0.5">
       {items.map((resource) => {
         const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
-        const isSignedPreview = resource.type === "preview" && !resource.url && Boolean(resource.metadata.port);
         const sandboxDetails: string[] = [];
         if (resource.type === "sandbox" && threadSandbox) {
           if (threadSandbox.computeKind === "own_machine") {
@@ -448,6 +435,8 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         return (
           <li
             key={resource.id}
+            data-flip-id={resource.id}
+            data-flip-group={group}
             onContextMenu={(e) =>
               menu.openFromEvent(e, resourceMenu(resource), `Context menu for ${resource.displayName}`)
             }
@@ -459,14 +448,8 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               rel="noopener noreferrer"
               data-kb-item=""
               data-resource-id={resource.id}
-              onClick={
-                isSignedPreview
-                  ? (event) => {
-                      event.preventDefault();
-                      void openPreview(resource);
-                    }
-                  : undefined
-              }
+              // Click / Enter: open in the viewer. ⌘/Ctrl/Shift-click, middle-click, ⌘Enter: new tab.
+              onClick={thread ? resourceLinkClick(opener, resource, thread.id) : undefined}
               className="flex min-h-14 min-w-0 flex-1 items-center gap-3 py-2 text-left md:min-h-12"
             >
               <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
@@ -556,98 +539,92 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       )}
 
       {/* Attention (top) | Settled (bottom dock) */}
-      <nav
-        aria-label="Resource sections"
-        onContextMenu={(e) => menu.openFromEvent(e, addMenu(), "Add resource options")}
-        className="flex min-h-0 flex-1 flex-col"
-      >
-        <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-          <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
-            <button
-              type="button"
-              data-kb-item=""
-              data-section="attention"
-              onClick={() => toggleSection("attention")}
-              onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
-              aria-expanded={!attentionCollapsed}
-              className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
-            >
-              <span className="inline-flex min-w-0 items-center gap-2.5">
-                <SectionIcon section="attention" tone="muted" className="size-5 md:size-4" />
-                <span className="truncate text-base font-semibold text-foreground md:text-sm">
-                  {ATTENTION_SECTION.label}
+      <FlipLayer containerRef={asideRef}>
+        <nav
+          aria-label="Resource sections"
+          onContextMenu={(e) => menu.openFromEvent(e, addMenu(), "Add resource options")}
+          className="flex min-h-0 flex-1 flex-col"
+        >
+          <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+            <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
+              <button
+                type="button"
+                data-kb-item=""
+                data-section="attention"
+                onClick={() => toggleSection("attention")}
+                onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
+                aria-expanded={!attentionCollapsed}
+                className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
+              >
+                <span className="inline-flex min-w-0 items-center gap-2.5">
+                  <SectionIcon section="attention" tone="muted" className="size-5 md:size-4" />
+                  <span className="truncate text-base font-semibold text-foreground md:text-sm">
+                    {ATTENTION_SECTION.label}
+                  </span>
                 </span>
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
-                <span className="text-sm text-muted md:text-xs">{attentionItems.length}</span>
-                {attentionCollapsed ? (
-                  <ChevronRight className="size-4 shrink-0 text-muted" />
-                ) : (
-                  <ChevronDown className="size-4 shrink-0 text-muted" />
-                )}
-              </span>
-            </button>
+                <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                  <AnimatedCount value={attentionItems.length} className="text-sm text-muted md:text-xs" />
+                  <DisclosureChevron open={!attentionCollapsed} className="size-4 text-muted" />
+                </span>
+              </button>
 
-            {!attentionCollapsed && (
-              <div className="space-y-0.5">
-                {attentionItems.length === 0 ? (
-                  <p className="px-3 py-2 text-sm text-muted md:text-xs">
-                    {ATTENTION_SECTION.emptyText}
-                  </p>
-                ) : (
-                  renderResourceList(attentionItems, true)
-                )}
-              </div>
-            )}
-          </section>
-        </ScrollShadow>
+              <Collapse open={!attentionCollapsed}>
+                <div className="space-y-0.5">
+                  {attentionItems.length === 0 ? (
+                    <p className="px-3 py-2 text-sm text-muted md:text-xs">
+                      {ATTENTION_SECTION.emptyText}
+                    </p>
+                  ) : (
+                    renderResourceList(attentionItems, true, "attention")
+                  )}
+                </div>
+              </Collapse>
+            </section>
+          </ScrollShadow>
 
-        {/* Bottom-anchored dock: Settled (collapsed by default) */}
-        <Separator />
-        <div className="safe-bottom shrink-0 space-y-0.5 px-2 py-2">
-          {NEUTRAL_DOCK_SECTIONS.map((section) => {
-            const items = grouped[section.key];
-            const isCollapsed = collapsed[section.key];
+          {/* Bottom-anchored dock: Settled (collapsed by default) */}
+          <Separator />
+          <div className="safe-bottom shrink-0 space-y-0.5 px-2 py-2">
+            {NEUTRAL_DOCK_SECTIONS.map((section) => {
+              const items = grouped[section.key];
+              const isCollapsed = collapsed[section.key];
 
-            return (
-              <section key={section.key} aria-label={section.label}>
-                <button
-                  type="button"
-                  data-kb-item=""
-                  data-section={section.key}
-                  onClick={() => toggleSection(section.key)}
-                  onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
-                  aria-expanded={!isCollapsed}
-                  className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
-                >
-                  <span className="inline-flex min-w-0 items-center gap-2.5">
-                    <SectionIcon section={section.key} className="size-5 md:size-4" />
-                    <span className="truncate">{section.label}</span>
-                  </span>
-                  <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
-                    <span className="text-sm md:text-xs">{items.length}</span>
-                    {isCollapsed ? (
-                      <ChevronRight className="size-4 shrink-0 opacity-70" />
-                    ) : (
-                      <ChevronDown className="size-4 shrink-0 opacity-70" />
-                    )}
-                  </span>
-                </button>
+              return (
+                <section key={section.key} aria-label={section.label}>
+                  <button
+                    type="button"
+                    data-kb-item=""
+                    data-section={section.key}
+                    onClick={() => toggleSection(section.key)}
+                    onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
+                    aria-expanded={!isCollapsed}
+                    className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-2.5">
+                      <SectionIcon section={section.key} className="size-5 md:size-4" />
+                      <span className="truncate">{section.label}</span>
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                      <AnimatedCount value={items.length} className="text-sm md:text-xs" />
+                      <DisclosureChevron open={!isCollapsed} className="size-4 opacity-70" />
+                    </span>
+                  </button>
 
-                {!isCollapsed && (
-                  <div className="mt-0.5 max-h-64 overflow-y-auto pb-1">
-                    {items.length === 0 ? (
-                      <p className="px-3 py-2 text-sm text-muted md:text-xs">{section.emptyText}</p>
-                    ) : (
-                      renderResourceList(items, false)
-                    )}
-                  </div>
-                )}
-              </section>
-            );
-          })}
-        </div>
-      </nav>
+                  <Collapse open={!isCollapsed}>
+                    <div className="mt-0.5 max-h-64 overflow-y-auto pb-1">
+                      {items.length === 0 ? (
+                        <p className="px-3 py-2 text-sm text-muted md:text-xs">{section.emptyText}</p>
+                      ) : (
+                        renderResourceList(items, false, section.key)
+                      )}
+                    </div>
+                  </Collapse>
+                </section>
+              );
+            })}
+          </div>
+        </nav>
+      </FlipLayer>
     </aside>
   );
 }

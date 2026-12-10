@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ACTIONS, getAction, primaryShortcut } from "../src/web/keyboard/catalog.ts";
 import {
+  BROWSER_UNREACHABLE_SHORTCUTS,
   EMPTY_SEQUENCE,
   advanceSequence,
   chordKeycaps,
@@ -8,6 +9,7 @@ import {
   eventKeyToken,
   formatShortcut,
   isBareShortcut,
+  isBrowserUnreachable,
   isTypingTarget,
   parseShortcut,
   shortcutKeycaps,
@@ -166,7 +168,44 @@ describe("action catalog integrity", () => {
 
   it("looks actions up by id", () => {
     expect(getAction("palette.open")?.shortcuts[0]).toBe("mod+k");
-    expect(primaryShortcut("thread.new")).toBe("mod+shift+n");
     expect(primaryShortcut("nope")).toBeUndefined();
+  });
+});
+
+describe("IDE-conventional shortcuts", () => {
+  it("uses the conventional desktop IDE keys", () => {
+    const first = (id: string) => getAction(id)?.shortcuts[0];
+    expect(getAction("palette.open")?.shortcuts).toEqual(["mod+k", "mod+shift+p", "f1"]);
+    expect(first("threads.switcher")).toBe("mod+p");
+    expect(first("thread.new")).toBe("mod+n");
+    expect(first("view.toggleThreads")).toBe("mod+b");
+    expect(first("view.toggleResources")).toBe("mod+alt+b");
+    expect(first("app.settings")).toBe("mod+,");
+    expect(first("composer.steer")).toBe("mod+enter");
+    expect(first("thread.next")).toBe("alt+arrowdown");
+  });
+
+  it("knows which keys a browser tab never delivers", () => {
+    for (const shortcut of ["mod+n", "mod+shift+n", "mod+t", "mod+w", "ctrl+tab"]) {
+      expect(isBrowserUnreachable(shortcut), shortcut).toBe(true);
+    }
+    for (const shortcut of ["mod+k", "mod+p", "mod+b", "mod+shift+o", "c", "g t"]) {
+      expect(isBrowserUnreachable(shortcut), shortcut).toBe(false);
+    }
+    expect(BROWSER_UNREACHABLE_SHORTCUTS).toContain("mod+w");
+  });
+
+  it("gives every action bound to an unreachable key a modifier alternate that works in a tab", () => {
+    for (const action of ACTIONS) {
+      if (!action.shortcuts.some((s) => isBrowserUnreachable(s))) continue;
+      const alternate = action.shortcuts.find((s) => !isBrowserUnreachable(s) && !isBareShortcut(s));
+      expect(alternate, action.id).toBeDefined();
+    }
+  });
+
+  it("shows the IDE key in a desktop shell and the reachable alternate in a browser tab", () => {
+    expect(primaryShortcut("thread.new", { inBrowserTab: false })).toBe("mod+n");
+    expect(primaryShortcut("thread.new", { inBrowserTab: true })).toBe("mod+shift+o");
+    expect(primaryShortcut("palette.open", { inBrowserTab: true })).toBe("mod+k");
   });
 });

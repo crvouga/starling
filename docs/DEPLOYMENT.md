@@ -49,7 +49,7 @@ Create GitHub Environments `production` and `staging` (secrets/vars below may be
 | `CLERK_SECRET_KEY`, `CLERK_JWT_KEY` | secrets | Clerk backend API and networkless JWT verification. Synced to the Worker. |
 | `GH_WEBHOOK_SECRET` | secret | Synced to the Worker as `GITHUB_WEBHOOK_SECRET` (GitHub forbids secret names starting with `GITHUB_`). `openssl rand -hex 32`. |
 | `PREVIEW_SIGNING_SECRET` | secret | Preview ticket HMAC key. `openssl rand -hex 32`. |
-| `HEROUI_AUTH_TOKEN` | secret, optional | Licensed `@heroui-pro/react`; falls back to OSS HeroUI. |
+| `HEROUI_AUTH_TOKEN` | secret | Licensed `@heroui-pro/react` (the chat UI). Required: `npm ci` installs only a stub without it and the build fails. |
 | `VITE_CLERK_PUBLISHABLE_KEY` | var | Public Clerk key (`pk_live_...` / `pk_test_...`); baked into the SPA and passed as `CLERK_PUBLISHABLE_KEY`. |
 | `MACHINES_CF_ZONE_ID` | var, optional | Zone id of `starling.codes` (DNS for machine hostnames). When unset, `main.yml` looks it up with `CLOUDFLARE_API_TOKEN`. |
 | `OPENSANDBOX_IMAGE_REF` | var | `docker.io/opensandbox/server@sha256:<digest>`. **Must be digest-pinned**; the deploy fails otherwise. |

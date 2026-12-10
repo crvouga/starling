@@ -1,6 +1,7 @@
 import {
   resolveWorkersAiModelSpec,
   WORKERS_AI_DEFAULT_MODEL_SPEC,
+  workersAiModelChain,
 } from "./ai-config.ts";
 
 export const MIN_MONTHLY_BUDGET_USD = 1;
@@ -427,8 +428,13 @@ export function roundUsd(value: number): number {
 
 /** Upper bound on one agent run's inference cost, reserved before the run starts. */
 export function estimateRunReservationUsd(maxTokens: number, model?: string): number {
-  const spec = resolveWorkersAiModelSpec(model);
-  const perToken = Math.max(spec.inputUsdPerMillion, spec.outputUsdPerMillion);
+  // A run may fall back to another model when its own is out of capacity: reserve for the priciest.
+  const perToken = Math.max(
+    ...workersAiModelChain(resolveWorkersAiModelSpec(model).id).map((id) => {
+      const spec = resolveWorkersAiModelSpec(id);
+      return Math.max(spec.inputUsdPerMillion, spec.outputUsdPerMillion);
+    }),
+  );
   return roundUsd((Math.max(0, maxTokens) / 1_000_000) * perToken);
 }
 

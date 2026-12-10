@@ -15,7 +15,10 @@ import { extname, join, resolve, sep } from "node:path";
 import { startLocalServer } from "../src/local/server.ts";
 
 const args = process.argv.slice(2);
-const flag = (name: string) => args[args.indexOf(name) + 1];
+const flag = (name: string): string | undefined => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+};
 const port = Number(flag("--port") ?? process.env.PORT ?? 8787);
 const previewPort = Number(flag("--preview-port") ?? process.env.PREVIEW_PORT ?? 8788);
 const built = args.includes("--built");
@@ -88,6 +91,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("Failed to start Starling local:", err);
+  console.error(`Failed to start Starling local: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 });

@@ -1472,23 +1472,31 @@ export class UserStore {
     const totalTokens = op.inputTokens + op.cachedInputTokens + op.outputTokens;
     const stepsDelta = op.stepsExecuted ?? (totalTokens > 0 ? 1 : 0);
     const runsDelta = op.stepsExecuted === 0 && totalTokens === 0 ? 0 : 1;
-    const runAiUsd = estimateWorkersAiInferenceUsd({
-      inputTokens: op.inputTokens,
-      cachedInputTokens: op.cachedInputTokens,
-      outputTokens: op.outputTokens,
-      model,
-    });
-    this.recordUsage({
-      model,
-      agentRuns: runsDelta,
-      agentSteps: stepsDelta,
-      agentInputTokens: op.inputTokens,
-      agentCachedInputTokens: op.cachedInputTokens,
-      agentOutputTokens: op.outputTokens,
-      doRequests: op.doRequests ?? 1,
-      doDurationGbSec: op.doDurationGbSec ?? 0,
-      doSqliteRowsWritten: op.doSqliteRowsWritten ?? 2,
-      doSqliteRowsRead: op.doSqliteRowsRead ?? 4,
+    // A run that fell back to another model is priced and counted per serving model.
+    const servedBy = op.usageByModel?.length
+      ? op.usageByModel
+      : [{ model, inputTokens: op.inputTokens, cachedInputTokens: op.cachedInputTokens, outputTokens: op.outputTokens }];
+    let runAiUsd = 0;
+    servedBy.forEach((part, index) => {
+      runAiUsd += estimateWorkersAiInferenceUsd({
+        inputTokens: part.inputTokens,
+        cachedInputTokens: part.cachedInputTokens,
+        outputTokens: part.outputTokens,
+        model: part.model,
+      });
+      const firstPart = index === 0;
+      this.recordUsage({
+        model: part.model,
+        agentRuns: firstPart ? runsDelta : 0,
+        agentSteps: firstPart ? stepsDelta : 0,
+        agentInputTokens: part.inputTokens,
+        agentCachedInputTokens: part.cachedInputTokens,
+        agentOutputTokens: part.outputTokens,
+        doRequests: firstPart ? (op.doRequests ?? 1) : 0,
+        doDurationGbSec: firstPart ? (op.doDurationGbSec ?? 0) : 0,
+        doSqliteRowsWritten: firstPart ? (op.doSqliteRowsWritten ?? 2) : 0,
+        doSqliteRowsRead: firstPart ? (op.doSqliteRowsRead ?? 4) : 0,
+      });
     });
     if (meta) {
       this.#sql.exec(
