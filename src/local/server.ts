@@ -62,6 +62,23 @@ async function writeWebResponse(res: ServerResponse, webRes: Response): Promise<
   res.end(webRes.body ? Buffer.from(await webRes.arrayBuffer()) : undefined);
 }
 
+/** Listen, turning "port taken" into one readable error instead of an unhandled 'error' event. */
+function listen(server: ReturnType<typeof createServer>, port: number, host: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", (err: NodeJS.ErrnoException) => {
+      reject(
+        err.code === "EADDRINUSE"
+          ? new Error(
+              `Port ${port} on ${host} is already in use (another Starling may be running). ` +
+                `Stop it (\`ss -ltnp | grep :${port}\` shows the PID) or pass --port / --preview-port.`,
+            )
+          : err,
+      );
+    });
+    server.listen(port, host, () => resolve());
+  });
+}
+
 const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
 
 /**
@@ -162,8 +179,8 @@ export async function startLocalServer(options: LocalServerOptions): Promise<Loc
   });
   preview.on("upgrade", (_req, socket) => socket.destroy()); // Preview WebSockets (HMR) are not proxied locally.
 
-  await new Promise<void>((r) => main.listen(options.port, host, r));
-  await new Promise<void>((r) => preview.listen(options.previewPort, host, r));
+  await listen(main, options.port, host);
+  await listen(preview, options.previewPort, host);
 
   return {
     cp,

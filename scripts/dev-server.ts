@@ -91,6 +91,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("Failed to start Starling local:", err);
+  console.error(`Failed to start Starling local: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 });

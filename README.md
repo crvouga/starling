@@ -16,17 +16,27 @@ Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **
 
 ## Quickstart (Localhost)
 
-Requires **Node.js `>= 22.12`** (verified on Node 24 and 26).
+Requires **Node.js `>= 22.12`** (verified on Node 24 and 26) and **Docker**.
+
+`npm run Localhost` runs the **production Worker against real development resources**: workerd via `wrangler dev` (User/Thread Durable Objects, sync, the agent loop), **Clerk** sign-in with GitHub (development instance), the real **GitHub API** with your token, **Cloudflare Workers AI** on your account, and sandboxes as **Cloudflare Containers in local Docker**. State persists in `.wrangler/real-dev/state` (`--fresh` wipes it).
+
+One-time setup (the script checks each step and prints the fix):
 
 ```bash
-npm install
-npm run Localhost
+npm ci
+npx wrangler login                     # Workers AI runs (and bills) on your Cloudflare account
+cat > .dev.vars <<'VARS'               # gitignored; Clerk -> app_3NDv5ePG46m06SIFWzAEdUqx9oY -> Development -> API keys
+CLERK_PUBLISHABLE_KEY=pk_test_...
+CLERK_SECRET_KEY=sk_test_...
+VARS
+npm run Localhost                      # http://localhost:8787
 ```
 
-Open `http://127.0.0.1:8787` and sign in via **Localhost Dev Mode** (or pull Clerk development keys locally with `npx -y clerk@latest link --app app_3NDv5ePG46m06SIFWzAEdUqx9oY && npx -y clerk@latest env pull`).
+Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI auto-settlement needs a deployed environment) and own-machine enrollment. The first sandbox builds `container/Dockerfile`, which takes a few minutes.
+
+`npm run Localhost:sim` is the in-process **simulation** used by the e2e tests: production `UserRuntime`/`ThreadRuntime` over `node:sqlite` with a scripted AI, temp-directory sandboxes, a fake GitHub and Localhost Dev Mode sign-in. It needs no accounts. The simulated agent understands `/exec <cmd>`, `/pr owner/repo#N`, `/delegate <task>` (spawns a sub-agent), `/ui` (renders an A2UI surface) and `/fail` (a failed run, shown inline).
 
 - **HeroUI Pro (optional)**: `@heroui-pro/react` is an optional dependency. If you hold a license, authenticate via `npx heroui-pro login` (or `HEROUI_AUTH_TOKEN`) before `npm install`; otherwise [`vite.config.ts`](vite.config.ts) automatically uses the MIT-licensed HeroUI v3 OSS kit ([`src/web/ui/oss-kit.tsx`](src/web/ui/oss-kit.tsx)).
-- **Local server**: `npm run Localhost` runs the production `UserRuntime`/`ThreadRuntime` in-process (`src/local/`) with a scripted AI and temp-directory sandboxes; it is a simulation of Cloudflare, not Cloudflare. The simulated agent understands `/exec <cmd>`, `/pr owner/repo#N`, `/delegate <task>` (spawns a sub-agent), `/ui` (renders an A2UI surface) and `/fail` (a failed run, shown inline).
 - **Built-in AI**: Starling runs exclusively on Cloudflare Workers AI—no third-party AI SDKs or user-supplied API keys are required.
 
 ---
