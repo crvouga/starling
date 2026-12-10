@@ -585,7 +585,7 @@ export function CommandPalette(props: CommandPaletteProps) {
                 <span>Select</span>
               </span>
               <span className="ml-auto">
-                {platform === "mac" ? "⌘" : "Ctrl+"}P threads · {platform === "mac" ? "⌘" : "Ctrl+"}K palette · ? shortcuts
+                T threads · P palette · ? shortcuts
               </span>
             </div>
           </Modal.Dialog>

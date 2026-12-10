@@ -11,6 +11,7 @@ import {
   EMPTY_SEQUENCE,
   advanceSequence,
   isBareShortcut,
+  isBrowserReserved,
   isTypingTarget,
   parseShortcut,
   shortcutMatches,
@@ -93,7 +94,7 @@ export function KeyboardProvider(props: { readonly children: ReactNode }) {
         }
         return;
       }
-      // Shift alone does not cancel; any real key (⌘K, ⌥1, Esc …) means the user acted.
+      // Shift alone does not cancel; any real key (a browser shortcut, Esc …) means the user acted.
       if (e.key !== "Shift") hide();
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -128,6 +129,11 @@ export function KeyboardProvider(props: { readonly children: ReactNode }) {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.key === "Dead") return;
       if (e.key === "Shift" || e.key === "Meta" || e.key === "Control" || e.key === "Alt") return;
+      // Browser shortcuts (new tab, find, print, bookmarks, tab switching …) always reach the browser.
+      if (isBrowserReserved(e, platform)) {
+        if (sequenceRef.current.pending.length > 0) resetSequence();
+        return;
+      }
 
       const typing = isTypingTarget(e.target as HTMLElement | null);
       const overlayOpen = isOverlayOpen();

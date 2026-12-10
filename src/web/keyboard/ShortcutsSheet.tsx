@@ -4,7 +4,7 @@ import { useKeyboard } from "./keyboard-context.ts";
 import { ShortcutKeycaps } from "./Keycaps.tsx";
 import { formatShortcut } from "./keymap.ts";
 
-/** Full keyboard cheat sheet (`?` or ⌘/). Generated from the action catalog so it can never drift. */
+/** Full keyboard cheat sheet (`?`). Generated from the action catalog so it can never drift. */
 export function ShortcutsSheet() {
   const { sheetOpen, setSheetOpen, platform } = useKeyboard();
   const modifierLabel = platform === "mac" ? "⌘" : "Ctrl";
@@ -20,8 +20,9 @@ export function ShortcutsSheet() {
             <div className="flex items-center justify-between gap-3 border-b border-border/80 px-4 py-3">
               <Modal.Heading className="text-sm font-semibold">Keyboard shortcuts</Modal.Heading>
               <span className="text-[11px] text-muted">
-                Hold <b className="font-semibold text-foreground">{modifierLabel}</b> (or Alt) to reveal
-                shortcuts on screen
+                Single keys work when you are not typing (Esc leaves the composer). Browser shortcuts are
+                never taken over. Hold <b className="font-semibold text-foreground">{modifierLabel}</b> to see
+                them on screen
               </span>
             </div>
 

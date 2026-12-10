@@ -6,6 +6,11 @@
  *  - the shortcut labels shown by the Command Palette and context menus
  *
  * Handlers are registered at runtime by the workspace; the catalog only describes *what* can be bound.
+ *
+ * Starling lives in a browser tab, so it never takes over a browser shortcut (⌘/Ctrl+K, +P, +B, +N, +1…,
+ * Alt+1…, ⌘, …). Workspace shortcuts are bare keys and `g` sequences that only fire when you are not
+ * typing (Gmail / GitHub style); the composer's Enter / ⌘Enter / Esc are the only exceptions.
+ * `tests/keymap.test.ts` checks every entry against `BROWSER_RESERVED_SHORTCUTS`.
  */
 
 export type ActionGroup = "Navigate" | "Threads" | "Thread" | "Resources" | "View" | "Help";
@@ -28,7 +33,7 @@ export const ACTIONS = [
     title: "Command palette",
     description: "Search threads, resources, and run any command",
     group: "Navigate",
-    shortcuts: ["mod+k"],
+    shortcuts: ["p"],
     hiddenFromPalette: true,
   },
   {
@@ -36,42 +41,42 @@ export const ACTIONS = [
     title: "Go to thread…",
     description: "Quick-switch to any thread by name",
     group: "Navigate",
-    shortcuts: ["mod+p", "/"],
+    shortcuts: ["t"],
   },
   {
     id: "pane.focusThreads",
     title: "Focus Threads",
     description: "Move keyboard focus into the Threads list",
     group: "Navigate",
-    shortcuts: ["alt+1", "g t"],
+    shortcuts: ["g t"],
   },
   {
     id: "pane.focusThread",
     title: "Focus Thread composer",
     description: "Move keyboard focus to the message composer",
     group: "Navigate",
-    shortcuts: ["alt+2", "g c", "i"],
+    shortcuts: ["i", "g c"],
   },
   {
     id: "pane.focusResources",
     title: "Focus Resources",
     description: "Move keyboard focus into the Resources list",
     group: "Navigate",
-    shortcuts: ["alt+3", "g r"],
+    shortcuts: ["g r"],
   },
   {
     id: "thread.prev",
     title: "Previous thread",
     description: "Open the thread above the current one",
     group: "Navigate",
-    shortcuts: ["alt+arrowup", "["],
+    shortcuts: ["["],
   },
   {
     id: "thread.next",
     title: "Next thread",
     description: "Open the thread below the current one",
     group: "Navigate",
-    shortcuts: ["alt+arrowdown", "]"],
+    shortcuts: ["]"],
   },
   {
     id: "thread.nextAttention",
@@ -87,7 +92,7 @@ export const ACTIONS = [
     title: "New thread",
     description: "Start a fresh conversation",
     group: "Threads",
-    shortcuts: ["mod+shift+n", "c"],
+    shortcuts: ["c"],
   },
 
   // ---- Thread -------------------------------------------------------------
@@ -96,49 +101,49 @@ export const ACTIONS = [
     title: "Settle thread",
     description: "Mark active thread as settled",
     group: "Thread",
-    shortcuts: ["mod+shift+e", "e"],
+    shortcuts: ["e"],
   },
   {
     id: "thread.reopen",
     title: "Reopen thread",
     description: "Reactivate this settled thread",
     group: "Thread",
-    shortcuts: ["mod+shift+e", "e"],
+    shortcuts: ["e"],
   },
   {
     id: "thread.snooze",
     title: "Snooze thread…",
     description: "Choose when this thread should wake up",
     group: "Thread",
-    shortcuts: ["mod+shift+h", "s"],
+    shortcuts: ["s"],
   },
   {
     id: "thread.wake",
     title: "Wake thread",
     description: "Move thread back out of Snoozed",
     group: "Thread",
-    shortcuts: ["mod+shift+h", "s"],
+    shortcuts: ["s"],
   },
   {
     id: "run.stop",
     title: "Stop active run",
     description: "Interrupt the agent run that is in progress",
     group: "Thread",
-    shortcuts: ["mod+shift+x"],
+    shortcuts: ["x"],
   },
   {
     id: "approval.approve",
     title: "Approve request",
     description: "Approve the first pending agent approval",
     group: "Thread",
-    shortcuts: ["alt+y"],
+    shortcuts: ["y"],
   },
   {
     id: "approval.deny",
     title: "Deny request",
     description: "Deny the first pending agent approval",
     group: "Thread",
-    shortcuts: ["alt+n"],
+    shortcuts: ["n"],
   },
   {
     id: "composer.send",
@@ -171,7 +176,7 @@ export const ACTIONS = [
     title: "Add resource…",
     description: "Attach a repository, file, pull request, issue, emulator, or URL",
     group: "Resources",
-    shortcuts: ["alt+shift+a"],
+    shortcuts: ["a"],
   },
 
   // ---- View ---------------------------------------------------------------
@@ -180,33 +185,33 @@ export const ACTIONS = [
     title: "Toggle Threads sidebar",
     description: "Show or hide the left Threads sidebar",
     group: "View",
-    shortcuts: ["mod+b"],
+    shortcuts: ["b"],
   },
   {
     id: "view.toggleResources",
     title: "Toggle Resources pane",
     description: "Show or hide the right Resources pane",
     group: "View",
-    shortcuts: ["mod+."],
+    shortcuts: ["shift+b"],
   },
   {
     id: "view.zen",
     title: "Toggle Zen mode",
     description: "Hide both sidebars to focus on the conversation",
     group: "View",
-    shortcuts: ["mod+\\"],
+    shortcuts: ["z"],
   },
   {
     id: "view.theme",
     title: "Toggle Light/Dark theme",
     description: "Switch appearance",
     group: "View",
-    shortcuts: ["mod+shift+l"],
+    shortcuts: ["g l"],
   },
   {
     id: "view.hints",
     title: "Always show shortcut hints",
-    description: "Pin keyboard hint badges on screen (otherwise hold the modifier key)",
+    description: "Pin keyboard hint badges on screen (otherwise hold ⌘ / Ctrl)",
     group: "View",
     shortcuts: [],
   },
@@ -215,14 +220,14 @@ export const ACTIONS = [
     title: "Open Usage & Limits",
     description: "Live Cloudflare, sandbox, agent, and model spend against your monthly budget",
     group: "View",
-    shortcuts: ["mod+shift+u", "g u"],
+    shortcuts: ["g u"],
   },
   {
     id: "app.settings",
     title: "Open Settings",
     description: "Connections, preferences, and usage limits",
     group: "View",
-    shortcuts: ["mod+,"],
+    shortcuts: ["g s"],
   },
 
   // ---- Help ---------------------------------------------------------------
@@ -231,7 +236,7 @@ export const ACTIONS = [
     title: "Keyboard shortcuts",
     description: "Show every shortcut in the workspace",
     group: "Help",
-    shortcuts: ["?", "mod+/"],
+    shortcuts: ["?"],
   },
 ] as const satisfies readonly ActionDef[];
 

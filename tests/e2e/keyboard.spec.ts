@@ -46,17 +46,45 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(hints).toBeVisible();
     // New-thread, settings, usage, pane titles … all get a badge.
     await expect(hints.locator("kbd")).not.toHaveCount(0);
-    await expect(hints).toContainText("N");
+    await expect(hints).toContainText("C");
 
     await page.keyboard.up("Control");
     await expect(hints).toHaveCount(0);
 
-    // A real shortcut (Ctrl+K) must never leave hints stuck on screen.
+    // Pressing a key while holding the modifier (a browser shortcut) hides the hints immediately.
     await page.keyboard.down("Control");
-    await page.keyboard.press("k");
-    await page.keyboard.up("Control");
-    await expect(page.getByRole("textbox", { name: "Command palette search" })).toBeVisible();
+    await expect(hints).toBeVisible();
+    await page.keyboard.press("F7");
     await expect(hints).toHaveCount(0);
+    await page.keyboard.up("Control");
+  });
+
+  test("browser shortcuts are never taken over", async ({ page }) => {
+    await signIn(page);
+    await page.getByLabel("Message composer").press("Escape");
+    // Each of these used to be (or could be mistaken for) a workspace shortcut. The page must not
+    // swallow them: no handler runs and the event is left for the browser (not default-prevented).
+    const swallowed = await page.evaluate(() => {
+      const presses: [string, KeyboardEventInit][] = [
+        ["k", { ctrlKey: true }],
+        ["p", { ctrlKey: true }],
+        ["b", { ctrlKey: true }],
+        ["N", { ctrlKey: true, shiftKey: true }],
+        ["1", { altKey: true, code: "Digit1" } as KeyboardEventInit],
+        [",", { ctrlKey: true }],
+        ["/", {}],
+      ];
+      return presses
+        .map(([key, init]) => {
+          const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+          document.body.dispatchEvent(ev);
+          return ev.defaultPrevented ? key : null;
+        })
+        .filter(Boolean);
+    });
+    expect(swallowed).toEqual([]);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.locator('aside[aria-label="Threads"]')).toBeVisible();
   });
 
   test("? opens the generated shortcut cheat sheet", async ({ page }) => {
@@ -81,19 +109,17 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 
-  test("Alt+1/2/3 and g-sequences move focus between panes", async ({ page }) => {
+  test("g-sequences and I move focus between panes", async ({ page }) => {
     await signIn(page);
     const threadsAside = page.locator('aside[aria-label="Threads"]');
     const resourcesAside = page.locator('aside[aria-label="Resources"]');
     const composer = page.getByLabel("Message composer");
 
-    await page.keyboard.press("Alt+1");
+    await composer.press("Escape");
+    await page.keyboard.press("g");
+    await page.keyboard.press("t");
     await expect(threadsAside.locator(":focus")).toHaveCount(1);
-
-    await page.keyboard.press("Alt+3");
-    await expect(resourcesAside.locator(":focus")).toHaveCount(1);
-
-    await page.keyboard.press("Alt+2");
+    await page.keyboard.press("i");
     await expect(composer).toBeFocused();
 
     await composer.press("Escape");
@@ -127,7 +153,9 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     // Only one item per pane is in the Tab order.
     await expect(threadsAside.locator('[data-kb-item][tabindex="0"]')).toHaveCount(1);
 
-    await page.keyboard.press("Alt+1");
+    await page.getByLabel("Message composer").press("Escape");
+    await page.keyboard.press("g");
+    await page.keyboard.press("t");
     await expect(threadsAside.locator("[data-thread-id]:focus")).toHaveCount(1);
     const focusedId = await threadsAside.locator(":focus").getAttribute("data-thread-id");
     expect(focusedId).toBeTruthy();
@@ -156,24 +184,20 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(page.getByLabel("Message composer")).toBeFocused();
   });
 
-  test("Alt+Up/Down and [ ] switch threads from anywhere", async ({ page }) => {
+  test("[ and ] switch threads once focus leaves the composer", async ({ page }) => {
     await signIn(page);
     const title = page.locator('main[aria-label="Thread"] h1');
     const first = (await title.innerText()).trim();
 
-    // From inside the composer (typing context): modifier combos still work.
+    // Typing in the composer: brackets are just text.
     await page.getByLabel("Message composer").click();
-    await page.keyboard.press("Alt+ArrowDown");
-    await expect(title).not.toHaveText(first);
-    const second = (await title.innerText()).trim();
-
-    await page.keyboard.press("Alt+ArrowUp");
+    await page.keyboard.press("]");
     await expect(title).toHaveText(first);
+    await page.getByLabel("Message composer").fill("");
 
-    // Bare bracket keys work once focus leaves the composer.
     await page.getByLabel("Message composer").press("Escape");
     await page.keyboard.press("]");
-    await expect(title).toHaveText(second);
+    await expect(title).not.toHaveText(first);
     await page.keyboard.press("[");
     await expect(title).toHaveText(first);
   });
@@ -214,7 +238,9 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     const snoozedRegion = threadsAside.getByRole("region", { name: "Snoozed" });
     const before = Number((await snoozedRegion.getByRole("button", { name: /Snoozed/ }).first().innerText()).match(/\d+/)?.[0] ?? "0");
 
-    await page.keyboard.press("Alt+1");
+    await page.getByLabel("Message composer").press("Escape");
+    await page.keyboard.press("g");
+    await page.keyboard.press("t");
     await expect(threadsAside.locator("[data-thread-id]:focus")).toHaveCount(1);
     await page.keyboard.press("s");
     const menu = page.getByRole("menu");
@@ -231,7 +257,9 @@ test.describe("Keyboard-first workspace (desktop)", () => {
   test("resources pane: add menu is keyboard operable and inserts a mention prefix", async ({ page }) => {
     await signIn(page);
     const resourcesAside = page.locator('aside[aria-label="Resources"]');
-    await page.keyboard.press("Alt+3");
+    await page.getByLabel("Message composer").press("Escape");
+    await page.keyboard.press("g");
+    await page.keyboard.press("r");
     await expect(resourcesAside.locator(":focus")).toHaveCount(1);
     await page.keyboard.press("a");
     const menu = page.getByRole("menu", { name: /Add resource/i });
@@ -244,13 +272,14 @@ test.describe("Keyboard-first workspace (desktop)", () => {
 
   test("palette lists shortcut labels for commands and runs focus commands", async ({ page }) => {
     await signIn(page);
-    await page.keyboard.press("Control+k");
+    await page.getByLabel("Message composer").press("Escape");
+    await page.keyboard.press("p");
     const input = page.getByRole("textbox", { name: "Command palette search" });
     await input.fill("is:action focus");
     const results = page.getByRole("listbox", { name: "Command palette results" });
     const focusThreads = results.getByRole("option", { name: /Focus Threads/ });
     await expect(focusThreads).toBeVisible();
-    await expect(focusThreads).toContainText(/Alt\+1|⌥1/);
+    await expect(focusThreads).toContainText(/G\s*then\s*T/i);
     await focusThreads.click();
     await expect(page.locator('aside[aria-label="Threads"]').locator(":focus")).toHaveCount(1);
   });
@@ -261,10 +290,11 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     const resourcesAside = page.locator('aside[aria-label="Resources"]');
     await expect(threadsAside).toBeVisible();
     await expect(resourcesAside).toBeVisible();
-    await page.keyboard.press("Control+\\");
+    await page.getByLabel("Message composer").press("Escape");
+    await page.keyboard.press("z");
     await expect(threadsAside).toBeHidden();
     await expect(resourcesAside).toBeHidden();
-    await page.keyboard.press("Control+\\");
+    await page.keyboard.press("z");
     await expect(threadsAside).toBeVisible();
     await expect(resourcesAside).toBeVisible();
   });

@@ -9,7 +9,7 @@ Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **
 ## 3-Step Onboarding
 
 1. **Sign in with GitHub** — Single sign-in via Clerk (`app_3NDv5ePG46m06SIFWzAEdUqx9oY`) authenticates your session and authorizes GitHub access (`repo`, `workflow`, `read:org`, `read:user`, `user:email`). Zero API keys to paste.
-2. **Create a thread** — Click **+** (or press `⌘⇧N`) and optionally attach stateful resources inline (`@repo:owner/name`, `@pr:owner/name#12`, `@issue:owner/name#7`, `@file:src/app.ts`, `@emulator:postgres`, `@url:https://...`).
+2. **Create a thread** — Click **+** (or press `C`) and optionally attach stateful resources inline (`@repo:owner/name`, `@pr:owner/name#12`, `@issue:owner/name#7`, `@file:src/app.ts`, `@emulator:postgres`, `@url:https://...`).
 3. **Send a message** — Built-in **Cloudflare Workers AI** (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`) begins working immediately with live streaming, deterministic thread status tracking, and resources that open directly in browser tabs.
 
 ---
@@ -37,26 +37,27 @@ Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI 
 
 ## Keyboard-First IDE
 
-Every workspace action is reachable without a mouse, and every shortcut is discoverable on screen:
+Every workspace action is reachable without a mouse, and Starling never takes over a browser shortcut: it lives in a tab next to your other tabs, so `⌘/Ctrl+T`, `+K`, `+P`, `+B`, `+F`, `+1…9`, `Alt+1…9`, `⌘,`, Firefox's `/` quick find and the rest always reach the browser. Workspace shortcuts are single keys and `G` sequences (Gmail / GitHub style). They fire only when you are not typing in a text field and no dialog or menu is open; press `Esc` to leave the composer first. The browser-reserved list lives in [`src/web/keyboard/keymap.ts`](src/web/keyboard/keymap.ts). The dispatcher always lets those keys through, and `tests/keymap.test.ts` fails if the catalog binds one.
 
-- **Hold `⌘` (macOS) / `Ctrl` (Windows, Linux) or `Alt` for ~⅓ s** — shortcut badges appear on top of every control; release (or press any key) to hide them. Run *Always show shortcut hints* from `⌘K` to pin them on permanently.
-- **`?` or `⌘/`** — full cheat sheet, generated from the same catalog ([`src/web/keyboard/catalog.ts`](src/web/keyboard/catalog.ts)) that drives the key dispatcher, so it cannot drift.
-- **Right-click / `M` / Menu key / `Shift+F10`** — context menus on threads, resources, sections, messages and the conversation background; menus support arrow keys, `→`/`←` for submenus, single-key hotkeys, and `Esc`.
+- **Hold `⌘` (macOS) / `Ctrl` (Windows, Linux) for ~⅓ s**: shortcut badges appear on top of every control. Release (or press any key) to hide them. Run *Always show shortcut hints* from the palette (`P`) to pin them on permanently.
+- **`?`**: full cheat sheet, generated from the same catalog ([`src/web/keyboard/catalog.ts`](src/web/keyboard/catalog.ts)) that drives the key dispatcher, so it cannot drift.
+- **Right-click / `M` / Menu key / `Shift+F10`**: context menus on threads, resources, sections, messages and the conversation background. Menus support arrow keys, `→`/`←` for submenus, single-key hotkeys, and `Esc`.
 
 | Keys | Action |
 | --- | --- |
-| `⌘K` · `⌘P` / `/` | Command palette · go to thread |
-| `⌥1` / `⌥2` / `⌥3` (or `G T` / `G C` / `G R`) | Focus Threads / composer / Resources |
-| `⌥↑` `⌥↓` (or `[` `]`) | Previous / next thread, from anywhere (even while typing) |
+| `P` · `T` | Command palette · go to thread |
+| `G T` / `I` or `G C` / `G R` | Focus Threads / composer / Resources |
+| `[` `]` | Previous / next thread |
 | `G A` | Next thread needing Attention |
-| `⌘⇧N` / `C` | New thread |
-| `⌘⇧E` / `E` | Settle or reopen · `⌘⇧H` / `S` snooze or wake |
-| `⌘⇧X` · `⌥Y` / `⌥N` | Stop run · approve / deny the pending request |
-| `⌘B` · `⌘.` · `⌘\` | Toggle Threads · Resources · Zen mode (hide both) |
+| `C` | New thread |
+| `E` · `S` | Settle or reopen · snooze or wake |
+| `X` · `Y` / `N` | Stop run · approve / deny the pending request |
+| `B` · `Shift+B` · `Z` | Toggle Threads · Resources · Zen mode (hide both) |
+| `G S` · `G U` · `G L` | Settings · Usage · light/dark theme |
 | `Enter` / `⌘Enter` / `Esc` (composer) | Send or queue · steer · leave composer for the conversation |
-| `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists |
+| `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists (`J K` scroll the conversation) |
 
-On macOS `mod` is `⌘` and `alt` is `⌥`; elsewhere they are `Ctrl` and `Alt`. Bare-key shortcuts (`C`, `E`, `G T`, `[`, …) only fire when you are not typing in a text field and no dialog or menu is open. Only one row per list is in the Tab order, so `Tab` hops between panes instead of walking every thread.
+Only one row per list is in the Tab order, so `Tab` hops between panes instead of walking every thread.
 
 ---
 

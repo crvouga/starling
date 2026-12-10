@@ -45,6 +45,7 @@ import { useThreadSubscription } from "../../sync/react.tsx";
 import { ConversationFeed } from "./ConversationFeed.tsx";
 import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
 import { snoozeEntries } from "./thread-menu.tsx";
+import { useActionShortcut } from "../keyboard/keyboard-context.ts";
 import { ICON_BUTTON_CLASS, IconButton, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
 
 interface ThreadPaneProps {
@@ -110,6 +111,8 @@ function normalizeSection(section: string): ThreadSection {
 
 export function ThreadPane(props: ThreadPaneProps) {
   const { thread } = props;
+  const toggleThreadsShortcut = useActionShortcut("view.toggleThreads");
+  const toggleResourcesShortcut = useActionShortcut("view.toggleResources");
   // Opening a thread loads ONLY this conversation (cached rows show instantly) and keeps it live
   // while mounted; switching away closes its socket. Token streaming arrives as an in-memory overlay.
   const conversation = useThreadSubscription(thread?.id ?? null);
@@ -273,7 +276,7 @@ export function ThreadPane(props: ThreadPaneProps) {
           label="Toggle threads sidebar"
           shortcutId="view.toggleThreads"
           icon={PanelLeft}
-          tooltip="Threads (⌘B)"
+          tooltip={`Threads (${toggleThreadsShortcut})`}
           active={props.threadsPaneOpen}
           onPress={props.onToggleThreadsPane}
         />
@@ -365,7 +368,7 @@ export function ThreadPane(props: ThreadPaneProps) {
             label="Toggle resources pane"
             shortcutId="view.toggleResources"
             icon={Layers}
-            tooltip="Resources (⌘.)"
+            tooltip={`Resources (${toggleResourcesShortcut})`}
             active={props.resourcesPaneOpen}
             badge={thread?.resources.length}
             onPress={props.onToggleResourcesPane}

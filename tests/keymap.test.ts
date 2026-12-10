@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { ACTIONS, getAction, primaryShortcut } from "../src/web/keyboard/catalog.ts";
 import {
+  BROWSER_RESERVED_SHORTCUTS,
   EMPTY_SEQUENCE,
   advanceSequence,
   chordKeycaps,
+  conflictsWithBrowser,
   detectPlatform,
   eventKeyToken,
   formatShortcut,
   isBareShortcut,
+  isBrowserReserved,
   isTypingTarget,
   parseShortcut,
   shortcutKeycaps,
@@ -165,8 +168,50 @@ describe("action catalog integrity", () => {
   });
 
   it("looks actions up by id", () => {
-    expect(getAction("palette.open")?.shortcuts[0]).toBe("mod+k");
-    expect(primaryShortcut("thread.new")).toBe("mod+shift+n");
+    expect(getAction("palette.open")?.shortcuts[0]).toBe("p");
+    expect(primaryShortcut("thread.new")).toBe("c");
     expect(primaryShortcut("nope")).toBeUndefined();
+  });
+});
+
+describe("browser compatibility (Starling is one tab among many)", () => {
+  /** Modifier shortcuts that are allowed because no browser uses them: the composer's steer key. */
+  const MODIFIER_ALLOWLIST = new Set(["mod+enter"]);
+
+  it("never binds a browser or OS shortcut", () => {
+    for (const action of ACTIONS) {
+      for (const shortcut of action.shortcuts) {
+        expect(conflictsWithBrowser(shortcut), `${action.id}: ${shortcut}`).toBe(false);
+      }
+    }
+  });
+
+  it("uses bare keys (inactive while typing) for everything except the composer's own keys", () => {
+    for (const action of ACTIONS) {
+      for (const shortcut of action.shortcuts) {
+        if (!isBareShortcut(shortcut)) expect(MODIFIER_ALLOWLIST.has(shortcut), `${action.id}: ${shortcut}`).toBe(true);
+      }
+    }
+  });
+
+  it("recognises the browser's own shortcuts on every platform", () => {
+    for (const platform of ["mac", "other"] as const) {
+      const mod = platform === "mac" ? { metaKey: true } : { ctrlKey: true };
+      for (const key of ["t", "n", "w", "k", "p", "b", "f", "l", "r", "1", "9", ",", "."]) {
+        expect(isBrowserReserved(ev(key, mod), platform), `${platform} mod+${key}`).toBe(true);
+      }
+      expect(isBrowserReserved(ev("N", { ...mod, shiftKey: true }), platform)).toBe(true); // private window
+      expect(isBrowserReserved(ev("Tab", { ctrlKey: true }), platform)).toBe(true);
+      expect(isBrowserReserved(ev("ArrowLeft", { altKey: true }), platform)).toBe(true); // back
+      // Firefox quick find.
+      expect(isBrowserReserved(ev("/"), platform)).toBe(true);
+      // Linux tab switching (Alt+digit), resolved from the physical key.
+      expect(isBrowserReserved({ ...ev("1", { altKey: true }), code: "Digit1" }, platform)).toBe(true);
+      // App keys stay free.
+      expect(isBrowserReserved(ev("c"), platform)).toBe(false);
+      expect(isBrowserReserved(ev("?", { shiftKey: true }), platform)).toBe(false);
+      expect(isBrowserReserved(ev("Enter", mod), platform)).toBe(false);
+    }
+    expect(BROWSER_RESERVED_SHORTCUTS.length).toBeGreaterThan(50);
   });
 });

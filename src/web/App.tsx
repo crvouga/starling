@@ -55,6 +55,7 @@ import {
   useKeyboard,
   type ActionHandlers,
 } from "./keyboard/keyboard-context.ts";
+import { primaryShortcut } from "./keyboard/catalog.ts";
 import { KeyboardProvider } from "./keyboard/KeyboardProvider.tsx";
 import { focusPaneItem } from "./keyboard/list-navigation.ts";
 import { IconButton } from "./ui/icons.tsx";
@@ -1043,21 +1044,21 @@ function WorkspaceShell(props: WorkspaceProps) {
       {
         id: "toggle-threads",
         label: "Toggle Threads sidebar",
-        shortcut: "mod+b",
+        shortcut: primaryShortcut("view.toggleThreads"),
         onSelect: handleToggleThreadsSidebar,
       },
       {
         id: "toggle-resources",
         label: "Toggle Resources pane",
-        shortcut: "mod+.",
+        shortcut: primaryShortcut("view.toggleResources"),
         onSelect: handleToggleResourcesSidebar,
       },
-      { id: "zen", label: "Toggle Zen mode", shortcut: "mod+\\", onSelect: toggleZenMode },
+      { id: "zen", label: "Toggle Zen mode", shortcut: primaryShortcut("view.zen"), onSelect: toggleZenMode },
       { id: "sep-view", type: "separator" },
-      { id: "theme", label: "Toggle Light/Dark theme", shortcut: "mod+shift+l", onSelect: handleToggleTheme },
-      { id: "shortcuts", label: "Keyboard shortcuts", shortcut: "?", onSelect: () => keyboard.setSheetOpen(true) },
-      { id: "usage", label: "Usage & limits", shortcut: "mod+shift+u", onSelect: () => openSettings("usage") },
-      { id: "settings", label: "Open Settings", shortcut: "mod+,", onSelect: () => openSettings("account") },
+      { id: "theme", label: "Toggle Light/Dark theme", shortcut: primaryShortcut("view.theme"), onSelect: handleToggleTheme },
+      { id: "shortcuts", label: "Keyboard shortcuts", shortcut: primaryShortcut("app.shortcuts"), onSelect: () => keyboard.setSheetOpen(true) },
+      { id: "usage", label: "Usage & limits", shortcut: primaryShortcut("app.usage"), onSelect: () => openSettings("usage") },
+      { id: "settings", label: "Open Settings", shortcut: primaryShortcut("app.settings"), onSelect: () => openSettings("account") },
     ],
     [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleZenMode, handleToggleTheme, keyboard],
   );
@@ -1619,7 +1620,7 @@ function WorkspaceShell(props: WorkspaceProps) {
         )}
       </div>
 
-      {/* Command Palette (⌘K / ⌘P) */}
+      {/* Command Palette (P / T) */}
       <CommandPalette
         isOpen={paletteOpen}
         onOpenChange={setPaletteOpen}
