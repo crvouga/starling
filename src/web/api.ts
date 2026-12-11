@@ -1,3 +1,4 @@
+import { MAX_UPLOAD_BYTES, type UploadRecord } from "../domain/uploads.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import type {
   LocalWebhookSimulationInput,
@@ -77,7 +78,41 @@ export interface AutomationCredentialSummary {
  * GitHub repo discovery, and privileged compute / automation controls.
  * All domain reads and writes flow exclusively through local SQLite (`useQuery` / `useMutation`).
  */
+/**
+ * Uploads one file to the signed-in user's own tenant prefix in R2 (raw body, name in the query).
+ * Rejects with the server's message (too large, empty, signed out).
+ */
+async function uploadFile(file: File): Promise<UploadRecord> {
+  const headers: Record<string, string> = { "content-type": file.type || "application/octet-stream" };
+  if (authTokenProvider) {
+    const token = await authTokenProvider().catch(() => null);
+    if (token) headers.authorization = `Bearer ${token}`;
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error(`${file.name} is larger than ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB`);
+  }
+  const res = await fetch(`/api/uploads?name=${encodeURIComponent(file.name || "file")}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers,
+    body: file,
+  });
+  const text = await res.text();
+  let data: unknown = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    /* not JSON: fall through to the status message */
+  }
+  if (!res.ok) {
+    const message = typeof data === "object" && data && "error" in data ? String((data as { error: unknown }).error) : `Upload failed (${res.status})`;
+    throw new Error(message);
+  }
+  return data as UploadRecord;
+}
+
 export const api = {
+  uploadFile,
   getMe: () => requestJson<MeResponse>("/api/me"),
   loginLocal: (login = "developer", name = "Local Developer") =>
     requestJson<{ ok: true; profile: UserProfile }>("/auth/local", {

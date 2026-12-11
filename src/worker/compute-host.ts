@@ -56,6 +56,8 @@ export interface OutboundProps {
   readonly via?: string;
 }
 const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
+/** After a timed-out command is killed, how long to wait for its output to end before returning without it. */
+const EXEC_KILL_GRACE_MS = 3_000;
 /** How long a started container may take to run its first command. A failed start ends the wait sooner. */
 const READY_ATTEMPTS = 120;
 const READY_DELAY_MS = 500;
@@ -144,12 +146,27 @@ export class ComputeHost extends DurableObject implements ComputeHostStub {
     const stdout = new CappedOutput(max);
     const stderr = new CappedOutput(max);
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      proc.kill(9);
-    }, options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS);
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    // Killing the process is not enough: a grandchild that inherited the pipes (a stuck `git`, a dev
+    // server started with `&`) keeps them open, and waiting for their end would hang the agent for
+    // as long as that grandchild lives. After a short grace the call returns what it has.
+    const abandoned = new Promise<"abandoned">((resolve) => {
+      killTimer = setTimeout(() => {
+        timedOut = true;
+        proc.kill(9);
+        killTimer = setTimeout(() => resolve("abandoned"), EXEC_KILL_GRACE_MS);
+      }, options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS);
+    });
     try {
-      const [, , exitCode] = await Promise.all([drain(proc.stdout, stdout), drain(proc.stderr, stderr), proc.exitCode]);
+      const finished = Promise.all([drain(proc.stdout, stdout), drain(proc.stderr, stderr), proc.exitCode]);
+      // Settle `finished` quietly if it loses the race, so a later pipe error is not an unhandled rejection.
+      finished.catch(() => undefined);
+      const outcome = await Promise.race([finished, abandoned]);
+      if (outcome === "abandoned") {
+        stderr.push(new TextEncoder().encode("\n[command timed out; its output stopped being collected after it was killed]"));
+        return { exitCode: 124, stdout: stdout.text(), stderr: stderr.text(), truncated: stdout.truncated || stderr.truncated };
+      }
+      const [, , exitCode] = outcome;
       if (timedOut) stderr.push(new TextEncoder().encode("\n[command timed out]"));
       return {
         exitCode: timedOut ? 124 : exitCode,
@@ -158,7 +175,7 @@ export class ComputeHost extends DurableObject implements ComputeHostStub {
         truncated: stdout.truncated || stderr.truncated,
       };
     } finally {
-      clearTimeout(timer);
+      clearTimeout(killTimer);
     }
   }
 

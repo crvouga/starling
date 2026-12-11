@@ -22,6 +22,8 @@ import type {
   StarlingControlPlane,
 } from "./control-plane.ts";
 import { handleEnrollRequest, isMachinesNotConfiguredMessage } from "./machines.ts";
+import { MAX_UPLOAD_BYTES, formatBytes } from "../domain/uploads.ts";
+import { UploadTooLargeError } from "./uploads.ts";
 
 const LOCAL_DEV_COOKIE_NAME = "starling_local_dev";
 const LOCAL_DEV_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -416,7 +418,16 @@ export function createStarlingApp(cp: StarlingControlPlane) {
       const dest = resolveResourceDestinationUrl(resource, threadId, "");
       if (!dest.startsWith("/resources/")) return c.redirect(dest, 302);
       let content = `State: ${resource.state}`;
-      if (resource.type === "artifact" && resource.metadata.artifactKey) {
+      let downloadHref: string | undefined;
+      let subtitle = resource.subtitle;
+      const uploadId = resource.metadata.artifactKey?.startsWith("upload:") ? resource.metadata.artifactKey.slice("upload:".length) : null;
+      if (resource.type === "artifact" && uploadId) {
+        const found = await cp.readUpload(auth.userId, uploadId);
+        if (!found) return c.text("File not found", 404);
+        downloadHref = `/api/uploads/${encodeURIComponent(uploadId)}`;
+        subtitle = `Uploaded file · ${formatBytes(found.record.size)} · ${found.record.contentType}`;
+        content = previewUploadText(found.record.contentType, found.body);
+      } else if (resource.type === "artifact" && resource.metadata.artifactKey) {
         try {
           const file = await cp.readThreadFile(auth.userId, threadId, resource.metadata.artifactKey);
           content = file ? file.content + (file.truncated ? "\n\n[Showing the first 256 KiB]" : "")
@@ -437,8 +448,9 @@ export function createStarlingApp(cp: StarlingControlPlane) {
       return c.html(
         renderStandaloneResourceHtml({
           title: resource.displayName,
-          subtitle: resource.subtitle,
+          subtitle,
           content,
+          downloadHref,
         }),
         200,
         { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'", "Cache-Control": "no-store" },
@@ -456,6 +468,49 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     const parsed = z.string().url().max(2048).safeParse(c.req.query("url"));
     if (!parsed.success) return c.json({ error: "A valid http(s) url is required" }, 400);
     return c.json(await checkFrameable(parsed.data, cp.appOrigin), 200, { "cache-control": "private, max-age=600" });
+  });
+
+  // ---------- Uploads: files dropped into the chat input ----------
+  // Stored in R2 under the signed-in user's own tenant prefix; the key never comes from the request.
+
+  app.post("/api/uploads", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    const declared = Number(c.req.header("content-length") ?? "0");
+    if (declared > MAX_UPLOAD_BYTES) return c.json({ error: uploadTooLargeMessage() }, 413);
+    const name = c.req.query("name") ?? "";
+    if (!name.trim()) return c.json({ error: "A file name is required" }, 400);
+    try {
+      const body = await c.req.arrayBuffer();
+      if (body.byteLength === 0) return c.json({ error: "The file is empty" }, 400);
+      const record = await cp.saveUpload(auth.userId, {
+        name,
+        contentType: c.req.header("content-type") ?? undefined,
+        body,
+      });
+      return c.json(record, 201);
+    } catch (err) {
+      if (err instanceof UploadTooLargeError) return c.json({ error: err.message }, 413);
+      return mapDomainError(c, err);
+    }
+  });
+
+  app.get("/api/uploads/:id", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.text("Sign in required to open this file", 401);
+    const found = await cp.readUpload(auth.userId, c.req.param("id"));
+    if (!found) return c.text("File not found", 404);
+    // Always a download, never rendered on the app's origin.
+    return new Response(found.body, {
+      status: 200,
+      headers: {
+        "content-type": found.record.contentType,
+        "content-length": String(found.record.size),
+        "content-disposition": `attachment; filename="${found.record.name.replace(/[^A-Za-z0-9._-]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(found.record.name)}`,
+        "content-security-policy": "default-src 'none'; sandbox",
+        "cache-control": "private, no-store",
+      },
+    });
   });
 
   // ---------- Usage, External Discovery & Privileged Controls ----------
@@ -724,6 +779,10 @@ function mapDomainError(
   return c.json({ error: message }, 500);
 }
 
+function uploadTooLargeMessage(): string {
+  return `Files can be at most ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB`;
+}
+
 function randomToken(bytesCount: number): string {
   const bytes = new Uint8Array(bytesCount);
   crypto.getRandomValues(bytes);
@@ -874,10 +933,21 @@ function commandOutput(output: unknown): string {
   return output;
 }
 
+/** The first 256 KiB of a text upload; anything else is only described (it is never rendered). */
+function previewUploadText(contentType: string, body: ArrayBuffer): string {
+  const MAX = 256 * 1024;
+  const looksText = /^text\//.test(contentType) || /(json|xml|yaml|javascript|typescript|csv|markdown|toml|x-sh)/.test(contentType);
+  if (!looksText) return "No preview for this kind of file. Use Download to open it.";
+  const text = new TextDecoder().decode(body.byteLength > MAX ? body.slice(0, MAX) : body);
+  return body.byteLength > MAX ? `${text}\n\n[Showing the first 256 KiB]` : text;
+}
+
 function renderStandaloneResourceHtml(params: {
   title: string;
   subtitle: string;
   content: string;
+  /** Same-origin, tenant-scoped download of an uploaded file. */
+  downloadHref?: string;
 }): string {
   return `<!doctype html>
 <html lang="en">
@@ -899,6 +969,7 @@ function renderStandaloneResourceHtml(params: {
   <header>
     <h1>${escapeHtml(params.title)}</h1>
     <p>${escapeHtml(params.subtitle)}</p>
+    ${params.downloadHref ? `<p><a href="${escapeHtml(params.downloadHref)}" target="_blank" rel="noopener">Download</a></p>` : ""}
   </header>
   <main><pre>${escapeHtml(params.content)}</pre></main>
 </body>

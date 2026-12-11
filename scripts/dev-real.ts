@@ -111,19 +111,31 @@ function herouiToken(): string | undefined {
   }
 }
 
-function ensureDependencies(): void {
+async function ensureDependencies(): Promise<void> {
   const lock = readFileSync("package-lock.json");
   const stamp = createHash("sha256").update(lock).update(process.versions.modules).digest("hex");
   const stampFile = resolve("node_modules/.starling-install");
   const current = existsSync(stampFile) ? readFileSync(stampFile, "utf8") : "";
   if (current === stamp && existsSync(WRANGLER) && existsSync(VITE) && existsSync(HEROUI_PRO_COMPONENTS)) return;
   // The chat UI is HeroUI Pro; its postinstall downloads the licensed build with this token.
-  const token = herouiToken();
+  let token = herouiToken();
+  if (!token && interactive) {
+    // GitHub Actions secrets are write-only (no API returns their value), so the token cannot be fetched
+    // from there. Ask once and keep it outside every checkout, so no later run or worktree asks again.
+    step("HeroUI Pro token not found (the chat UI is built on @heroui-pro/react). Paste it once; it is saved to");
+    step(`${HEROUI_TOKEN_FILE} (mode 600) and reused by every checkout.`);
+    token = (await askHidden("HeroUI Pro token:")) || undefined;
+    if (token) {
+      mkdirSync(dirname(HEROUI_TOKEN_FILE), { recursive: true, mode: 0o700 });
+      writeFileSync(HEROUI_TOKEN_FILE, token, { mode: 0o600 });
+      step("Saved the HeroUI Pro token.");
+    }
+  }
   if (!token) {
     fail([
       "HeroUI Pro token not found (the chat UI is built on @heroui-pro/react).",
       `Save it once with: (umask 077; mkdir -p ~/.config/starling && printf %s "<token>" > ${HEROUI_TOKEN_FILE})`,
-      "or export HEROUI_AUTH_TOKEN. The same token is the HEROUI_AUTH_TOKEN GitHub Actions secret.",
+      "or export HEROUI_AUTH_TOKEN. (GitHub Actions secrets are write-only, so it cannot be read back from there.)",
     ]);
   }
   step("Installing dependencies (npm ci)…");
@@ -462,7 +474,7 @@ async function ensureGitHubOAuthApp(publishableKey: string): Promise<void> {
 
 async function setup(): Promise<Record<string, string>> {
   console.log("\n  Starling Localhost — setup");
-  ensureDependencies();
+  await ensureDependencies();
   await ensureDocker();
   await ensureCloudflare();
   const vars = await ensureClerkKeys();

@@ -180,7 +180,11 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     }
     // The sandbox appears as an ordinary "Workspace" resource in the list.
     await expect(
-      resourcesAside.getByRole("list", { name: "Associated resources" }).getByText("Workspace"),
+      resourcesAside.getByRole("list", { name: "Associated resources" }).getByText("Workspace", { exact: true }),
+    ).toBeVisible();
+    // ...and says what it is on a second line.
+    await expect(
+      resourcesAside.getByRole("list", { name: "Associated resources" }).getByText("Workspace · Development environment"),
     ).toBeVisible();
     await expect(page.locator("iframe")).toHaveCount(0);
     if (isMobile) await resourcesAside.getByRole("button", { name: "Close resources pane" }).click();

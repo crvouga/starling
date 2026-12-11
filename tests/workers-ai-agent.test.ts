@@ -483,6 +483,50 @@ describe("Workers AI agent tool-calling loop (runWorkersAiAgentTurn)", () => {
     expect(executedToolIds).toEqual(["a.ts"]);
   });
 
+  it("stops waiting for a hung tool when the user presses Stop, or when its deadline passes", async () => {
+    const toolCallAi: WorkersAiBinding = {
+      async run() {
+        return {
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                content: null,
+                tool_calls: [
+                  { id: "call_hung", type: "function", function: { name: "exec_command", arguments: JSON.stringify({ argv: ["git", "push"] }) } },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    };
+    const hungRegistry = new AgentToolRegistry({ exec_command: () => new Promise<never>(() => {}) });
+    const base = {
+      ai: toolCallAi,
+      threadId: "thr_hung",
+      effort: "medium" as const,
+      history: [{ role: "user" as const, content: "push it" }],
+      toolRegistry: hungRegistry,
+      toolContext: makeToolContext(),
+      checkQuota: () => ({ allowed: true as const }),
+    };
+
+    // Stop: the run ends as cancelled although the tool never returns.
+    const stop = new AbortController();
+    const stopped = runWorkersAiAgentTurn({ ...base, signal: stop.signal });
+    setTimeout(() => stop.abort(), 20);
+    expect((await stopped).status).toBe("cancelled");
+
+    // Deadline: the tool's failure goes back to the model, which can change approach (here it keeps trying and hits the step cap).
+    const events: AgentTurnStepEvent[] = [];
+    const bounded = await runWorkersAiAgentTurn({ ...base, maxSteps: 1, toolDeadlineMs: 30, onStepEvent: (e) => events.push(e) });
+    expect(bounded.status).toBe("quota_exceeded");
+    const end = events.find((e) => e.kind === "tool_end");
+    expect(end).toMatchObject({ ok: false });
+    expect(end?.output).toContain("did not finish");
+  });
+
   it("enforces hard step limits, run token budgets, and monthly USD budget caps via checkQuota", async () => {
     const registry = new AgentToolRegistry({
       async fs_read() {

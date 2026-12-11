@@ -1,12 +1,13 @@
 import { DEFAULT_WORKERS_AI_MODEL } from "./ai-config.ts";
 import { canonicalResourceId, type ResourceAssociation } from "./resources.ts";
 import type { ReasoningEffort } from "./types.ts";
+import { parseUploadRef } from "./uploads.ts";
 
 /**
  * Typed `@` chat directives:
  * - Execution parameters (NOT stateful resources): `@model:`, `@effort:`
  * - Stateful resources (associated in the `resources` table & Resources pane):
- *   `@repo:`, `@pr:`, `@issue:`, `@file:`, `@emulator:`, `@service:`, `@url:`
+ *   `@repo:`, `@pr:`, `@issue:`, `@file:`, `@upload:`, `@emulator:`, `@service:`, `@url:`
  */
 export type MentionKind =
   | "model"
@@ -15,6 +16,7 @@ export type MentionKind =
   | "pr"
   | "issue"
   | "file"
+  | "upload"
   | "emulator"
   | "service"
   | "url";
@@ -41,6 +43,8 @@ export interface ParsedMessageDirectives {
     readonly number: number;
   }[];
   readonly files: readonly string[];
+  /** Files dropped into the chat input: `@upload:<id>/<name>`. */
+  readonly uploads: readonly { readonly id: string; readonly name: string }[];
   readonly emulators: readonly string[];
   readonly urls: readonly string[];
 }
@@ -58,7 +62,7 @@ const WORKERS_AI_MODEL_ALIASES: Record<string, string> = {
 };
 
 const MENTION_REGEX =
-  /(?:^|[\s(])@(model|effort|repo|pr|issue|file|emulator|service|url):([^\s)]+)/g;
+  /(?:^|[\s(])@(model|effort|repo|pr|issue|file|upload|emulator|service|url):([^\s)]+)/g;
 
 /**
  * Strips typed `@kind:value` directives to derive clean, readable titles from messages
@@ -67,7 +71,7 @@ const MENTION_REGEX =
 export function stripMessageMentions(text: string): string {
   return text
     .replace(
-      /(?:^|[\s(])@(?:model|effort|repo|pr|issue|file|emulator|service|url):[^\s)]+/g,
+      /(?:^|[\s(])@(?:model|effort|repo|pr|issue|file|upload|emulator|service|url):[^\s)]+/g,
       " ",
     )
     .replace(/\s+/g, " ")
@@ -82,6 +86,7 @@ export function stripMessageMentions(text: string): string {
  * - `@pr:owner/name#12` (stateful PR resource)
  * - `@issue:owner/name#7` (stateful issue resource)
  * - `@file:path/to/file.ts` (stateful file resource)
+ * - `@upload:upl_…/name.pdf` (a file the user dropped into the composer, stored in R2)
  * - `@emulator:postgres` / `@service:postgres` (emulated service reference)
  * - `@url:https://...` (external URL resource)
  */
@@ -91,6 +96,7 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
   const pullRequests: { owner: string; repo: string; number: number }[] = [];
   const issues: { owner: string; repo: string; number: number }[] = [];
   const files: string[] = [];
+  const uploads: { id: string; name: string }[] = [];
   const emulators: string[] = [];
   const urls: string[] = [];
 
@@ -152,6 +158,11 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
         if (!files.includes(rawValue)) files.push(rawValue);
         break;
       }
+      case "upload": {
+        const ref = parseUploadRef(rawValue);
+        if (ref && !uploads.some((u) => u.id === ref.id)) uploads.push(ref);
+        break;
+      }
       case "emulator":
       case "service": {
         const lower = rawValue.toLowerCase();
@@ -175,6 +186,7 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
     pullRequests,
     issues,
     files,
+    uploads,
     emulators,
     urls,
   };
@@ -223,6 +235,25 @@ export function buildResourcesFromMentions(params: {
       source: "user",
       availableActions: [{ kind: "open_external", label: "Open file in new tab" }],
       metadata: { artifactKey: normalized },
+      lastSyncedAtMs: nowMs,
+      staleAfterMs: null,
+      version: nowMs,
+    });
+  }
+
+  for (const upload of parsed.uploads) {
+    resources.push({
+      id: canonicalResourceId({ type: "artifact", artifactId: `upload:${upload.id}` }),
+      type: "artifact",
+      displayName: upload.name,
+      subtitle: "Uploaded file",
+      state: "attached",
+      resolution: "resolved",
+      role: "informational",
+      source: "user",
+      // No `url`: it opens on the standalone resource page, which previews text and links the download.
+      availableActions: [{ kind: "open_external", label: "Download file" }],
+      metadata: { artifactKey: `upload:${upload.id}` },
       lastSyncedAtMs: nowMs,
       staleAfterMs: null,
       version: nowMs,

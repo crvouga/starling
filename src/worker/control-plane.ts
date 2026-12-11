@@ -1,5 +1,6 @@
 import type { WorkspaceTextFile } from "../compute/workspace-file.ts";
 import type { ResourceAssociation } from "../domain/resources.ts";
+import type { UploadRecord } from "../domain/uploads.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
 import type { SyncPatch, SyncSnapshot } from "../sync/schema.ts";
@@ -144,6 +145,14 @@ export interface StarlingControlPlane {
     userId: string,
     params: { opId: string; title: string; prompt: string },
   ): Promise<{ threadId: string }>;
+
+  // ---- Uploads: files dropped into the chat input, in R2 under the user's own tenant prefix ----
+  saveUpload(
+    userId: string,
+    params: { readonly name: string; readonly contentType?: string; readonly body: ArrayBuffer },
+  ): Promise<UploadRecord>;
+  /** Null when the upload does not exist for this user. */
+  readUpload(userId: string, uploadId: string): Promise<{ readonly record: UploadRecord; readonly body: ArrayBuffer } | null>;
 
   // ---- Resources, GitHub ----
   /** Read an attached file from an existing assignment; null when the workspace is asleep. */

@@ -568,6 +568,7 @@ export class ThreadRuntime {
       userId: meta.ownerUserId,
       threadId: meta.threadId,
       session,
+      objects: this.#p.objects,
       callUser: (op) => this.#callUser(op),
       threadStatus: async (threadId) => {
         const target = await this.#p.user(meta.ownerUserId).getThreadMeta(threadId);
