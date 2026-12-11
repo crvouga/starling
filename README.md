@@ -1,6 +1,6 @@
 # Starling
 
-Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **Cloudflare Workers AI**, **SQLite Durable Objects** (`User`, `Thread`), **Local SQLite WASM (OPFS)** reactive sync, **Cloudflare Sandboxes or your own machines (OpenSandbox)**, **Cloudflare R2**, **Clerk + GitHub OAuth**, and **Mockingbird Emulators**.
+A workspace for working with agents on documents, data, software and other tasks. Built on **Cloudflare Workers**, **Cloudflare Workers AI**, **SQLite Durable Objects** (`User`, `Thread`), **Local SQLite WASM (OPFS)** reactive sync, **Cloudflare Sandboxes or your own machines (OpenSandbox)**, **Cloudflare R2**, **Clerk + GitHub OAuth**, and **Mockingbird Emulators**.
 
 > **Threads are where work happens. Resources are what work involves.**
 
@@ -9,8 +9,16 @@ Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **
 ## 3-Step Onboarding
 
 1. **Sign in with GitHub** — Single sign-in via Clerk (`app_3NDv5ePG46m06SIFWzAEdUqx9oY`) authenticates your session and authorizes GitHub access (`repo`, `workflow`, `read:org`, `read:user`, `user:email`). Zero API keys to paste.
-2. **Create a thread** — Click **+** (or press `⌘N`; `⌘⇧O` in a browser tab) and optionally attach stateful resources inline (`@repo:owner/name`, `@pr:owner/name#12`, `@issue:owner/name#7`, `@file:src/app.ts`, `@emulator:postgres`, `@url:https://...`).
-3. **Send a message** — Built-in **Cloudflare Workers AI** (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`) begins working immediately with live streaming, deterministic thread status tracking, and resources that open in full-width workspace tabs while the right sidebar remains a simple link list (⌘-click for a background tab).
+2. **Create a thread** with **+** or `⌘N` (`⌘⇧O` in a browser tab). Describe the work in the middle pane. Drop in a file, paste it, or use the paperclip. No repository is required.
+3. **Work with resources** on the right. Choose **Add resource** to attach something to an existing thread without starting a run. In a new thread, attachments go into the first message. Open an item beside the conversation, expand it for more room, or use **Add to message** to reference it again.
+
+### Working with files and services
+
+- Ask the agent to analyze a workbook, verify the totals, and return a new file. It can publish a download that survives sandbox shutdown. The viewer shows worksheet values, CSV and TSV tables, PDF pages, text and raster images. Download the original for full formatting or larger tables.
+- Attach workspace folders, files, processes, repositories, pull requests, issues and links. The **Other resource** option saves a named reference. Use the search fields to find threads and resources.
+- Service references such as `@service:postgres` and `@service:stripe` report the local emulator fleet. They do not authorize access to live accounts. Folder contents and process logs require an awake workspace.
+- Inline references also work, including `@pr:owner/repo#42`, `@folder:"Weekly reports"`, `@file:notes.md` and `@process:dev`.
+
 
 ---
 
@@ -30,12 +38,11 @@ Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI 
 
 `npm run Localhost:sim` is the in-process **simulation** used by the e2e tests: production `UserRuntime`/`ThreadRuntime` over `node:sqlite` with a scripted AI, temp-directory sandboxes, a fake GitHub and Localhost Dev Mode sign-in. It needs no accounts. The simulated agent understands `/exec <cmd>`, `/pr owner/repo#N`, `/delegate <task>` (spawns a sub-agent), `/ui` (renders an A2UI surface) and `/fail` (a failed run, shown inline).
 
-- **HeroUI Pro (required)**: the chat is built on `@heroui-pro/react`'s AI components (`ChatConversation`, `ChatMessage`, `PromptInput`, `ChatTool`, `Markdown` …). Installing it needs the license token: keep it in `~/.config/starling/heroui-auth-token` (mode 600; `npm run Localhost` reads it for `npm ci`) or export `HEROUI_AUTH_TOKEN` before `npm ci`. `npm run Localhost` asks for it once, hidden, and saves it there (GitHub Actions secrets are write-only, so it cannot be fetched from GitHub). CI reads the `HEROUI_AUTH_TOKEN` Actions secret. Without it the build stops with instructions ([`vite.config.ts`](vite.config.ts)).
 - **Built-in AI**: Starling runs exclusively on Cloudflare Workers AI—no third-party AI SDKs or user-supplied API keys are required.
 
 ---
 
-## Keyboard-First IDE
+## Keyboard shortcuts
 
 Every workspace action is reachable without a mouse, with the shortcuts you already know from desktop IDEs (VS Code, Cursor, Zed; Slack for switching conversations). They take precedence over the browser's use of the same keys. A few keys never reach a web page in a browser tab (`⌘N`, `⌘T`, `⌘W`, `Ctrl+Tab`; VS Code for the Web has the same limits). Actions on those keys also get an alternate, and that's what hints and menus show in a tab. Single keys and `G` sequences are extra aliases that only fire when you are not typing.
 
@@ -72,7 +79,7 @@ On macOS `⌘` and `⌥` are shown; elsewhere they are `Ctrl` and `Alt`. Single-
 - **Zero idle compute**: no polling or heartbeats; alarms only for concrete deadlines; sandboxes checkpoint and release when idle; spend limits are enforced by the `User` Durable Object before inference or placement.
 - **Workers AI only** (`src/integrations/workers-ai/agent.ts`): default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`, hard step/token/budget caps.
 - **Browser continuity**: thread and resource URLs support native Back/Forward and sharing; refresh restores the selected view, resource tabs, and per-user drafts. Offline changes remain queued, and failed runs offer Continue work.
-- **URL resources, one viewer**: every resource is a URL (isolated `<sandboxId>-<port>-preview.starling.codes` previews, Mockingbird dashboards, CSP-hardened `/resources/...`, GitHub). The right sidebar is a compact list of links and actions. Links open in the central workspace beside permanent Thread and Resources index tabs (⌘/Ctrl-click for a background tab), with per-tab history and reopen closed tab. Attached text files show their contents; workspace views show saved command output. Sites that refuse framing (e.g. github.com) show the resource and its quick actions instead, with the real page one click away.
+- **Resource views** open beside the conversation on desktop or in a full tab on smaller screens. The viewer uses authenticated file reads, isolated previews, and quick actions for sites that block framing. Each thread retains its own tabs and navigation history.
 - **Files in the chat input**: drop, paste or pick any file (up to 25 MB) on the composer. It is stored in the shared R2 bucket under the signed-in user's own prefix (`tenants/<user>/uploads/<id>`; the key is built from the authenticated user, never from the request, so another tenant's id simply does not exist for you), referenced in the message as `@upload:<id>/<name>`, and listed as a File resource. Downloads are always attachments with a sandboxing CSP. The agent copies an upload into its workspace with `upload_to_sandbox`.
 - **Committing code**: the agent's documented path is `github_clone` → edit and test in the workspace → `github_push` to a new branch → `github_pr_create` (base defaults to the repository's default branch). Each tool call is bounded: a command's own timeout plus a minute, five minutes for anything else, and Stop interrupts a call that is hung.
 - **Quick actions on every resource**: a pull request has Merge, Resolve, Babysit, Stack PR and View; a repository has New PR, New issue and View; an issue has Fix and Close. Each one opens the page or sends an instruction into the thread, so there is no second place where work happens. They are on the resource's page in its tab, in its menu and in the Command Palette.

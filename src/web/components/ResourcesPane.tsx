@@ -1,9 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollShadow } from "@heroui/react";
-import { ChevronRight, CircleAlert, CircleCheck, GitMerge, MoreHorizontal, Plus, Terminal } from "lucide-react";
+import { ChevronRight, CircleAlert, CircleCheck, GitMerge, MoreHorizontal, Plus, Terminal, Paperclip, Sheet } from "lucide-react";
 import { composeIntentInstruction } from "../../domain/intents.ts";
 import { dedupeResourcesForDisplay, describeResource, groupResourcesBySection, resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
+import { useMutation } from "../../sync/react.tsx";
+import { attachResourceMutation } from "../../sync/mutations.ts";
+import { formatUploadRef } from "../../domain/uploads.ts";
+import { formatReference } from "../../domain/mentions.ts";
 import { api, type SimulateWebhookParams } from "../api.ts";
 import { usePaneKeyHandler, useRovingTabindex } from "../keyboard/list-navigation.ts";
 import { resourceLinkHandlers, useResourceOpener } from "../resource-opener.ts";
@@ -22,16 +26,38 @@ export interface ResourcesPaneProps {
   readonly embedded?: boolean;
 }
 
+const referenceTypes = [
+  ["folder", "Workspace folder", "folder", "reports", "d"],
+  ["file", "Workspace file", "artifact", "reports/summary.md", "f"],
+  ["url", "Link", "url", "https://…", "u"],
+  ["repo", "Repository", "github_repo", "owner/repository", "r"],
+  ["pr", "Pull request", "github_pr", "owner/repository#42", "p"],
+  ["issue", "Issue", "github_issue", "owner/repository#42", "i"],
+  ["service", "Service emulator", "service", "postgres or stripe", "e"],
+  ["process", "Background process", "process", "dev", "b"],
+  ["resource", "Other resource", "custom", "Project brief", "o"],
+] as const;
+type ReferenceType = (typeof referenceTypes)[number];
+
 const NO_RESOURCES: readonly ResourceAssociation[] = [];
 
 /** A quiet list of links and their actions. Views open in the workspace's browser tabs. */
 export function ResourcesPane(props: ResourcesPaneProps) {
   const threadId = props.thread?.id ?? null;
+  const attach = useMutation(attachResourceMutation);
+  const [adding, setAdding] = useState<ReferenceType | null>(null);
+  const [value, setValue] = useState("");
+  const picker = useRef<HTMLInputElement>(null);
+  const field = useRef<HTMLInputElement>(null);
   const allResources = props.thread?.resources ?? NO_RESOURCES;
   const resources = useMemo(() => dedupeResourcesForDisplay(allResources), [allResources]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  useEffect(() => { setQuery(""); setAdding(null); setNotice(null); }, [threadId]);
+  useEffect(() => {
+    if (adding) requestAnimationFrame(() => field.current?.focus());
+  }, [adding]);
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(null), 4000);
@@ -106,55 +132,70 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     return entries;
   };
 
+  const attachFiles = async (files: File[]) => {
+    if (!threadId) return;
+    setBusy(true);
+    const errors: string[] = [];
+    for (const file of files) {
+      try {
+        const record = await api.uploadFile(file);
+        await attach.mutate({ threadId, reference: "@upload:" + formatUploadRef(record.id, record.name) });
+      } catch (error) {
+        errors.push(file.name + " — " + (error instanceof Error ? error.message : "Could not attach"));
+      }
+    }
+    setBusy(false);
+    setQuery("");
+    setNotice(errors.join("\n") || null);
+  };
+
+  const addReference = async () => {
+    if (!adding) return;
+    const kind = adding[0];
+    let name = value.trim();
+    const github = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)(?:\/(pull|issues)\/(\d+))?\/?(?:[?#].*)?$/i.exec(name);
+    if (github && ((kind === "pr" && github[2] !== "pull") || (kind === "issue" && github[2] !== "issues"))) {
+      setNotice("Choose the matching GitHub resource type.");
+      return;
+    }
+    if (github && (kind === "repo" || kind === "pr" || kind === "issue")) {
+      name = github[1]! + (github[3] ? "#" + github[3] : "");
+    }
+    try {
+      if (kind === "url") {
+        const url = new URL(name);
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Use an HTTP or HTTPS link without credentials.");
+        name = url.href;
+      }
+      if (kind === "repo" && !/^[\w.-]+\/[\w.-]+$/.test(name)) throw new Error("Use owner/repository or a GitHub link.");
+      if ((kind === "process" || kind === "service") && !/^[\w.-]+$/.test(name)) throw new Error("Enter a single name without spaces.");
+      if ((kind === "pr" || kind === "issue") && !/^[\w.-]+\/[\w.-]+#[1-9]\d*$/.test(name)) throw new Error("Invalid GitHub number");
+      const reference = formatReference(kind, name);
+      if (threadId) await attach.mutate({ threadId, reference });
+      else props.onAddMentionPrefix(reference + " ");
+      setAdding(null);
+      setQuery("");
+      setNotice(null);
+    } catch {
+      setNotice("Could not attach this item. Try " + adding[3] + ".");
+    }
+  };
+
   const addMenu = (): MenuEntry[] => [
     {
-      id: "mention:@repo:",
-      label: "Repository",
-      detail: "@repo:",
-      hotkey: "r",
-      icon: <ResourceTypeIcon type="github_repo" />,
-      onSelect: () => props.onAddMentionPrefix("@repo:"),
+      id: "upload", label: "Upload files or spreadsheets", icon: <Paperclip />,
+      onSelect: () => {
+        if (threadId) picker.current?.click();
+        else {
+          props.onExit?.();
+          document.querySelector<HTMLInputElement>('main[aria-label="Thread"] input[type="file"]')?.click();
+        }
+      },
     },
-    {
-      id: "mention:@file:",
-      label: "File",
-      detail: "@file:",
-      hotkey: "f",
-      icon: <ResourceTypeIcon type="artifact" />,
-      onSelect: () => props.onAddMentionPrefix("@file:"),
-    },
-    {
-      id: "mention:@pr:",
-      label: "Pull Request",
-      detail: "@pr:",
-      hotkey: "p",
-      icon: <ResourceTypeIcon type="github_pr" />,
-      onSelect: () => props.onAddMentionPrefix("@pr:"),
-    },
-    {
-      id: "mention:@issue:",
-      label: "Issue",
-      detail: "@issue:",
-      hotkey: "i",
-      icon: <ResourceTypeIcon type="github_issue" />,
-      onSelect: () => props.onAddMentionPrefix("@issue:"),
-    },
-    {
-      id: "mention:@emulator:",
-      label: "Emulator",
-      detail: "@emulator:",
-      hotkey: "e",
-      icon: <ResourceTypeIcon type="mockingbird_fleet" />,
-      onSelect: () => props.onAddMentionPrefix("@emulator:"),
-    },
-    {
-      id: "mention:@url:",
-      label: "URL",
-      detail: "@url:",
-      hotkey: "u",
-      icon: <ResourceTypeIcon type="url" />,
-      onSelect: () => props.onAddMentionPrefix("@url:"),
-    },
+    ...referenceTypes.map((entry) => ({
+      id: "mention:" + entry[0], label: entry[1], hotkey: entry[4], icon: <ResourceTypeIcon type={entry[2]} />,
+      onSelect: () => { setValue(""); setNotice(null); setAdding(entry); },
+    })),
     { id: "sep_intents", type: "separator" },
     {
       id: "intent:start_preview",
@@ -240,7 +281,9 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   {...(threadId ? resourceLinkHandlers(opener, resource, threadId) : {})}
                   className="flex min-h-11 min-w-0 flex-1 items-center gap-2 py-2 text-left"
                 >
-                  <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
+                  {resource.type === "artifact" && /\.(xlsx|csv|tsv)$/i.test(resource.displayName)
+                    ? <Sheet className="size-5 shrink-0 text-muted md:size-4" />
+                    : <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />}
                   <span className="min-w-0 flex-1">
                     <span
                       className={`block truncate text-base leading-snug md:text-sm ${
@@ -277,7 +320,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
           })}
         </ul>
         {visibleResources.length === 0 && (
-          <p className="px-3 py-4 text-sm text-muted">{query ? "No matching resources." : "Links and files appear here as you and the agent work."}</p>
+          <p className="px-3 py-4 text-sm text-muted">{query ? "No matching resources." : "Add files, links or services to your message. Results from the agent appear here too."}</p>
         )}
 
         <button
@@ -303,7 +346,25 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         <h2 data-shortcut="pane.focusResources" className="flex-1 text-sm font-semibold">Resources <span className="ml-1 text-xs font-normal text-muted">{resources.length}</span></h2>
         {!props.embedded && <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />}
       </header>
-      {props.embedded && <input aria-label="Find a resource" type="search" placeholder="Find a resource…" value={query} onChange={(e) => setQuery(e.target.value)} className="m-3 rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-accent" />}
+      {(props.embedded || resources.length > 5 || !!query) && <input aria-label="Find a resource" type="search" placeholder="Find a resource…" value={query} onChange={(e) => setQuery(e.target.value)} className="m-3 rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-accent" />}
+      {threadId && <input ref={picker} hidden type="file" multiple aria-label="Upload to resources"
+        onChange={(e) => { void attachFiles(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ""; }} />}
+      {busy && <p role="status" className="px-3 py-2 text-sm text-muted">Working…</p>}
+      {adding && <form onSubmit={(e) => { e.preventDefault(); void addReference(); }}
+        onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Escape") setAdding(null); }}
+        className="space-y-2 border-b border-border p-3 text-sm">
+        <label className="block font-medium">{adding[1]}
+          <input ref={field} required maxLength={2048} value={value} placeholder={adding[3]} onChange={(e) => setValue(e.target.value)}
+            className="mt-2 block w-full rounded-lg border border-border bg-background px-3 py-2 outline-none focus:border-accent" />
+        </label>
+        {adding[0] === "service" && <div className="flex flex-wrap gap-2">
+          {["postgres", "stripe", "aws", "resend"].map((name) => <button type="button" key={name} className="rounded bg-default px-2 py-1 text-xs" onClick={() => setValue(name)}>{name}</button>)}
+        </div>}
+        <div className="flex justify-end gap-2">
+          <button type="button" className="px-2 text-muted" onClick={() => setAdding(null)}>Cancel</button>
+          <button type="submit" disabled={!value.trim() || attach.pending} className="rounded-lg bg-accent px-3 py-2 text-accent-foreground disabled:opacity-50">{threadId ? "Attach" : "Add to message"}</button>
+        </div>
+      </form>}
       {notice && <p role="status" className="border-b border-border/60 px-3 py-2 text-sm text-muted">{notice}</p>}
       <div className="relative min-h-0 flex-1">{index}</div>
     </Root>

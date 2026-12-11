@@ -1,3 +1,4 @@
+import { formatReference } from "./mentions.ts";
 import { composeIntentInstruction } from "./intents.ts";
 import { isResourceTerminal, type ResourceAssociation } from "./resources.ts";
 
@@ -12,6 +13,7 @@ import { isResourceTerminal, type ResourceAssociation } from "./resources.ts";
  *    whether it blocks settling, put a sandbox to sleep, remove it).
  */
 export type ResourceQuickActionId =
+  | "use_resource"
   | "view"
   | "merge"
   | "resolve"
@@ -60,6 +62,15 @@ function isGitHub(resource: ResourceAssociation): boolean {
 /** `@pr:owner/repo#12`, `@issue:…`, `@repo:owner/repo`: the reference the agent resolves to this resource. */
 export function resourceMention(resource: ResourceAssociation): string | null {
   const { owner, repo, number } = resource.metadata;
+  const name = resource.displayName;
+  if (resource.type === "artifact") {
+    const key = resource.metadata.artifactKey;
+    if (key?.startsWith("upload:")) return `@upload:${key.slice(7)}/${name}`;
+    if (key) return formatReference("file", key);
+  }
+  if (resource.type === "folder" || resource.type === "process" || resource.type === "service") return formatReference(resource.type, name);
+  if (resource.type === "custom") return formatReference("resource", name);
+  if (resource.type === "url" && resource.url) return formatReference("url", resource.url);
   if (!owner || !repo) return null;
   switch (resource.type) {
     case "github_pr":
@@ -207,6 +218,17 @@ function workActions(resource: ResourceAssociation): ResourceQuickAction[] {
           group: "work",
         },
       );
+      break;
+    case "folder":
+    case "artifact":
+    case "process":
+    case "service":
+    case "url":
+    case "custom":
+      if (ref) actions.push({
+        id: "use_resource", label: "Add to message", description: "Reference this resource in the composer",
+        effect: ask(ref + " ", true), group: "work",
+      });
       break;
     case "sandbox":
       actions.push({

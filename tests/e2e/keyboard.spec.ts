@@ -290,7 +290,7 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     }).toPass({ timeout: 10_000 });
   });
 
-  test("resources pane: add menu is keyboard operable and inserts a mention prefix", async ({ page }) => {
+  test("resources pane: add menu is keyboard operable and attaches a service without sending a message", async ({ page }) => {
     await signIn(page);
     const resourcesAside = page.locator('aside[aria-label="Resources"]');
     await page.keyboard.press("Control+Shift+r");
@@ -300,7 +300,12 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(menu).toBeVisible();
     await page.keyboard.press("e");
     await expect(menu).toBeHidden();
-    await expect(page.getByLabel("Message composer")).toHaveValue(/@emulator:$/);
+    const service = resourcesAside.getByRole("textbox", { name: "Service emulator" });
+    await expect(service).toBeFocused();
+    await service.fill("postgres");
+    await service.press("Enter");
+    await expect(resourcesAside.getByRole("link", { name: /postgres/ })).toBeVisible();
+    await expect(page.getByLabel("Message composer")).toHaveValue("");
     await expect(resourcesAside).toBeVisible();
   });
 

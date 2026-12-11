@@ -11,6 +11,10 @@ export type ResourceType =
   | "sandbox"
   | "preview"
   | "mockingbird_fleet"
+  | "folder"
+  | "process"
+  | "service"
+  | "custom"
   | "artifact"
   | "url";
 
@@ -76,9 +80,7 @@ export interface ResourceMetadata {
 }
 
 /**
- * Pure, destination-first resource association.
- * Clicking a resource opens its destination URL in a separate browser tab —
- * never inside an embedded viewer.
+ * A resource attached to a thread, with a stable identity and optional external destination.
  */
 export interface ResourceAssociation {
   readonly id: string;
@@ -407,6 +409,10 @@ const RESOURCE_TYPE_LABEL: Readonly<Record<ResourceType, string>> = {
   sandbox: "Workspace",
   preview: "Preview",
   mockingbird_fleet: "Emulator",
+  folder: "Folder",
+  service: "Service",
+  process: "Process",
+  custom: "Resource",
   artifact: "File",
   url: "Link",
 };
@@ -442,6 +448,10 @@ export function canonicalizeAgentResource(input: {
   readonly displayName: string;
   readonly url?: string;
 }): { readonly id: string; readonly metadata: ResourceMetadata } {
+  if (["folder", "service", "process", "custom"].includes(input.type)) {
+    const value = input.displayName.trim();
+    return { id: input.type + ":" + value, metadata: input.type === "folder" ? { artifactKey: value } : {} };
+  }
   const candidates = [input.url ?? "", input.id, input.displayName].map((v) => v.trim());
   const first = <T>(read: (text: string) => T | null): T | null => {
     for (const candidate of candidates) {

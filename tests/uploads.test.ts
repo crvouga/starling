@@ -10,7 +10,7 @@ import {
 import { MAX_UPLOAD_BYTES, formatUploadRef, isUploadId, newUploadId, sanitizeUploadName, uploadObjectKey } from "../src/domain/uploads.ts";
 import { createLocalControlPlane } from "../src/local/host.ts";
 import { World } from "../src/local/world.ts";
-import { createThreadToolRegistry } from "../src/worker/agent-runtime.ts";
+import { createThreadToolRegistry, type AgentRuntimeDeps } from "../src/worker/agent-runtime.ts";
 import { createStarlingApp } from "../src/worker/app.ts";
 import { InMemoryObjectStore } from "../src/worker/storage.ts";
 import { storeUpload } from "../src/worker/uploads.ts";
@@ -249,12 +249,22 @@ describe("Resources: what each entity is, and one row per GitHub entity", () => 
   });
 });
 
-describe("Agent: upload_to_sandbox", () => {
-  function registryFor(objects: InMemoryObjectStore, userId: string) {
+describe("Agent file transfers", () => {
+  function registryFor(
+    objects: InMemoryObjectStore,
+    userId: string,
+    callUser: AgentRuntimeDeps["callUser"] = async () => ({ status: "ok" }),
+  ) {
+    let nextId = 0;
     const written = new Map<string, Uint8Array>();
     const execs: string[][] = [];
     const port = {
       exec: async (argv: string[]) => (execs.push(argv), { exitCode: 0, stdout: "", stderr: "" }),
+      readFile: async (path: string) => {
+        const bytes = written.get(path);
+        if (!bytes) throw new Error("File not found");
+        return bytes;
+      },
       writeFile: async (path: string, content: Uint8Array | string) => {
         written.set(path, typeof content === "string" ? new TextEncoder().encode(content) : content);
       },
@@ -264,12 +274,13 @@ describe("Agent: upload_to_sandbox", () => {
       threadId: "thr_1",
       session: { sandboxId: "sbx_1", use: async (fn: (p: typeof port) => Promise<unknown>) => fn(port) } as never,
       objects,
-      callUser: async () => ({}) as never,
+      callUser,
+      resources: async () => world.user(userId).getThreadResources("thr_1"),
       threadStatus: async (threadId) => ({ threadId }),
       github: async () => {
         throw new Error("unused");
       },
-      newId: (prefix) => `${prefix}_1`,
+      newId: (prefix) => `${prefix}_${++nextId}`,
       now: () => 1,
       webhookSecret: "secret",
       appOrigin: ORIGIN,
@@ -289,6 +300,80 @@ describe("Agent: upload_to_sandbox", () => {
     const { registry: bobs, written: bobWritten } = registryFor(objects, "bob");
     await expect(bobs.invoke("upload_to_sandbox", { uploadId: record.id }, ctx("bob"))).rejects.toThrow(/not found/);
     expect(bobWritten.size).toBe(0);
+  });
+
+  it("publishes the exact binary file as a persistent owner-only resource and supports reusing it", async () => {
+    const alice = await login("alice");
+    const bob = await login("bob");
+    const owner = "local:alice";
+    await world.mutate(owner, "createThread", { threadId: "thr_1" });
+    const { registry, written } = registryFor(world.objects, owner, async (op) => world.user(owner).applyThreadOp(op));
+    const path = "/workspace/Quarterly report.xlsx";
+    // A subview with non-UTF-8 bytes, larger than fs_read's text limit.
+    const bytes = new Uint8Array(300_000).fill(255).subarray(2, 299_998);
+    bytes.set([80, 75, 3, 4, 0, 254]);
+    written.set(path, bytes);
+    const result = await registry.invoke("publish_file", { path }, ctx(owner)) as { uploadId: string; resourceId: string; downloadUrl: string };
+    written.clear();
+    expect(await registry.invoke("resource_inspect", {}, ctx(owner))).toMatchObject({
+      resources: expect.arrayContaining([expect.objectContaining({ id: result.resourceId, displayName: "Quarterly_report.xlsx" })]),
+    });
+    expect(await registry.invoke("resource_inspect", { resourceId: result.resourceId }, ctx(owner))).toMatchObject({
+      metadata: { artifactKey: "upload:" + result.uploadId },
+    });
+    const other = registryFor(world.objects, "local:bob").registry;
+    await expect(other.invoke("resource_inspect", { resourceId: result.resourceId }, ctx("local:bob"))).rejects.toThrow("not found");
+    const mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    expect(result).toMatchObject({
+      name: "Quarterly_report.xlsx",
+      contentType: mimeType,
+      size: bytes.length,
+      resourceId: `artifact:upload:${result.uploadId}`,
+      downloadUrl: `${ORIGIN}/api/uploads/${result.uploadId}`,
+    });
+    const page = await app.fetch(new Request(`${ORIGIN}/resources/thr_1/${encodeURIComponent(result.resourceId)}`, { headers: { cookie: alice } }));
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain(`/api/uploads/${result.uploadId}`);
+    const file = await app.fetch(new Request(result.downloadUrl, { headers: { cookie: alice } }));
+    expect(file.headers.get("content-disposition")).toContain("Quarterly_report.xlsx");
+    expect(Buffer.from(await file.arrayBuffer()).equals(bytes)).toBe(true);
+    expect((await download(bob, result.uploadId)).status).toBe(404);
+    await registry.invoke("upload_to_sandbox", { uploadId: result.uploadId }, ctx(owner));
+    expect(Buffer.from(written.get("/workspace/uploads/Quarterly_report.xlsx")!).equals(bytes)).toBe(true);
+  });
+
+  it("cleans up the new object if attaching the generated file is denied", async () => {
+    const objects = new InMemoryObjectStore();
+    const { registry, written } = registryFor(objects, "alice", async (op) => {
+      if (op.kind === "associate_resource" && op.resource.type === "artifact") {
+        expect(op.resource).toMatchObject({
+          displayName: "budget.csv",
+          source: "agent_tool",
+          metadata: { mimeType: "text/csv", sizeBytes: 3 },
+        });
+        return { status: "denied", code: "THREAD_NOT_FOUND", message: "Unknown thread" };
+      }
+      return { status: "ok" };
+    });
+    written.set("/workspace/result", new TextEncoder().encode("a,b"));
+    await expect(registry.invoke("publish_file", { path: "/workspace/result", name: "budget.csv" }, ctx("alice")))
+      .rejects.toThrow("Unknown thread");
+    expect((await objects.list()).objects).toHaveLength(0);
+  });
+
+  it("refuses missing, empty, oversized, and out-of-workspace files without publishing anything", async () => {
+    const objects = new InMemoryObjectStore();
+    const { registry, written } = registryFor(objects, "alice");
+    const publish = (path: string) => registry.invoke("publish_file", { path }, ctx("alice"));
+    for (const path of ["/etc/passwd", "/workspace/../etc/passwd", "/workspace/"]) {
+      await expect(publish(path)).rejects.toThrow(/inside \/workspace/);
+    }
+    await expect(publish("/workspace/missing")).rejects.toThrow(/not found/);
+    written.set("/workspace/empty", new Uint8Array());
+    await expect(publish("/workspace/empty")).rejects.toThrow(/empty/);
+    written.set("/workspace/large", new Uint8Array(MAX_UPLOAD_BYTES + 1));
+    await expect(publish("/workspace/large")).rejects.toThrow(/25 MB/);
+    expect((await objects.list()).objects).toHaveLength(0);
   });
 
   it("only writes inside /workspace", async () => {

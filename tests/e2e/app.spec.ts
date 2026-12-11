@@ -184,7 +184,7 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     ).toBeVisible();
     // ...and says what it is on a second line.
     await expect(
-      resourcesAside.getByRole("list", { name: "Associated resources" }).getByText("Workspace · Development environment"),
+      resourcesAside.getByRole("list", { name: "Associated resources" }).getByText("Workspace · Sandbox"),
     ).toBeVisible();
     await expect(page.locator("iframe")).toHaveCount(0);
     if (isMobile) await resourcesAside.getByRole("button", { name: "Close resources pane" }).click();

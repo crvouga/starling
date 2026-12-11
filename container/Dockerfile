@@ -30,6 +30,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gzip \
     jq \
     python3 \
+    python3-openpyxl \
+    python3-docx \
+    python3-reportlab \
+    poppler-utils \
     ripgrep \
     tar \
   && rm -rf /var/lib/apt/lists/*

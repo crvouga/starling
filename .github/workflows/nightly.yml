@@ -27,8 +27,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npm run arch:check
       - run: npm test
 
@@ -43,8 +41,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npm run build
         env:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY }}
@@ -71,8 +67,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - name: Run benchmark harness
         run: |
           mkdir -p bench-results

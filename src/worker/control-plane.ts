@@ -1,3 +1,4 @@
+import type { WorkspaceTarget, WorkspaceView } from "../compute/workspace-view.ts";
 import type { WorkspaceTextFile } from "../compute/workspace-file.ts";
 import type { ResourceAssociation } from "../domain/resources.ts";
 import type { UploadRecord } from "../domain/uploads.ts";
@@ -156,6 +157,7 @@ export interface StarlingControlPlane {
 
   // ---- Resources, GitHub ----
   /** Read an attached file from an existing assignment; null when the workspace is asleep. */
+  inspectThreadWorkspace(userId: string, threadId: string, target: WorkspaceTarget): Promise<WorkspaceView | null>;
   readThreadFile(userId: string, threadId: string, path: string): Promise<WorkspaceTextFile | null>;
   getThreadResource(userId: string, threadId: string, resourceId: string): Promise<ResourceAssociation | null>;
 

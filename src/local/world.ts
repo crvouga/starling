@@ -202,6 +202,7 @@ export class World {
           this.opLog.push(op);
           return this.#userNode(uid).runtime.applyThreadOp(op);
         },
+        getThreadResources: async (id) => this.#userNode(uid).runtime.getThreadResources(id),
         getThreadMeta: async (id) => this.#userNode(uid).runtime.getThreadMeta(id),
         resolveSandboxTarget: async (id, generation) => this.#userNode(uid).runtime.resolveSandboxTarget(id, generation),
       }),

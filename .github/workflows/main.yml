@@ -136,7 +136,6 @@ jobs:
       - name: Install and build
         run: npm ci && npm run build
         env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
 
       - name: Provision Cloudflare resources (idempotent)

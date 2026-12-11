@@ -10,7 +10,7 @@ import {
   CircleDot,
   CircleHelp,
   FileText,
-  FolderGit2,
+  FolderGit2, Folder, Terminal, Database, Shapes,
   GitBranch,
   GitPullRequest,
   Globe,
@@ -144,6 +144,10 @@ export function ResourceTypeIcon(props: {
     case "github_release":
     case "github_check":
       return <Rocket aria-hidden="true" className={className} />;
+    case "folder": return <Folder aria-hidden="true" className={className} />;
+    case "process": return <Terminal aria-hidden="true" className={className} />;
+    case "service": return <Database aria-hidden="true" className={className} />;
+    case "custom": return <Shapes aria-hidden="true" className={className} />;
     case "artifact":
       return <FileText aria-hidden="true" className={className} />;
     case "url":

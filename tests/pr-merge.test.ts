@@ -74,6 +74,7 @@ function registryFor(fetchImpl: typeof fetch) {
       ops.push(op);
       return {} as never;
     },
+    resources: async () => [],
     threadStatus: async (threadId) => ({ threadId }),
     github: async () => client,
     newId: (prefix) => `${prefix}_${(n += 1)}`,

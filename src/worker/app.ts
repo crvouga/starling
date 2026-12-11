@@ -419,6 +419,7 @@ export function createStarlingApp(cp: StarlingControlPlane) {
       if (!dest.startsWith("/resources/")) return c.redirect(dest, 302);
       let content = `State: ${resource.state}`;
       let downloadHref: string | undefined;
+      const links: { label: string; href: string }[] = [];
       let subtitle = resource.subtitle;
       const uploadId = resource.metadata.artifactKey?.startsWith("upload:") ? resource.metadata.artifactKey.slice("upload:".length) : null;
       if (resource.type === "artifact" && uploadId) {
@@ -434,6 +435,23 @@ export function createStarlingApp(cp: StarlingControlPlane) {
             : "The workspace is asleep or has not started. Ask the agent to resume work, then reload this view.";
         } catch (err) {
           content = err instanceof Error ? err.message : "This file could not be read.";
+        }
+      } else if (resource.type === "folder" || resource.type === "process" || resource.type === "service") {
+        const child = resource.type === "folder" ? c.req.query("path") ?? "" : "";
+        const name = resource.displayName;
+        try {
+          const view = await cp.inspectThreadWorkspace(auth.userId, threadId, resource.type === "folder"
+            ? { kind: "folder", name, child } : { kind: resource.type, name });
+          content = view?.content ?? "The workspace is asleep or has not started. Ask the agent to resume it, then reload.";
+          if (child) {
+            subtitle = child;
+            links.push({ label: "↑ Parent folder", href: "?path=" + encodeURIComponent(child.split("/").slice(0, -1).join("/")) });
+          }
+          for (const entry of view?.entries ?? []) {
+            links.push({ label: entry.name + (entry.directory ? "/" : ""), href: "?path=" + encodeURIComponent(child ? child + "/" + entry.name : entry.name) });
+          }
+        } catch {
+          content = "Could not open this workspace item. Check its name and reload.";
         }
       } else if (resource.type === "sandbox") {
         // Read durable command output; opening a view must never acquire compute.
@@ -451,6 +469,7 @@ export function createStarlingApp(cp: StarlingControlPlane) {
           subtitle,
           content,
           downloadHref,
+          links,
         }),
         200,
         { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'", "Cache-Control": "no-store" },
@@ -948,6 +967,7 @@ function renderStandaloneResourceHtml(params: {
   content: string;
   /** Same-origin, tenant-scoped download of an uploaded file. */
   downloadHref?: string;
+  links?: readonly { label: string; href: string }[];
 }): string {
   return `<!doctype html>
 <html lang="en">
@@ -971,7 +991,10 @@ function renderStandaloneResourceHtml(params: {
     <p>${escapeHtml(params.subtitle)}</p>
     ${params.downloadHref ? `<p><a href="${escapeHtml(params.downloadHref)}" target="_blank" rel="noopener">Download</a></p>` : ""}
   </header>
-  <main><pre>${escapeHtml(params.content)}</pre></main>
+  <main>
+    ${(params.links ?? []).map(({label, href}) => `<a style="display:block;padding:6px;overflow-wrap:anywhere" href="${escapeHtml(href)}">${escapeHtml(label)}</a>`).join("")}
+    ${params.content ? `<pre>${escapeHtml(params.content)}</pre>` : ""}
+  </main>
 </body>
 </html>`;
 }

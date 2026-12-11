@@ -1195,6 +1195,10 @@ export class UserStore {
       .filter((r): r is string => r !== null);
   }
 
+  getThreadResources(threadId: string): readonly ResourceAssociation[] {
+    return this.#loadThreadResources(threadId);
+  }
+
   getThreadResource(threadId: string, resourceId: string): ResourceAssociation | null {
     return this.#loadThreadResources(threadId).find((r) => r.id === resourceId) ?? null;
   }
@@ -1368,7 +1372,10 @@ export class UserStore {
       }
       case "associate_resource": {
         if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
-        const merged = upsertResourceAssociation(this.#loadThreadResources(op.threadId), op.resource);
+        const current = this.#loadThreadResources(op.threadId);
+        // Re-mentioning a resource must preserve observations, ownership of the association and role.
+        if (op.resource.source === "user" && current.some((r) => r.id === op.resource.id)) return { status: "ok" };
+        const merged = upsertResourceAssociation(current, op.resource);
         if (merged.changed) {
           const stored = merged.resources.find((r) => r.id === op.resource.id)!;
           upsertResourceRowInSql(this.#sql, op.threadId, stored);

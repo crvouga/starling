@@ -205,9 +205,10 @@ export function upsertResourceRowInSql(
   sql: SqlStoragePort,
   threadId: string,
   resource: ResourceAssociation,
+  preserveExisting = false,
 ): void {
   sql.exec(
-    `INSERT OR REPLACE INTO resources (
+    `INSERT OR ${preserveExisting ? "IGNORE" : "REPLACE"} INTO resources (
       row_id, id, thread_id, type, display_name, subtitle, state, resolution, role, source,
       url, available_actions_json, metadata_json, last_synced_at_ms, stale_after_ms, version, last_delivery_id
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -330,7 +331,7 @@ export const sendMessageMutation = defineMutation({
       model: existing.model,
       nowMs: ctx.nowMs,
     });
-    for (const res of parsed.mentionResources) upsertResourceRowInSql(sql, input.threadId, res);
+    for (const res of parsed.mentionResources) upsertResourceRowInSql(sql, input.threadId, res, true);
     sql.exec(
       `INSERT OR REPLACE INTO messages (
         id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms
@@ -630,6 +631,26 @@ export const reactivateThreadMutation = defineMutation({
   },
 });
 
+/** Attach a reference without submitting a message or starting a run. */
+export const attachResourceMutation = defineMutation({
+  name: "attachResource",
+  source: "user",
+  tables: ["resources", "threads"],
+  inputSchema: z.object({
+    threadId: z.string().min(1).max(128),
+    reference: z.string().trim().min(1).max(4096),
+  }),
+  optimistic(sql, input, ctx) {
+    if (!sql.exec("SELECT id FROM threads WHERE id = ?", input.threadId).toArray().length) throw new Error("Thread not found");
+    const parsed = parseMessageMentions(redactSecrets(input.reference));
+    const resources = buildResourcesFromMentions({ parsed, nowMs: ctx.nowMs });
+    if (resources.length !== 1 || parsed.mentions[0]?.raw !== input.reference) throw new Error("Check the resource reference");
+    upsertResourceRowInSql(sql, input.threadId, resources[0]!, true);
+    sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", ctx.nowMs, input.threadId);
+    recomputeThreadLifecycleInSql(sql, input.threadId, ctx.nowMs);
+  },
+});
+
 export const setResourceRoleMutation = defineMutation({
   name: "setResourceRole",
   source: "user",
@@ -735,6 +756,7 @@ export const MUTATION_REGISTRY = {
   unsnoozeThread: unsnoozeThreadMutation,
   settleThread: settleThreadMutation,
   reactivateThread: reactivateThreadMutation,
+  attachResource: attachResourceMutation,
   setResourceRole: setResourceRoleMutation,
   removeResource: removeResourceMutation,
   updatePreferences: updatePreferencesMutation,

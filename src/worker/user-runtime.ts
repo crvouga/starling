@@ -145,6 +145,10 @@ export class UserRuntime {
     return { threadId };
   }
 
+  getThreadResources(threadId: string): readonly ResourceAssociation[] {
+    return this.#store.getThreadResources(threadId);
+  }
+
   getThreadResource(threadId: string, resourceId: string): ResourceAssociation | null {
     return this.#store.getThreadResource(threadId, resourceId);
   }

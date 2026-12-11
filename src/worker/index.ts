@@ -1,3 +1,4 @@
+import { inspectWorkspace } from "../compute/workspace-view.ts";
 import { readWorkspaceText } from "../compute/workspace-file.ts";
 import { connectCompute } from "../compute/connect.ts";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
@@ -41,6 +42,17 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     headers.set("x-starling-thread", threadId);
     return new Request(request, { headers });
   };
+
+  async function existingWorkspace(userId: string, threadId: string) {
+    const sandboxId = await user(userId).sandboxIdForThread(threadId);
+    if (!sandboxId) return null;
+    const assignment = await user(userId).resolveSandboxTarget(sandboxId);
+    if (!assignment) return null;
+    const port = connectCompute(
+      env,
+      { backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+    return port;
+  }
 
   return {
     appOrigin,
@@ -159,14 +171,13 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     saveUpload: (userId, params) => storeUpload(wrapCloudflareR2(env.STORAGE), userId, params),
     readUpload: (userId, uploadId) => loadUpload(wrapCloudflareR2(env.STORAGE), userId, uploadId),
 
+    async inspectThreadWorkspace(userId, threadId, target) {
+      const port = await existingWorkspace(userId, threadId);
+      return port && inspectWorkspace(port, target);
+    },
     async readThreadFile(userId, threadId, path) {
-      const sandboxId = await user(userId).sandboxIdForThread(threadId);
-      if (!sandboxId) return null;
-      const assignment = await user(userId).resolveSandboxTarget(sandboxId);
-      if (!assignment) return null;
-      const port = connectCompute(
-        env,
-        { backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+      const port = await existingWorkspace(userId, threadId);
+      if (!port) return null;
       return readWorkspaceText(port, path);
     },
     getThreadResource: async (userId, threadId, resourceId) => user(userId).getThreadResource(threadId, resourceId),

@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Checkbox, EmptyState, Modal, Separator } from "@heroui/react";
-import { ChatConversation, useChatConversation } from "@heroui-pro/react/chat-conversation";
-import { ChatLoader } from "@heroui-pro/react/chat-loader";
 import {
   AlarmClock,
   AlarmClockOff,
@@ -34,6 +32,7 @@ interface ThreadPaneProps {
   /** The title is being regenerated: it shows as pending until the new one arrives. */
   readonly retitling: boolean;
   readonly onRegenerateTitle: () => void;
+  readonly draftKey: string;
   readonly draft: string;
   readonly onDraftChange: (value: string) => void;
   readonly availableRepos: readonly GitHubRepoSummary[];
@@ -82,6 +81,19 @@ export function ThreadPane(props: ThreadPaneProps) {
   const loadingConversation =
     thread !== null && !conversation.synced && !conversation.cached && !conversation.error;
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [following, setFollowing] = useState(true);
+  const lastUser = thread?.messages.findLast((message) => message.role === "user")?.id;
+  useEffect(() => { setFollowing(true); }, [thread?.id, lastUser]);
+  useEffect(() => {
+    const log = scrollRef.current;
+    if (!following || !log || !log.firstElementChild) return;
+    const follow = () => { log.scrollTop = log.scrollHeight; };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(log);
+    observer.observe(log.firstElementChild);
+    return () => observer.disconnect();
+  }, [following, thread?.id, lastUser]);
   const [settleModalOpen, setSettleModalOpen] = useState(false);
   const [acknowledged, setAcknowledged] = useState<string[]>([]);
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
@@ -240,8 +252,9 @@ export function ThreadPane(props: ThreadPaneProps) {
         </div>
       </header>
 
-      {/* Conversation: HeroUI Pro ChatConversation (role="log", sticks to the bottom while streaming) */}
-      <ChatConversation
+      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div role="log"
+        onScroll={({ currentTarget: log }) => setFollowing(log.scrollHeight - log.scrollTop - log.clientHeight < 40)}
         ref={scrollRef}
         aria-label="Conversation"
         aria-busy={Boolean(activeRun) || undefined}
@@ -265,13 +278,13 @@ export function ThreadPane(props: ThreadPaneProps) {
             el.scrollTo({ top: el.scrollHeight });
           }
         }}
-        className="px-4 py-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50 md:px-6"
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50 md:px-6"
       >
-        <ChatConversation.Content className="min-h-full max-w-3xl gap-5">
+        <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-5">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
               {loadingConversation || props.emptyState === "loading" ? (
-                <ChatLoader.Skeleton label="Loading conversation" className="w-full" />
+                <span role="status" className="animate-pulse text-sm text-muted">Loading conversation…</span>
               ) : (
                 <EmptyState className="items-center text-center">
                   <h2 className="text-2xl font-medium tracking-tight text-foreground md:text-xl">
@@ -283,7 +296,6 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           ) : (
             <>
-              <ScrollToBottomOnSend thread={thread} />
               <ConversationFeed
                 thread={thread}
                 threadsById={props.threadsById}
@@ -331,9 +343,10 @@ export function ThreadPane(props: ThreadPaneProps) {
               />
             </>
           )}
-        </ChatConversation.Content>
-        <ChatConversation.ScrollButton tooltip="Scroll to latest" />
-      </ChatConversation>
+        </div>
+      </div>
+      {!following && <button onClick={() => setFollowing(true)} className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-border bg-surface px-3 py-1 text-xs shadow">Scroll to latest</button>}
+      </div>
 
       <div className="shrink-0 bg-background px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6">
         {conversation.error && <p role="alert" className="mb-2 text-sm text-danger">The conversation could not sync. <button className="underline" onClick={() => window.location.reload()}>Reconnect</button></p>}
@@ -344,6 +357,8 @@ export function ThreadPane(props: ThreadPaneProps) {
           </div>
         )}
         <ChatComposer
+          key={props.draftKey}
+          resources={thread?.resources ?? []}
           draft={props.draft}
           onDraftChange={props.onDraftChange}
           running={Boolean(activeRun)}
@@ -426,14 +441,4 @@ export function ThreadPane(props: ThreadPaneProps) {
       </Modal>
     </main>
   );
-}
-
-/** Jumps to the latest message when the user sends one, even if they had scrolled up to read. */
-function ScrollToBottomOnSend(props: { readonly thread: ThreadSnapshot }) {
-  const { scrollToBottom } = useChatConversation();
-  const last = props.thread.messages[props.thread.messages.length - 1];
-  useEffect(() => {
-    if (last?.role === "user") scrollToBottom("smooth");
-  }, [last?.id, last?.role, scrollToBottom]);
-  return null;
 }

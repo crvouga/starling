@@ -7,6 +7,7 @@ import { currentResourceId, type ViewerTabs } from "../../domain/viewer-tabs.ts"
 import { useResourceOpener } from "../resource-opener.ts";
 import { humanizeState, ResourceStateGlyph, ResourceTypeIcon } from "../ui/icons.tsx";
 import type { ViewerPageLoad } from "../viewer-state.ts";
+import { UploadPreview, uploadUrl } from "./UploadPreview.tsx";
 import { quickActionIcon } from "./resource-menu.tsx";
 
 interface ResourceViewerProps {
@@ -40,6 +41,12 @@ export function ResourceViewer(props: ResourceViewerProps) {
         const tabResource = byId.get(currentResourceId(tab));
         const tabLoad = tabResource ? props.pages[tabResource.id] : undefined;
         if (!tabResource || tabLoad?.status !== "ready" || !tabLoad.src) return null;
+        const upload = uploadUrl(tabResource);
+        if (upload) {
+          return tab.id === tabs.activeTabId ? (
+            <UploadPreview key={`${tab.id}:${upload}:${tabLoad.reloads}`} url={upload} name={tabResource.displayName} />
+          ) : null;
+        }
         return (
           <ViewerFrame
             key={`${tab.id}:${tabLoad.src}:${tabLoad.reloads}`}

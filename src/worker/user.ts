@@ -70,6 +70,10 @@ export class User extends DurableObject<StarlingWorkerEnv> {
   pullSyncSince(sinceRev: number) { return this.#rt.pullSyncSince(sinceRev); }
   getThreadMeta(threadId: string) { return this.#rt.getThreadMeta(threadId); }
   listThreadGitHubRepos(threadId: string) { return this.#rt.listThreadGitHubRepos(threadId); }
+  getThreadResources(threadId: string): readonly ResourceAssociation[] {
+    return this.#rt.getThreadResources(threadId);
+  }
+
   getThreadResource(threadId: string, resourceId: string): ResourceAssociation | null {
     return this.#rt.getThreadResource(threadId, resourceId);
   }

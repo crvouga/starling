@@ -1,3 +1,4 @@
+import { inspectWorkspace } from "../compute/workspace-view.ts";
 import { readWorkspaceText } from "../compute/workspace-file.ts";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
@@ -96,6 +97,15 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
     return { ok: true, kind, eventName: built.eventName, deliveryId: built.deliveryId, ...result };
   }
 
+  async function existingWorkspace(userId: string, threadId: string) {
+    const sandboxId = user(userId).sandboxIdForThread(threadId);
+    if (!sandboxId) return null;
+    const assignment = user(userId).resolveSandboxTarget(sandboxId);
+    if (!assignment) return null;
+    const port = world.connect({ backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+    return port;
+  }
+
   return {
     world,
     appOrigin,
@@ -174,12 +184,13 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
     saveUpload: (userId, params) => storeUpload(world.objects, userId, params),
     readUpload: (userId, uploadId) => loadUpload(world.objects, userId, uploadId),
 
+    async inspectThreadWorkspace(userId, threadId, target) {
+      const port = await existingWorkspace(userId, threadId);
+      return port && inspectWorkspace(port, target);
+    },
     async readThreadFile(userId, threadId, path) {
-      const sandboxId = user(userId).sandboxIdForThread(threadId);
-      if (!sandboxId) return null;
-      const assignment = user(userId).resolveSandboxTarget(sandboxId);
-      if (!assignment) return null;
-      const port = world.connect({ backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+      const port = await existingWorkspace(userId, threadId);
+      if (!port) return null;
       return readWorkspaceText(port, path);
     },
     async getThreadResource(userId, threadId, resourceId) {

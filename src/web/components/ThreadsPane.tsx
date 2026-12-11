@@ -162,6 +162,11 @@ export function ThreadsPane(props: ThreadsPaneProps) {
 
   const sections = useSettledSections(props.threads);
   const allThreads = ALL_SECTION_KEYS.flatMap((key) => sections[key]);
+  const [query, setQuery] = useState("");
+  const term = query.trim().toLowerCase();
+  const matches = term ? allThreads.filter((t) =>
+    [t.title, t.statusLabel, ...t.resourceBadges].some((text) => text.toLowerCase().includes(term)),
+  ) : [];
 
   // Keyboard navigation can select a thread that lives in a collapsed section. It peeks out of the
   // collapsed section (see SectionRows), so just keep it in view.
@@ -280,9 +285,34 @@ export function ThreadsPane(props: ThreadsPaneProps) {
         </div>
       </div>
 
+      {(allThreads.length > 0 || query) && (
+        <input type="search" aria-label="Find a thread" placeholder="Find a thread…" value={query}
+          onChange={(e) => setQuery(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") { e.stopPropagation(); setQuery(""); }
+            if (e.key === "Enter" && matches.length && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              props.onOpenThread(matches[0]!.id);
+              setQuery("");
+            }
+          }}
+          className="mx-3 mt-3 rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-accent" />
+      )}
+
       {/* Attention on top; Working/Snoozed/Settled collapsed at the bottom; workspace controls in the corner */}
       <FlipLayer containerRef={asideRef}>
         <nav aria-label="Thread sections" className="flex min-h-0 flex-1 flex-col">
+          {term ? (
+            <div aria-label="Thread matches" role="region" className="min-h-0 flex-1 overflow-y-auto p-2">
+              {matches.length === 0 && <p className="px-3 py-2 text-sm text-muted">No matching threads.</p>}
+              {matches.map((thread) => (
+                <ThreadRow key={thread.id} thread={thread} section={thread.section}
+                  selected={thread.id === props.selectedThreadId} leaving={false} peeking={false}
+                  colored={thread.section === "attention"} retitling={props.retitlingIds?.has(thread.id) ?? false}
+                  onSelect={() => { setQuery(""); props.onSelectThread(thread.id); }} onContextMenu={rowMenu(thread)} />
+              ))}
+            </div>
+          ) : <>
           <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
             <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
               <button
@@ -372,6 +402,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
               );
             })}
           </div>
+          </>}
           {props.footer && (
             <div className="safe-bottom flex shrink-0 items-center gap-0.5 border-t border-border/60 px-2 py-1.5">
               {props.footer}
@@ -411,7 +442,7 @@ function SectionRows(props: {
           <Collapse
             key={key}
             open={present && (!props.collapsed || selected)}
-            appear={animateEnter}
+            appear={animateEnter && !selected}
             data-flip-id={present ? thread.id : undefined}
             data-flip-group={props.section}
           >

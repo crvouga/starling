@@ -26,6 +26,7 @@ import type { MenuEntry } from "./ContextMenu.tsx";
 
 /** One glyph per quick action, the same wherever the action shows up. */
 const QUICK_ACTION_ICONS: Readonly<Record<ResourceQuickActionId, IconComponent>> = {
+  use_resource: Plus,
   view: ExternalLink,
   merge: GitMerge,
   resolve: Wrench,

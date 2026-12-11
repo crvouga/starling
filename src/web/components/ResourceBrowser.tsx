@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, ExternalLink, MessageSquareText, MoreHorizontal, PanelLeft, PanelRight, Plus, RotateCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Maximize2, Minimize2, ExternalLink, MessageSquareText, MoreHorizontal, PanelLeft, PanelRight, Plus, RotateCw, X } from "lucide-react";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { resolveResourceDestinationUrl } from "../../domain/resources.ts";
 import { canGoBack, canGoForward, closeOtherTabs, closeTab, currentResourceId, goBack, goForward, reopenClosedTab, selectTab, showIndex, type ViewerTabs } from "../../domain/viewer-tabs.ts";
@@ -11,8 +11,11 @@ import { buildResourceMenu } from "./resource-menu.tsx";
 import { ResourceViewer } from "./ResourceViewer.tsx";
 import { ResourcesPane, type ResourcesPaneProps } from "./ResourcesPane.tsx";
 
-/** The conversation and resource pages share the main workspace; the sidebar stays a link list. */
+/** Desktop keeps the conversation mounted beside the resource. Small screens use the same tabs one at a time. */
 export function ResourceBrowser(props: {
+  readonly desktop: boolean;
+  readonly width: number;
+  readonly divider: ReactNode;
   readonly thread: ThreadSnapshot | null;
   readonly tabs: ViewerTabs;
   readonly pages: Readonly<Record<string, ViewerPageLoad>>;
@@ -28,6 +31,10 @@ export function ResourceBrowser(props: {
   readonly children: ReactNode;
 }) {
   const { tabs, thread } = props;
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => { setExpanded(false); }, [thread?.id, props.conversation, props.resourcesOpen]);
+  const showPane = props.desktop ? props.resourcesOpen : !props.conversation;
+  const split = props.desktop && !(expanded && showPane && !props.conversation);
   const menu = useMenu();
   const opener = useResourceOpener();
   const stripRef = useRef<HTMLDivElement>(null);
@@ -82,7 +89,7 @@ export function ResourceBrowser(props: {
     <section aria-label="Workspace" className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background">
       {thread && (
         <div className="flex shrink-0 items-center border-b border-border/60 bg-surface pt-1">
-          {!props.conversation && <IconButton label="Toggle threads sidebar" shortcutId="view.toggleThreads" icon={PanelLeft} active={props.threadsOpen} onPress={props.onToggleThreads} />}
+          {!props.conversation && !split && <IconButton label="Toggle threads sidebar" shortcutId="view.toggleThreads" icon={PanelLeft} active={props.threadsOpen} onPress={props.onToggleThreads} />}
           <div ref={stripRef} role="tablist" aria-label="Workspace tabs" onKeyDown={onKeyDown} className="flex min-w-0 flex-1 items-center overflow-x-auto [scrollbar-width:none]">
             <button role="tab" id="workspace-tab-conversation" aria-controls="workspace-conversation" aria-selected={props.conversation} tabIndex={props.conversation ? 0 : -1} data-tab-id="conversation" onClick={props.onConversation} className={`${tabClass("conversation")} shrink-0`}>
               <MessageSquareText className="size-4" />Thread
@@ -102,13 +109,19 @@ export function ResourceBrowser(props: {
             })}
           </div>
           <button aria-label="New resource tab" title="All resources" data-shortcut="viewer.newTab" onClick={() => props.onChangeTabs(showIndex)} className={ICON_BUTTON_CLASS}><Plus /></button>
-          {!props.conversation && <IconButton label="Toggle resources pane" shortcutId="view.toggleResources" icon={PanelRight} active={props.resourcesOpen} onPress={props.onToggleResources} />}
+          {!props.conversation && !split && <IconButton label="Toggle resources pane" shortcutId="view.toggleResources" icon={PanelRight} active={props.resourcesOpen} onPress={props.onToggleResources} />}
         </div>
       )}
-      <div id="workspace-conversation" role="tabpanel" aria-labelledby={thread ? "workspace-tab-conversation" : undefined} hidden={!props.conversation} className="min-h-0 flex-1 [&:not([hidden])]:flex">{props.children}</div>
-      <div id="workspace-resource-view" role="tabpanel" aria-labelledby={`workspace-tab-${active?.id ?? "index"}`} hidden={props.conversation} className="min-h-0 flex-1 flex-col [&:not([hidden])]:flex">
+      <div className="flex min-h-0 flex-1">
+      <div id="workspace-conversation" role="tabpanel" aria-labelledby={thread ? "workspace-tab-conversation" : undefined} hidden={!split && !props.conversation} className="min-h-0 min-w-0 flex-1 [&:not([hidden])]:flex">{props.children}</div>
+      {split && showPane && props.divider}
+      <div hidden={!showPane} style={split ? { width: props.width, maxWidth: "58%" } : undefined}
+        className={split ? "min-w-0 shrink-0" : "min-w-0 flex-1"}>
+      {props.desktop && props.conversation && showPane && <ResourcesPane {...props.resourcesProps} />}
+      <div id="workspace-resource-view" role="tabpanel" aria-labelledby={`workspace-tab-${active?.id ?? "index"}`} hidden={props.conversation} className="h-full min-h-0 flex-col [&:not([hidden])]:flex">
         {active && (
           <div role="toolbar" aria-label="View navigation" className="flex h-11 shrink-0 items-center gap-1 border-b border-border/60 px-2">
+            {props.desktop && <IconButton label={expanded ? "Show thread alongside" : "Expand resource"} icon={expanded ? Minimize2 : Maximize2} onPress={() => setExpanded(!expanded)} />}
             <button aria-label="Back" title="Back" disabled={!canGoBack(tabs)} onClick={() => props.onChangeTabs(goBack)} className={ICON_BUTTON_CLASS}><ArrowLeft /></button>
             <button aria-label="Forward" title="Forward" disabled={!canGoForward(tabs)} onClick={() => props.onChangeTabs(goForward)} className={ICON_BUTTON_CLASS}><ArrowRight /></button>
             <button aria-label="Reload view" title="Reload view" disabled={!resource} onClick={() => resource && props.onReload(resource.id)} className={ICON_BUTTON_CLASS}><RotateCw /></button>
@@ -122,8 +135,10 @@ export function ResourceBrowser(props: {
         {notice && <p role="status" className="px-3 py-2 text-sm text-muted">{notice}</p>}
         <div className="relative min-h-0 flex-1">
           {thread && <ResourceViewer threadId={thread.id} tabs={tabs} resources={resources} resourcesReady pages={props.pages} onShowIndex={() => props.onChangeTabs(showIndex)} onNotice={setNotice} />}
-          {!active && <ResourcesPane {...props.resourcesProps} embedded />}
+          {!props.conversation && !active && <ResourcesPane {...props.resourcesProps} embedded />}
         </div>
+      </div>
+      </div>
       </div>
     </section>
   );

@@ -13,8 +13,8 @@ const MAX_MESSAGE_CHARS = 1_500;
 const MAX_EXCERPT_CHARS = 6_000;
 
 const SYSTEM_PROMPT = [
-  "You name threads in a developer's agentic IDE. Each thread is one piece of work an agent does.",
-  "Reply with a title of 2 to 7 words that says what the work is: name the repository, feature, bug or question when the conversation does.",
+  "Name each thread after the work the user wants to accomplish.",
+  "Reply with a title of 2 to 7 words that says what the work is: name the deliverable, subject, repository or question when the conversation does.",
   "Sentence case. No quotes, no trailing punctuation, no emoji, no prefix such as 'Title:'.",
   "When there is no task yet (a greeting, say), describe the conversation plainly, e.g. 'Greeting and introductions'.",
 ].join(" ");

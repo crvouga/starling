@@ -39,21 +39,31 @@ function views(page: Page) {
   };
 }
 
-test("resource links open full workspace tabs while the sidebar stays simple", async ({ page, context, isMobile }, testInfo) => {
+test("resources open beside the thread on desktop and fill the workspace on mobile", async ({ page, context, isMobile }, testInfo) => {
   await threadWithResources(page, `browser-${Date.now()}`);
   const { sidebar, workspace, tabs, link, showing, thread } = views(page);
   if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
   await expect(sidebar.getByRole("tab")).toHaveCount(0);
-  const width = (await sidebar.boundingBox())!.width;
+
   await link(/Workspace/).click();
   await showing("Workspace");
   await expect(tabs).toHaveCount(3); // Thread, resource index, Workspace
-  await expect(page.getByRole("main", { name: "Thread" })).toBeHidden();
+  const main = page.getByRole("main", { name: "Thread" });
+  if (isMobile) await expect(main).toBeHidden();
+  else {
+    await expect(main.getByLabel("Message composer")).toBeVisible();
+    const bounds = (await main.boundingBox())!;
+    expect((await page.locator("#workspace-resource-view").boundingBox())!.x).toBeGreaterThanOrEqual(bounds.x + bounds.width);
+    await page.getByRole("button", { name: "Expand resource" }).click();
+    await expect(main).toBeHidden();
+    await page.getByRole("button", { name: "Show thread alongside" }).click();
+    await expect(main).toBeVisible();
+  }
   const frame = page.frameLocator('iframe[title="Workspace"]');
   await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
   await expect(page.locator('iframe[title="Workspace"]')).toHaveAttribute("sandbox", /allow-same-origin/);
   if (isMobile) await expect(sidebar).toBeHidden();
-  else expect((await sidebar.boundingBox())!.width).toBeCloseTo(width, 0);
+
   await expect(page).toHaveURL(/resource=/);
   const resourceUrl = page.url();
   await page.screenshot({ path: testInfo.outputPath("workspace-view.png") });
@@ -163,4 +173,40 @@ test("an attached file opens its actual text as a safe workspace view", async ({
   const frame = page.frameLocator('iframe[title="note.txt"]');
   await expect(frame.getByText("<h1>File body</h1>", { exact: true })).toBeVisible();
   await expect(frame.getByRole("heading", { name: "File body", exact: true })).toHaveCount(0);
+});
+
+test("attach and reuse resources without starting a run or losing the draft", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Desktop split workspace");
+  await signInAs(page, `references-${Date.now()}`);
+  await send(page, "Quarterly planning");
+  const log = page.getByRole("log", { name: "Conversation" });
+  await expect(log).toContainText("Simulated reply");
+  const composer = page.getByLabel("Message composer");
+  await composer.fill("Compare these");
+  const pane = page.getByRole("complementary", { name: "Resources" });
+  const add = pane.getByRole("button", { name: "Add resource" });
+  await add.click();
+  await page.getByRole("menuitem", { name: /Other resource/ }).click();
+  await pane.getByRole("textbox", { name: "Other resource" }).fill("Board meeting");
+  await pane.getByRole("button", { name: "Attach", exact: true }).click();
+  await expect(pane.getByRole("link", { name: /Board meeting/ })).toBeVisible();
+  await add.click();
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("menuitem", { name: /Upload files/ }).click();
+  await (await chooser).setFiles({ name: "orders.csv", mimeType: "text/csv", buffer: Buffer.from("order,total\nA,321") });
+  await expect(pane.getByRole("link", { name: /orders.csv/ })).toBeVisible();
+  await page.reload();
+  await expect(pane.getByRole("link", { name: /Board meeting/ })).toBeVisible();
+  await expect(composer).toHaveValue("Compare these");
+  await expect(log).not.toContainText("orders.csv");
+  await pane.getByRole("link", { name: /orders.csv/ }).click();
+  await expect(page.getByRole("cell", { name: "321" })).toBeVisible();
+  await page.getByRole("button", { name: "Actions for orders.csv" }).click();
+  await page.getByRole("menuitem", { name: /Add to message/ }).click();
+  await expect(composer).toHaveValue(/^Compare these\s+@upload:upl_\w+\/orders.csv /);
+  const search = page.getByRole("searchbox", { name: "Find a thread" });
+  await search.fill("not present");
+  await expect(page.getByText("No matching threads.")).toBeVisible();
+  await search.fill("planning");
+  await expect(page.getByRole("region", { name: "Thread matches" }).getByRole("button", { name: /Quarterly planning/ })).toBeVisible();
 });

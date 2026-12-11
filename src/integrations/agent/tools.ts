@@ -31,6 +31,10 @@ export const ASSOCIABLE_RESOURCE_TYPES = [
   "sandbox",
   "preview",
   "mockingbird_fleet",
+  "folder",
+  "process",
+  "service",
+  "custom",
   "artifact",
   "url",
 ] as const satisfies readonly ResourceType[];
@@ -97,7 +101,7 @@ export const AGENT_TOOL_DEFINITIONS = {
   fs_read: {
     name: "fs_read",
     category: "execution",
-    description: "Read a file from a sandbox workspace.",
+    description: "Read up to 256 KiB of UTF-8 text. Use exec_command to inspect binary formats and publish_file to deliver files.",
     inputSchema: z.object({
       sandboxId: z.string().min(1).optional(),
       path: z.string().min(1),
@@ -123,6 +127,17 @@ export const AGENT_TOOL_DEFINITIONS = {
       sandboxId: z.string().min(1).optional(),
       uploadId: z.string().regex(/^upl_[a-f0-9]{24}$/),
       path: z.string().min(1).optional(),
+    }),
+  },
+  publish_file: {
+    name: "publish_file",
+    category: "execution",
+    description:
+      "Save an existing file under /workspace (including binary formats, up to 25 MB) as a persistent, downloadable resource for this thread's owner. Returns the download URL and file metadata. Defaults to the source filename.",
+    inputSchema: z.object({
+      path: z.string().min(1),
+      name: z.string().trim().min(1).optional(),
+      contentType: z.string().trim().min(1).optional(),
     }),
   },
   sandbox_provision: {
@@ -168,7 +183,7 @@ export const AGENT_TOOL_DEFINITIONS = {
   resource_associate: {
     name: "resource_associate",
     category: "resources",
-    description: "Associate a typed, observable resource with the current thread.",
+    description: "Associate a typed, observable resource with the current thread. Use publish_file to deliver generated files. For folder, process or service use the workspace path, process name or service name as displayName. Use custom for other resources, with a descriptive subtitle and optional URL.",
     inputSchema: z.object({
       id: z.string().min(1),
       type: z.enum(ASSOCIABLE_RESOURCE_TYPES),
@@ -182,9 +197,9 @@ export const AGENT_TOOL_DEFINITIONS = {
   resource_inspect: {
     name: "resource_inspect",
     category: "resources",
-    description: "Inspect a resource attached to the thread.",
+    description: "List this thread's resources, or supply resourceId to inspect one resource's metadata, including artifactKey for uploads.",
     inputSchema: z.object({
-      resourceId: z.string().min(1),
+      resourceId: z.string().min(1).optional(),
     }),
   },
   resource_remove: {
@@ -389,7 +404,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     name: "mockingbird_discover",
     category: "mockingbird",
     description:
-      "Discover supported Emulator services exposing stable URLs and their fleet capability contract.",
+      "Check which emulator services are running in the current workspace.",
     inputSchema: z.object({
       sandboxId: z.string().min(1).optional(),
     }),
@@ -398,22 +413,10 @@ export const AGENT_TOOL_DEFINITIONS = {
     name: "mockingbird_fleet_control",
     category: "mockingbird",
     description:
-      "Start, stop, reset, snapshot, restore, or adjust virtual clock/faults on an Emulator service fleet.",
+      "Start or stop the local emulator fleet configured in mockingbird.json. Export or import its snapshot at /workspace/emulator-snapshot.json.",
     inputSchema: z.object({
       sandboxId: z.string().min(1).optional(),
-      operation: z.enum([
-        "start",
-        "stop",
-        "reset",
-        "export_archive",
-        "import_archive",
-        "clock_advance",
-        "clock_freeze",
-        "inject_fault",
-        "inspect_state",
-        "list_notifications",
-      ]),
-      params: z.record(z.string(), z.unknown()).default({}),
+      operation: z.enum(["start", "stop", "export_archive", "import_archive"]),
     }),
   },
 } as const satisfies Record<string, AgentToolDefinition>;

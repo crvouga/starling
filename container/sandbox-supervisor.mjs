@@ -437,6 +437,12 @@ function mockingbirdHeaders(adminKey) {
   return headers;
 }
 
+// The standalone fleet serves readiness at /__admin/health. The in-process
+// adapter used by tests has a different /fleet/status endpoint.
+function fleetHealthUrl(adminBase) {
+  return adminBase.replace(/\/fleet\/?$/, "") + "/health";
+}
+
 async function loadMockingbirdMeta() {
   return readJsonFile(path.join(MOCKINGBIRD_DIR, "meta.json"));
 }
@@ -473,6 +479,7 @@ async function handleMockingbirdCommand(subcommand, rawArgs) {
           {
             ok: true,
             status: "already_running",
+            services: Object.keys(ready?.services ?? {}),
             pid: existing.pid,
             adminBase: ready?.adminBase ?? existing.adminBase,
             dashboard: ready?.dashboard ?? existing.dashboard,
@@ -570,8 +577,8 @@ async function handleMockingbirdCommand(subcommand, rawArgs) {
       };
       await writePrivateJson(path.join(MOCKINGBIRD_DIR, "meta.json"), meta);
 
-      // Verify /status endpoint responds before returning ready.
-      const statusRes = await fetch(`${adminBase}/status`, {
+      // Verify protocol health before returning ready.
+      const statusRes = await fetch(fleetHealthUrl(adminBase), {
         headers: mockingbirdHeaders(adminKey),
         redirect: "manual",
         signal: AbortSignal.timeout(5000),
@@ -589,7 +596,7 @@ async function handleMockingbirdCommand(subcommand, rawArgs) {
           pid: child.pid,
           adminBase,
           dashboard: meta.dashboard,
-          services: Object.keys(readyManifest.services || {}),
+          services: Object.keys(statusJson?.services ?? readyManifest.services ?? {}),
           fleetReady: statusJson?.ready !== false,
         },
         knownSecrets,
@@ -613,7 +620,7 @@ async function handleMockingbirdCommand(subcommand, rawArgs) {
       }
       const adminBase = await resolveMockingbirdAdminBase(flags);
       try {
-        const res = await fetch(`${adminBase}/status`, {
+        const res = await fetch(fleetHealthUrl(adminBase), {
           headers: mockingbirdHeaders(adminKey),
           redirect: "manual",
           signal: AbortSignal.timeout(4000),

@@ -1,12 +1,9 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { Markdown, StreamMarkdown } from "@heroui-pro/react/markdown";
+import { MessageMarkdown } from "../src/web/components/MessageMarkdown.tsx";
 
-/**
- * Agent replies are untrusted (prompt injection can put anything in them) and are rendered with
- * HeroUI Pro's Markdown / StreamMarkdown. Neither may turn them into script-capable HTML.
- */
+// Agent replies are untrusted, including while a message is still streaming.
 const HOSTILE = [
   "[click me](javascript:alert(1))",
   "[data](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)",
@@ -17,16 +14,11 @@ const HOSTILE = [
   "[ok](https://example.com/docs)",
 ].join("\n\n");
 
-const renderers = [
-  ["Markdown", () => createElement(Markdown, { children: HOSTILE })],
-  ["StreamMarkdown (finished)", () => createElement(StreamMarkdown, { children: HOSTILE })],
-  ["StreamMarkdown (streaming)", () => createElement(StreamMarkdown, { children: HOSTILE, isStreaming: true })],
-] as const;
-
 describe("agent markdown rendering", () => {
-  for (const [name, render] of renderers) {
-    it(`${name} drops script URLs and raw HTML but keeps normal links`, () => {
-      const html = renderToStaticMarkup(render());
+  it.each([["complete", HOSTILE], ["partial", HOSTILE + "\n\n[unfinished](javascript:"]])(
+    "drops script URLs and raw HTML but keeps normal links in a %s reply",
+    (_, text) => {
+      const html = renderToStaticMarkup(createElement(MessageMarkdown, { text }));
       expect(html).not.toMatch(/href="\s*javascript:/i);
       expect(html).not.toMatch(/href="\s*data:/i);
       expect(html).not.toMatch(/<script/i);
@@ -34,6 +26,6 @@ describe("agent markdown rendering", () => {
       // Raw HTML may appear as escaped text (&lt;img …&gt;) but never as a real tag with handlers.
       expect(html).not.toMatch(/<[a-z][^>]*\son[a-z]+=/i);
       expect(html).toContain('href="https://example.com/docs"');
-    });
-  }
+    },
+  );
 });

@@ -153,6 +153,7 @@ function createTestControlPlane(options?: {
 
     saveUpload: (userId, params) => storeUpload(w.objects, userId, params),
     readUpload: (userId, uploadId) => loadUpload(w.objects, userId, uploadId),
+    async inspectThreadWorkspace() { return null; },
     async readThreadFile() { return null; },
     async getThreadResource(userId, threadId, resourceId) {
       return w.user(userId).getThreadResource(threadId, resourceId);

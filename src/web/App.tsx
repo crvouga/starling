@@ -115,7 +115,7 @@ const LEFT_OPEN_STORAGE_KEY = "starling:left-sidebar-open";
 
 const RIGHT_DEFAULT_WIDTH = 296;
 const RIGHT_MIN_WIDTH = 200;
-const RIGHT_MAX_WIDTH = 440;
+const RIGHT_MAX_WIDTH = 880;
 const RIGHT_STORAGE_KEY = "starling:right-sidebar-width";
 const RIGHT_OPEN_STORAGE_KEY = "starling:right-sidebar-open";
 
@@ -696,7 +696,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   const syncClient = useSyncClient();
   const keyboard = useKeyboard();
   const settingsShortcut = useActionShortcut("app.settings");
-  const isDesktopSidebars = useMediaQuery("(min-width: 768px)");
+  const isDesktopSidebars = useMediaQuery("(min-width: 1024px)");
 
   // ---- Pure Local-First Reactive SQLite Queries (Zero REST Domain Fetching!) ----
   const signedOut = props.initialProfile === null;
@@ -754,6 +754,12 @@ function WorkspaceShell(props: WorkspaceProps) {
   const [rightWidth, setRightWidth] = useState<number>(() =>
     readStoredWidth(RIGHT_STORAGE_KEY, RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH),
   );
+  const [viewerWidth, setViewerWidth] = useState(() =>
+    readStoredWidth("starling:viewer-width", 520, 300, RIGHT_MAX_WIDTH),
+  );
+  useEffect(() => {
+    try { localStorage.setItem("starling:viewer-width", String(viewerWidth)); } catch {}
+  }, [viewerWidth]);
   const [mobileThreadsOpen, setMobileThreadsOpen] = useState(false);
   const [mobileResourcesOpen, setMobileResourcesOpen] = useState(false);
   const [activeDrag, setActiveDrag] = useState<"left" | "right" | null>(null);
@@ -776,13 +782,21 @@ function WorkspaceShell(props: WorkspaceProps) {
   const viewerPages = useViewerPages(selectedThreadId, threadResources, viewerTabs);
   /** Whether a resource page is in front for view-specific keyboard commands. */
   const pageInFront = !showConversation && selectedThreadId !== null && activeResourceId(viewerTabs) !== null;
+  const viewing = !showConversation && !!paneThread;
+  const resizeRight = viewing ? setViewerWidth : setRightWidth;
+  const paneWidth = viewing ? viewerWidth : rightWidth;
+  const minWidth = viewing ? 300 : RIGHT_MIN_WIDTH;
+  useEffect(() => {
+    if (viewing && isDesktopSidebars) setRightSidebarOpen(true);
+  }, [viewing, isDesktopSidebars, location.resourceId]);
   const changeViewerTabs = useCallback(
     (transition: (tabs: ViewerTabs) => ViewerTabs, focusView = true) => {
       if (!selectedThreadId) return;
       const next = transition(viewerTabs);
       updateViewerTabs(selectedThreadId, () => next);
+      if (focusView && isDesktopSidebars) setRightSidebarOpen(true);
       if (focusView || !showConversation) navigate({ threadId: selectedThreadId, view: "resources", resourceId: activeResourceId(next) });
-    }, [selectedThreadId, viewerTabs, updateViewerTabs, navigate, showConversation],
+    }, [selectedThreadId, viewerTabs, updateViewerTabs, navigate, showConversation, isDesktopSidebars],
   );
   // Opening a shared URL, reloading, and browser Back/Forward restore the addressed view.
   useEffect(() => {
@@ -861,7 +875,8 @@ function WorkspaceShell(props: WorkspaceProps) {
 
   // Auto-select first replicated thread on initial load unless user explicitly clicked New Thread
   useEffect(() => {
-    if (selectedThreadId || userClearedSelectionRef.current || new URL(window.location.href).searchParams.has("new")) return;
+    const params = new URL(window.location.href).searchParams;
+    if (selectedThreadId || userClearedSelectionRef.current || params.has("new") || params.has("thread") || draft) return;
     const first =
       threads.attention[0] ??
       threads.working[0] ??
@@ -869,7 +884,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       threads.settled[0] ??
       null;
     if (first) navigate({ threadId: first.id, resourceId: null, view: "conversation" }, true);
-  }, [selectedThreadId, threads]);
+  }, [selectedThreadId, threads, draft]);
 
   // Apply replicated theme preference automatically across tabs/devices
   useEffect(() => {
@@ -930,7 +945,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       if (origin.side === "left") {
         setLeftWidth(clamp(origin.startWidth + deltaX, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH));
       } else {
-        setRightWidth(clamp(origin.startWidth - deltaX, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH));
+        resizeRight(clamp(origin.startWidth - deltaX, minWidth, RIGHT_MAX_WIDTH));
       }
     };
 
@@ -949,13 +964,13 @@ function WorkspaceShell(props: WorkspaceProps) {
       window.removeEventListener("pointerup", onEnd);
       window.removeEventListener("pointercancel", onEnd);
     };
-  }, [activeDrag]);
+  }, [activeDrag, resizeRight, minWidth]);
 
   const startResize = (side: "left" | "right", clientX: number) => {
     dragOriginRef.current = {
       side,
       startX: clientX,
-      startWidth: side === "left" ? leftWidth : rightWidth,
+      startWidth: side === "left" ? leftWidth : paneWidth,
     };
     setActiveDrag(side);
   };
@@ -1100,13 +1115,16 @@ function WorkspaceShell(props: WorkspaceProps) {
   }, [isDesktopSidebars]);
 
   const focusResourcesPane = useCallback(() => {
-    if (isDesktopSidebars) setRightSidebarOpen(true);
+    if (isDesktopSidebars) {
+      setRightSidebarOpen(true);
+      if (viewing) navigate({ threadId: selectedThreadId, view: "conversation", resourceId: null });
+    }
     else {
       setMobileThreadsOpen(false);
       setMobileResourcesOpen(true);
     }
     focusPane("Resources");
-  }, [isDesktopSidebars]);
+  }, [isDesktopSidebars, viewing, selectedThreadId, navigate]);
 
   const showResourcesIndex = useCallback(() => {
     changeViewerTabs(showIndex);
@@ -1115,7 +1133,10 @@ function WorkspaceShell(props: WorkspaceProps) {
 
   const openAddResourceMenu = useCallback(() => {
     // Target the visible sidebar, not the workspace index that can be mounted behind the conversation.
-    if (isDesktopSidebars) setRightSidebarOpen(true);
+    if (isDesktopSidebars) {
+      setRightSidebarOpen(true);
+      if (viewing) navigate({ threadId: selectedThreadId, view: "conversation", resourceId: null });
+    }
     else {
       setMobileThreadsOpen(false);
       setMobileResourcesOpen(true);
@@ -1123,7 +1144,7 @@ function WorkspaceShell(props: WorkspaceProps) {
     afterPaint(() =>
       document.querySelector<HTMLElement>('aside[aria-label="Resources"] [data-shortcut="resources.add"]')?.click(),
     );
-  }, [isDesktopSidebars]);
+  }, [isDesktopSidebars, viewing, selectedThreadId, navigate]);
 
   const toggleZenMode = useCallback(() => {
     if (!isDesktopSidebars) return;
@@ -1416,6 +1437,7 @@ function WorkspaceShell(props: WorkspaceProps) {
         const runId = newClientId("run");
         userClearedSelectionRef.current = false;
         setSelectedThreadId(threadId);
+        setComposerFocusSeq((n) => n + 1);
         if (!overrideText) setDrafts((prev) => ({ ...prev, __new__: "" }));
         const created = createThreadMut.mutate({
           threadId,
@@ -1729,13 +1751,19 @@ function WorkspaceShell(props: WorkspaceProps) {
           )}
 
           <ResourceBrowser
+            desktop={isDesktopSidebars}
+            width={paneWidth}
+            divider={<ResizeHandle label="Resize resources sidebar" side="right" value={paneWidth} min={minWidth} max={RIGHT_MAX_WIDTH}
+              dragging={activeDrag === "right"} onPointerStart={(clientX) => startResize("right", clientX)}
+              onAdjust={(delta) => resizeRight((prev) => clamp(prev + delta, minWidth, RIGHT_MAX_WIDTH))}
+              onReset={() => resizeRight(viewing ? 520 : RIGHT_DEFAULT_WIDTH)} />}
             thread={paneThread} tabs={viewerTabs} pages={viewerPages.pages} conversation={showConversation || !paneThread}
             onConversation={() => navigate({ threadId: selectedThreadId, resourceId: null, view: "conversation" })}
             onChangeTabs={changeViewerTabs} onReload={viewerPages.reload}
             onToggleThreads={handleToggleThreadsSidebar} onToggleResources={handleToggleResourcesSidebar}
             threadsOpen={isDesktopSidebars ? leftSidebarOpen : mobileThreadsOpen}
             resourcesOpen={isDesktopSidebars ? rightSidebarOpen : mobileResourcesOpen}
-            resourcesProps={{ thread: paneThread, onClose: () => {}, onSendIntent: (text) => { focusComposer(); void handleSendMessage("send", text); }, onAddMentionPrefix: handleAddMentionPrefix, emulatorMode: props.emulatorMode, onExit: focusComposer }}
+            resourcesProps={{ thread: paneThread, onClose: () => setRightSidebarOpen(false), onSendIntent: (text) => { focusComposer(); void handleSendMessage("send", text); }, onAddMentionPrefix: handleAddMentionPrefix, emulatorMode: props.emulatorMode, onExit: focusComposer }}
           >
           <ThreadPane
             thread={paneThread}
@@ -1744,6 +1772,7 @@ function WorkspaceShell(props: WorkspaceProps) {
             onRegenerateTitle={() => {
               if (activeThread) regenerateTitle(activeThread.id);
             }}
+            draftKey={activeDraftKey}
             draft={draft}
             onDraftChange={(val) => setDrafts((prev) => ({ ...prev, [activeDraftKey]: val }))}
             availableRepos={repos}
@@ -1823,29 +1852,6 @@ function WorkspaceShell(props: WorkspaceProps) {
           />
 
           </ResourceBrowser>
-
-          {/* Resources stay a compact list of links and actions beside the workspace. */}
-          {isDesktopSidebars && rightSidebarOpen && (
-            <>
-              <ResizeHandle label="Resize resources sidebar" side="right" value={rightWidth} min={RIGHT_MIN_WIDTH} max={RIGHT_MAX_WIDTH} dragging={activeDrag === "right"} onPointerStart={(clientX) => startResize("right", clientX)} onAdjust={(delta) => setRightWidth((prev) => clamp(prev + delta, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH))} onReset={() => setRightWidth(RIGHT_DEFAULT_WIDTH)} />
-              <div
-                style={{ width: `${rightWidth}px` }}
-                className="flex h-full shrink-0 overflow-hidden"
-              >
-                <ResourcesPane
-                  thread={paneThread}
-
-                  onClose={() => setRightSidebarOpen(false)}
-                  onSendIntent={(text) => {
-                    void handleSendMessage("send", text);
-                  }}
-                  onAddMentionPrefix={handleAddMentionPrefix}
-                  emulatorMode={props.emulatorMode}
-                  onExit={focusComposer}
-                />
-              </div>
-            </>
-          )}
 
           {/* Mobile Resources Drawer (exact right-hand mirror of Mobile Threads Drawer) */}
           {!isDesktopSidebars && (
