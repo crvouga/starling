@@ -1,5 +1,5 @@
 import { parseIssueNumber } from "../domain/mentions.ts";
-import { canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
+import { canonicalizeAgentResource, canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
 import type { ThreadToUserOp, ThreadToUserResult } from "../domain/ops.ts";
 import { AgentToolRegistry } from "../integrations/agent/tools.ts";
 import { buildSignedWebhookCallbackUrl } from "../integrations/clerk/auth.ts";
@@ -175,8 +175,10 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
 
     resource_associate: async (input) => {
       const nowMs = d.now();
+      // The same GitHub entity must be one row however the agent spells it (and the user's @repo: row).
+      const canonical = canonicalizeAgentResource(input);
       const res: ResourceAssociation = {
-        id: input.id,
+        id: canonical.id,
         type: input.type,
         displayName: input.displayName,
         subtitle: input.subtitle ?? input.type,
@@ -186,7 +188,7 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
         source: "agent_tool",
         url: input.url,
         availableActions: [{ kind: "open_external", label: "Open in new tab" }],
-        metadata: {},
+        metadata: canonical.metadata,
         lastSyncedAtMs: nowMs,
         staleAfterMs: null,
         version: nowMs,

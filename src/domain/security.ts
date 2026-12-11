@@ -272,7 +272,7 @@ export async function verifyPreviewTicket(
 
 export function tenantR2Key(
   userId: string,
-  category: "checkpoints" | "caches" | "artifacts" | "transcripts",
+  category: "checkpoints" | "caches" | "artifacts" | "transcripts" | "uploads",
   ...segments: string[]
 ): string {
   const safeUser = sanitizeKeySegment(userId);

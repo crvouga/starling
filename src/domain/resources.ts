@@ -395,3 +395,107 @@ export function upsertResourceAssociation(
   next[index] = merged;
   return { resources: next, changed: true };
 }
+
+const RESOURCE_TYPE_LABEL: Readonly<Record<ResourceType, string>> = {
+  github_repo: "Repository",
+  github_branch: "Branch",
+  github_pr: "Pull request",
+  github_issue: "Issue",
+  github_check: "Check",
+  github_release: "Release",
+  agent_session: "Agent session",
+  sandbox: "Workspace",
+  preview: "Preview",
+  mockingbird_fleet: "Emulator",
+  artifact: "File",
+  url: "Link",
+};
+
+/** What kind of entity a resource is, in a word or two: "Repository", "Pull request", "Workspace". */
+export function resourceTypeLabel(type: ResourceType): string {
+  return RESOURCE_TYPE_LABEL[type];
+}
+
+/**
+ * The secondary line under a resource's name in the Resources pane. It always says what the entity
+ * is (repository, pull request, workspace, ...) and adds the resource's own detail (a PR title, a
+ * branch, a port) unless that detail already says it.
+ */
+export function describeResource(resource: Pick<ResourceAssociation, "type" | "subtitle">): string {
+  const label = resourceTypeLabel(resource.type);
+  const detail = (resource.subtitle ?? "").trim();
+  if (!detail) return label;
+  if (detail.toLowerCase().includes(label.toLowerCase())) return detail;
+  return `${label} · ${detail}`;
+}
+
+const GITHUB_SLUG = "[A-Za-z0-9](?:[A-Za-z0-9._-]*)";
+
+/**
+ * The canonical identity for what an agent calls a GitHub repository, pull request or issue, so the
+ * agent's own `resource_associate` call and a user's `@repo:` mention (or a later webhook) are one
+ * row, not two. Anything it cannot recognise is left as the agent named it.
+ */
+export function canonicalizeAgentResource(input: {
+  readonly id: string;
+  readonly type: ResourceType;
+  readonly displayName: string;
+  readonly url?: string;
+}): { readonly id: string; readonly metadata: ResourceMetadata } {
+  const candidates = [input.url ?? "", input.id, input.displayName].map((v) => v.trim());
+  const first = <T>(read: (text: string) => T | null): T | null => {
+    for (const candidate of candidates) {
+      const hit = read(candidate);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  if (input.type === "github_repo") {
+    const repo = first((text) => {
+      const m = new RegExp(`^(?:https?://github\\.com/|github:repo:)?(${GITHUB_SLUG})/(${GITHUB_SLUG}?)(?:\\.git)?/?$`, "i").exec(text);
+      return m ? { owner: m[1]!, repo: m[2]! } : null;
+    });
+    if (repo) return { id: canonicalResourceId({ type: "github_repo", ...repo }), metadata: repo };
+  }
+  if (input.type === "github_pr" || input.type === "github_issue") {
+    const kind = input.type === "github_pr" ? "pull" : "issues";
+    const ref = first((text) => {
+      const m =
+        new RegExp(`github\\.com/(${GITHUB_SLUG})/(${GITHUB_SLUG})/${kind}/(\\d+)`, "i").exec(text) ??
+        new RegExp(`^(?:github:(?:pr|issue):)?(${GITHUB_SLUG})/(${GITHUB_SLUG})#(\\d+)$`, "i").exec(text);
+      return m ? { owner: m[1]!, repo: m[2]!, number: Number(m[3]) } : null;
+    });
+    if (ref) {
+      return {
+        id: canonicalResourceId({ type: input.type, ...ref }),
+        metadata: ref,
+      };
+    }
+  }
+  return { id: input.id, metadata: {} };
+}
+
+const DEDUPED_TYPES: ReadonlySet<ResourceType> = new Set(["github_repo", "github_branch", "github_pr", "github_issue", "github_release"]);
+
+/**
+ * Collapses rows that name the same GitHub entity under different ids (older threads hold both a
+ * user's `@repo:` row and the agent's own). Keeps the newest row, at the position of the first.
+ */
+export function dedupeResourcesForDisplay(resources: readonly ResourceAssociation[]): ResourceAssociation[] {
+  const winner = new Map<string, ResourceAssociation>();
+  const keyOf = (r: ResourceAssociation) => (DEDUPED_TYPES.has(r.type) ? `${r.type}:${r.displayName.trim().toLowerCase()}` : r.id);
+  for (const r of resources) {
+    const key = keyOf(r);
+    const current = winner.get(key);
+    if (!current || r.version >= current.version) winner.set(key, r);
+  }
+  const emitted = new Set<string>();
+  const out: ResourceAssociation[] = [];
+  for (const r of resources) {
+    const key = keyOf(r);
+    if (emitted.has(key)) continue;
+    emitted.add(key);
+    out.push(winner.get(key)!);
+  }
+  return out;
+}

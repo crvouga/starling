@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollShadow } from "@heroui/react";
 import { ChevronRight, CircleAlert, CircleCheck, GitMerge, MoreHorizontal, Plus, Terminal } from "lucide-react";
 import { composeIntentInstruction } from "../../domain/intents.ts";
-import { groupResourcesBySection, resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
+import { dedupeResourcesForDisplay, describeResource, groupResourcesBySection, resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { api, type SimulateWebhookParams } from "../api.ts";
 import { usePaneKeyHandler, useRovingTabindex } from "../keyboard/list-navigation.ts";
@@ -27,7 +27,8 @@ const NO_RESOURCES: readonly ResourceAssociation[] = [];
 /** A quiet list of links and their actions. Views open in the workspace's browser tabs. */
 export function ResourcesPane(props: ResourcesPaneProps) {
   const threadId = props.thread?.id ?? null;
-  const resources = props.thread?.resources ?? NO_RESOURCES;
+  const allResources = props.thread?.resources ?? NO_RESOURCES;
+  const resources = useMemo(() => dedupeResourcesForDisplay(allResources), [allResources]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -230,7 +231,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
               >
                 <a
                   href={resolveResourceDestinationUrl(resource, threadId ?? "")}
-                  title={resource.subtitle ?? resource.displayName}
+                  title={`${resource.displayName} — ${describeResource(resource)}`}
                   target="_blank"
                   rel="noopener noreferrer"
                   data-kb-item=""
@@ -248,6 +249,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                     >
                       {resource.displayName}
                     </span>
+                    <span className="block truncate text-xs leading-snug text-muted">{describeResource(resource)}</span>
                   </span>
                   <ResourceStateGlyph resource={resource} />
                 </a>

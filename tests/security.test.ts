@@ -28,6 +28,7 @@ import {
   readLocalDevCookie,
 } from "../src/worker/app.ts";
 import type { StarlingControlPlane } from "../src/worker/control-plane.ts";
+import { loadUpload, storeUpload } from "../src/worker/uploads.ts";
 
 const PREVIEW_SECRET = "test-preview-signing-secret-32-bytes-key";
 const WEBHOOK_SECRET = "test-github-webhook-hmac-secret";
@@ -150,6 +151,8 @@ function createTestControlPlane(options?: {
       return w.user(userId).createAutomatedThread({ ...params, origin: "automation" });
     },
 
+    saveUpload: (userId, params) => storeUpload(w.objects, userId, params),
+    readUpload: (userId, uploadId) => loadUpload(w.objects, userId, uploadId),
     async readThreadFile() { return null; },
     async getThreadResource(userId, threadId, resourceId) {
       return w.user(userId).getThreadResource(threadId, resourceId);

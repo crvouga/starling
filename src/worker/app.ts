@@ -22,6 +22,8 @@ import type {
   StarlingControlPlane,
 } from "./control-plane.ts";
 import { handleEnrollRequest, isMachinesNotConfiguredMessage } from "./machines.ts";
+import { MAX_UPLOAD_BYTES } from "../domain/uploads.ts";
+import { UploadTooLargeError } from "./uploads.ts";
 
 const LOCAL_DEV_COOKIE_NAME = "starling_local_dev";
 const LOCAL_DEV_TTL_MS = 7 * 24 * 60 * 60 * 1_000;
@@ -458,6 +460,49 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     return c.json(await checkFrameable(parsed.data, cp.appOrigin), 200, { "cache-control": "private, max-age=600" });
   });
 
+  // ---------- Uploads: files dropped into the chat input ----------
+  // Stored in R2 under the signed-in user's own tenant prefix; the key never comes from the request.
+
+  app.post("/api/uploads", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.json({ error: "Unauthorized" }, 401);
+    const declared = Number(c.req.header("content-length") ?? "0");
+    if (declared > MAX_UPLOAD_BYTES) return c.json({ error: uploadTooLargeMessage() }, 413);
+    const name = c.req.query("name") ?? "";
+    if (!name.trim()) return c.json({ error: "A file name is required" }, 400);
+    try {
+      const body = await c.req.arrayBuffer();
+      if (body.byteLength === 0) return c.json({ error: "The file is empty" }, 400);
+      const record = await cp.saveUpload(auth.userId, {
+        name,
+        contentType: c.req.header("content-type") ?? undefined,
+        body,
+      });
+      return c.json(record, 201);
+    } catch (err) {
+      if (err instanceof UploadTooLargeError) return c.json({ error: err.message }, 413);
+      return mapDomainError(c, err);
+    }
+  });
+
+  app.get("/api/uploads/:id", async (c) => {
+    const auth = await cp.authenticateRequest(c.req.raw);
+    if (!auth.authenticated) return c.text("Sign in required to open this file", 401);
+    const found = await cp.readUpload(auth.userId, c.req.param("id"));
+    if (!found) return c.text("File not found", 404);
+    // Always a download, never rendered on the app's origin.
+    return new Response(found.body, {
+      status: 200,
+      headers: {
+        "content-type": found.record.contentType,
+        "content-length": String(found.record.size),
+        "content-disposition": `attachment; filename="${found.record.name.replace(/[^A-Za-z0-9._-]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(found.record.name)}`,
+        "content-security-policy": "default-src 'none'; sandbox",
+        "cache-control": "private, no-store",
+      },
+    });
+  });
+
   // ---------- Usage, External Discovery & Privileged Controls ----------
 
   app.get("/api/usage", async (c) => {
@@ -722,6 +767,10 @@ function mapDomainError(
     return c.json({ error: message }, 409);
   }
   return c.json({ error: message }, 500);
+}
+
+function uploadTooLargeMessage(): string {
+  return `Files can be at most ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB`;
 }
 
 function randomToken(bytesCount: number): string {
