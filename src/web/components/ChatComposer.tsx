@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { ListBox, Surface } from "@heroui/react";
 import { PromptInput } from "@heroui-pro/react/prompt-input";
-import { AtSign, Cpu, Gauge, Pencil, Send } from "lucide-react";
+import { AtSign, CircleAlert, Cpu, Gauge, LoaderCircle, Paperclip, Pencil, Send, X } from "lucide-react";
 import { findActiveMentionAtCursor, parseMessageMentions, type MentionKind } from "../../domain/mentions.ts";
 import type { QueuedCommand } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
+import { formatUploadRef, parseUploadRef } from "../../domain/uploads.ts";
+import { api } from "../api.ts";
 import { ResourceTypeIcon } from "../ui/icons.tsx";
 
 /**
@@ -14,6 +16,8 @@ import { ResourceTypeIcon } from "../ui/icons.tsx";
  * - Enter sends, or queues while a run is active; ⌘/Ctrl+Enter steers the active run.
  * - `@` opens suggestions for models, effort, repos, files and emulators.
  * - Esc leaves the composer (focus moves to the conversation, so bare-key shortcuts work).
+ * - Any file can be dropped on the composer (or pasted, or picked with the paperclip). It is uploaded to
+ *   the user's own tenant prefix in R2 and referenced in the message as `@upload:<id>/<name>`.
  */
 export interface ChatComposerProps {
   readonly draft: string;
@@ -31,6 +35,13 @@ export interface ChatComposerProps {
   readonly onLeave: () => void;
   /** Bumped to focus the composer with the caret at the end. */
   readonly focusSeq?: number;
+}
+
+interface UploadState {
+  readonly key: string;
+  readonly name: string;
+  readonly status: "uploading" | "failed";
+  readonly error?: string;
 }
 
 interface MentionSuggestion {
@@ -62,6 +73,68 @@ export function ChatComposer(props: ChatComposerProps) {
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [uploads, setUploads] = useState<readonly UploadState[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepth = useRef(0);
+  // Uploads finish after the user may have kept typing: always append to the latest draft.
+  const draftRef = useRef(props.draft);
+  draftRef.current = props.draft;
+  const uploadSeq = useRef(0);
+  const uploading = uploads.some((u) => u.status === "uploading");
+
+  const attachFiles = (files: readonly File[]) => {
+    for (const file of files) {
+      const key = `up${(uploadSeq.current += 1)}`;
+      setUploads((all) => [...all, { key, name: file.name || "file", status: "uploading" }]);
+      api
+        .uploadFile(file)
+        .then((record) => {
+          const current = draftRef.current;
+          const spacer = current.length > 0 && !/\s$/.test(current) ? " " : "";
+          const next = `${current}${spacer}@upload:${formatUploadRef(record.id, record.name)} `;
+          draftRef.current = next;
+          props.onDraftChange(next);
+          setUploads((all) => all.filter((u) => u.key !== key));
+          focusAt(next.length);
+        })
+        .catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          setUploads((all) => all.map((u) => (u.key === key ? { ...u, status: "failed", error: message } : u)));
+        });
+    }
+  };
+
+  const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  };
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    attachFiles(Array.from(e.dataTransfer.files));
+  };
+  const onPasteCapture = (e: ClipboardEvent<HTMLDivElement>) => {
+    const files = Array.from(e.clipboardData?.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+    attachFiles(files);
+  };
 
   // PromptInput.TextArea keeps its own ref for autosizing; reach the element through the wrapper.
   const textarea = () => wrapperRef.current?.querySelector("textarea") ?? null;
@@ -144,7 +217,7 @@ export function ChatComposer(props: ChatComposerProps) {
     }
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       take();
-      if (props.draft.trim() && !props.sending) props.onSend(props.running ? "steer" : "send");
+      if (props.draft.trim() && !props.sending && !uploading) props.onSend(props.running ? "steer" : "send");
       return;
     }
     if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -153,15 +226,58 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const canSend = props.draft.trim().length > 0 && !props.sending;
+  const canSend = props.draft.trim().length > 0 && !props.sending && !uploading;
   return (
     <div
       ref={wrapperRef}
       data-shortcut="pane.focusThread"
       data-shortcut-placement="top-right"
       onKeyDownCapture={onKeyDownCapture}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+      onPasteCapture={onPasteCapture}
       className="relative mx-auto w-full max-w-3xl"
     >
+      {dragging && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-accent bg-background/90 text-sm font-medium text-accent"
+        >
+          <Paperclip className="size-4" /> Drop files to attach them
+        </div>
+      )}
+      {uploads.length > 0 && (
+        <ul aria-label="File uploads" className="mb-2 flex flex-wrap gap-1.5">
+          {uploads.map((u) => (
+            <li
+              key={u.key}
+              role={u.status === "failed" ? "alert" : "status"}
+              className={`inline-flex h-7 max-w-full items-center gap-1.5 rounded-lg px-2 text-xs ${u.status === "failed" ? "bg-danger/10 text-danger" : "bg-default text-foreground"}`}
+            >
+              {u.status === "failed" ? <CircleAlert aria-hidden="true" className="size-3.5 shrink-0" /> : <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />}
+              <span className="truncate">{u.status === "failed" ? `${u.name}: ${u.error}` : `Uploading ${u.name}…`}</span>
+              {u.status === "failed" && (
+                <button type="button" aria-label={`Dismiss ${u.name}`} onClick={() => setUploads((all) => all.filter((x) => x.key !== u.key))} className="shrink-0">
+                  <X aria-hidden="true" className="size-3.5" />
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        aria-label="Attach files"
+        onChange={(e) => {
+          attachFiles(Array.from(e.currentTarget.files ?? []));
+          e.currentTarget.value = "";
+        }}
+      />
       {suggestions.length > 0 && (
         <Surface className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-[40dvh] overflow-y-auto rounded-2xl border border-border p-1.5 shadow-lg md:max-h-72">
           <ListBox
@@ -199,7 +315,7 @@ export function ChatComposer(props: ChatComposerProps) {
           setMentionDismissed(false);
         }}
         onSubmit={() => {
-          if (props.draft.trim() && !props.sending) props.onSend(props.running ? "queue" : "send");
+          if (props.draft.trim() && !props.sending && !uploading) props.onSend(props.running ? "queue" : "send");
         }}
         onStop={props.onInterrupt}
         status={props.running ? "streaming" : "ready"}
@@ -244,6 +360,9 @@ export function ChatComposer(props: ChatComposerProps) {
           </PromptInput.Content>
           <PromptInput.Toolbar>
             <PromptInput.ToolbarStart>
+              <PromptInput.Action aria-label="Attach files" tooltip="Attach files (or drop them here)" onPress={() => fileInputRef.current?.click()}>
+                <Paperclip />
+              </PromptInput.Action>
               <PromptInput.Action aria-label="Add mention" tooltip="Mention a resource, model, or effort" onPress={insertMentionTrigger}>
                 <AtSign />
               </PromptInput.Action>
@@ -254,7 +373,7 @@ export function ChatComposer(props: ChatComposerProps) {
                     className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-default px-2 font-mono text-xs text-foreground"
                   >
                     <MentionKindIcon kind={m.kind} />
-                    <span>{m.raw}</span>
+                    <span>{m.kind === "upload" ? (parseUploadRef(m.value)?.name ?? m.raw) : m.raw}</span>
                   </span>
                 ))}
               </div>
@@ -271,7 +390,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 </PromptInput.Action>
               )}
               <PromptInput.Send
-                isDisabled={props.sending || (!props.running && !props.draft.trim())}
+                isDisabled={props.sending || (uploading && Boolean(props.draft.trim())) || (!props.running && !props.draft.trim())}
                 aria-label={props.running ? (props.draft.trim() ? "Queue" : "Stop active run") : "Send"}
                 data-shortcut={props.running && !props.draft.trim() ? "run.stop" : undefined}
               />
@@ -296,6 +415,7 @@ function MentionKindIcon({ kind }: { kind: MentionKind }) {
     case "issue":
       return <ResourceTypeIcon type="github_issue" />;
     case "file":
+    case "upload":
       return <ResourceTypeIcon type="artifact" />;
     case "emulator":
     case "service":

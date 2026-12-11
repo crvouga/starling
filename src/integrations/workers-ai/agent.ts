@@ -105,7 +105,9 @@ export const AGENT_SYSTEM_PROMPT = [
   "4. Associate every repository, branch, pull request, issue, preview, emulator fleet, or artifact you discover or create using resource_associate so it appears in the Resources pane.",
   "5. Be concise, accurate, and verify changes with real tests before reporting completion.",
   "6. Sub-agents: use thread_create_child to delegate an independent body of work to a sub-agent with a complete, self-contained instruction. Do not wait or poll — when the sub-agent finishes, its result arrives as a <sub_agent_result> message and you continue from there. Use thread_send to give a sub-agent follow-up instructions.",
-  "7. Interactive UI (A2UI): when a form, choice, or confirmation is clearer than prose, reply with a fenced ```a2ui block containing A2UI v0.8 JSONL — one server message per line: surfaceUpdate (components as an adjacency list of {id, component}), optional dataModelUpdate, then beginRendering {surfaceId, root}. Supported components: Text, Image, Row, Column, List, Card, Divider, Tabs, Button, CheckBox, TextField, MultipleChoice, Slider, DateTimeInput. Values are {literalString}|{literalNumber}|{literalBoolean}|{path}. When the user acts, you receive an a2ui userAction with the action name and its resolved context.",
+  "7. Committing code — use this exact path to change a repository and open a pull request: (a) github_clone the repository (it is always reachable; do not `git clone` yourself); (b) edit files with fs_read/fs_write or exec_command, and run the project's tests inside the cloned directory; (c) github_push to a NEW branch (never the default branch) with a clear commit message — it commits every edited, added and deleted file in one go, and can be called again for more commits; (d) github_pr_create with head set to that branch (base defaults to the repository's default branch). The sandbox holds no GitHub credentials: `git commit` there is only local, and `git push` from it is not the supported path. Report the pull request URL when done. Keep each exec_command short: pass a small timeoutMs for commands that should be quick, run dev servers or long installs with process_start and read process_logs, and when a command fails or times out, read its output and change approach instead of repeating it.",
+  "8. Files the user drops into the chat appear in their message as `@upload:<id>/<name>`. Use upload_to_sandbox with that id to copy the file into the workspace before reading it; never guess ids.",
+  "9. Interactive UI (A2UI): when a form, choice, or confirmation is clearer than prose, reply with a fenced ```a2ui block containing A2UI v0.8 JSONL — one server message per line: surfaceUpdate (components as an adjacency list of {id, component}), optional dataModelUpdate, then beginRendering {surfaceId, root}. Supported components: Text, Image, Row, Column, List, Card, Divider, Tabs, Button, CheckBox, TextField, MultipleChoice, Slider, DateTimeInput. Values are {literalString}|{literalNumber}|{literalBoolean}|{path}. When the user acts, you receive an a2ui userAction with the action name and its resolved context.",
 ].join("\n");
 
 export function estimateTokens(text: string): number {
@@ -570,6 +572,8 @@ export async function runWorkersAiAgentTurn(params: {
   fallbackModels?: readonly string[];
   /** Override the waits between retries of transient model errors, for every model (tests). */
   retryDelaysMs?: readonly number[];
+  /** Override how long any one tool call may take before the agent stops waiting for it (tests). */
+  toolDeadlineMs?: number;
 }): Promise<WorkersAiAgentTurnResult> {
   const model = params.model ?? DEFAULT_WORKERS_AI_MODEL;
   const models = params.fallbackModels
@@ -770,10 +774,13 @@ export async function runWorkersAiAgentTurn(params: {
       let ok = true;
       try {
         parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
-        const result = await params.toolRegistry.invoke(
-          toolName,
-          parsedArgs,
-          params.toolContext,
+        const result = await untilDone(
+          params.toolRegistry.invoke(toolName, parsedArgs, params.toolContext),
+          {
+            signal: params.signal,
+            deadlineMs: toolDeadlineMs(toolName, parsedArgs, params.toolDeadlineMs),
+            toolName,
+          },
         );
         toolOutputStr = redactSecrets(JSON.stringify(result));
       } catch (err) {
@@ -821,6 +828,57 @@ export async function runWorkersAiAgentTurn(params: {
     errorCode: "MAX_STEPS_EXCEEDED",
     errorMessage: `Agent reached maximum ${maxSteps} steps for this turn.`,
   };
+}
+
+/** The longest a tool may run before the agent stops waiting: a command's own timeout plus a margin, else 5 minutes. */
+const DEFAULT_TOOL_DEADLINE_MS = 5 * 60_000;
+const COMMAND_DEADLINE_MARGIN_MS = 60_000;
+
+function toolDeadlineMs(toolName: string, args: unknown, override?: number): number {
+  if (override !== undefined) return override;
+  if (toolName === "exec_command" && typeof args === "object" && args !== null) {
+    const timeout = (args as { timeoutMs?: unknown }).timeoutMs;
+    const own = typeof timeout === "number" && Number.isFinite(timeout) ? Math.min(Math.max(timeout, 1_000), 600_000) : 60_000;
+    return own + COMMAND_DEADLINE_MARGIN_MS;
+  }
+  return DEFAULT_TOOL_DEADLINE_MS;
+}
+
+/**
+ * Waits for a tool call, but never longer than its deadline and never past the user pressing Stop. A
+ * hung command (a stuck `git`, a lost connection) must not hold the whole run, or make Stop do nothing.
+ * The abandoned call is left to finish or fail on its own.
+ */
+async function untilDone<T>(
+  call: Promise<T>,
+  options: { signal?: AbortSignal; deadlineMs: number; toolName: string },
+): Promise<T> {
+  call.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const interrupted = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          new Error(
+            `${options.toolName} did not finish within ${Math.round(options.deadlineMs / 1000)}s and was abandoned; it may still be running. Do not repeat it unchanged: use a smaller step, a shorter timeout, or a different approach.`,
+          ),
+        ),
+      options.deadlineMs,
+    );
+    if (options.signal) {
+      onAbort = () => reject(new DOMException("Cancelled by the user", "AbortError"));
+      if (options.signal.aborted) onAbort();
+      else options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([call, interrupted]);
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) options.signal?.removeEventListener("abort", onAbort);
+    interrupted.catch(() => undefined);
+  }
 }
 
 function modelName(model: string): string {

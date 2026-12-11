@@ -556,7 +556,15 @@ export class GitHubClient {
         await this.#octokit.git.updateRef({ owner, repo, ref, sha: commit.data.sha, force: false });
       } catch (err) {
         if (extractErrorStatus(err) !== 404 && extractErrorStatus(err) !== 422) throw err;
-        await this.#octokit.git.createRef({ owner, repo, ref: `refs/${ref}`, sha: commit.data.sha });
+        try {
+          await this.#octokit.git.createRef({ owner, repo, ref: `refs/${ref}`, sha: commit.data.sha });
+        } catch (createErr) {
+          if (extractErrorStatus(createErr) !== 422) throw createErr;
+          // updateRef refused (not a fast-forward) and the branch exists: it has history this checkout lacks.
+          throw new Error(
+            `Branch '${params.branch}' already exists on GitHub with commits that are not in this checkout. Push to a different branch name (for example '${params.branch}-2'), or clone that branch first.`,
+          );
+        }
       }
       return { commitSha: commit.data.sha, branch: params.branch };
     });

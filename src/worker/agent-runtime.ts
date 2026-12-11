@@ -1,5 +1,5 @@
 import { parseIssueNumber } from "../domain/mentions.ts";
-import { canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
+import { canonicalizeAgentResource, canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
 import type { ThreadToUserOp, ThreadToUserResult } from "../domain/ops.ts";
 import { AgentToolRegistry } from "../integrations/agent/tools.ts";
 import { buildSignedWebhookCallbackUrl } from "../integrations/clerk/auth.ts";
@@ -10,7 +10,9 @@ import {
   releaseToResource,
   type GitHubClient,
 } from "../integrations/github/client.ts";
+import { uploadObjectKey } from "../domain/uploads.ts";
 import { cloneIntoSandbox, pushFromSandbox } from "./git-broker.ts";
+import type { ObjectStorePort } from "./storage.ts";
 import type { SandboxSession } from "./sandbox-session.ts";
 
 const MAX_READ_BYTES = 256 * 1024;
@@ -27,6 +29,8 @@ export interface AgentRuntimeDeps {
   readonly userId: string;
   readonly threadId: string;
   readonly session: SandboxSession;
+  /** The bucket holding the user's uploads (`tenants/<user>/uploads/<id>`). */
+  readonly objects: ObjectStorePort;
   readonly callUser: (op: ThreadToUserOp) => Promise<ThreadToUserResult>;
   readonly threadStatus: (threadId: string) => Promise<ThreadStatusView>;
   readonly github: () => Promise<GitHubClient>;
@@ -143,6 +147,22 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
         { mutates: false },
       ),
     fs_write: (input) => withSandbox((p) => p.writeFile(input.path, input.content).then(() => ({ written: input.path }))),
+    upload_to_sandbox: async (input) => {
+      // The key is derived from the thread's owner: an id from another tenant simply does not exist here.
+      const object = await d.objects.get(uploadObjectKey(d.userId, input.uploadId));
+      if (!object) throw new Error(`Upload ${input.uploadId} was not found for this user`);
+      const name = object.customMetadata?.name ?? "file";
+      const path = input.path ?? `/workspace/uploads/${name}`;
+      if (!path.startsWith("/workspace/") || path.split("/").includes("..")) {
+        throw new Error("The destination must be inside /workspace");
+      }
+      const bytes = new Uint8Array(await object.arrayBuffer());
+      await withSandbox(async (p) => {
+        await p.exec(["mkdir", "-p", path.slice(0, path.lastIndexOf("/"))], { cwd: "/workspace", timeoutMs: 30_000 });
+        await p.writeFile(path, bytes);
+      });
+      return { path, name, size: bytes.byteLength, contentType: object.customMetadata?.contentType ?? "application/octet-stream" };
+    },
     sandbox_provision: async () => {
       const sandboxId = await withSandbox(async () => d.session.sandboxId);
       return { sandboxId };
@@ -175,8 +195,10 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
 
     resource_associate: async (input) => {
       const nowMs = d.now();
+      // The same GitHub entity must be one row however the agent spells it (and the user's @repo: row).
+      const canonical = canonicalizeAgentResource(input);
       const res: ResourceAssociation = {
-        id: input.id,
+        id: canonical.id,
         type: input.type,
         displayName: input.displayName,
         subtitle: input.subtitle ?? input.type,
@@ -186,7 +208,7 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
         source: "agent_tool",
         url: input.url,
         availableActions: [{ kind: "open_external", label: "Open in new tab" }],
-        metadata: {},
+        metadata: canonical.metadata,
         lastSyncedAtMs: nowMs,
         staleAfterMs: null,
         version: nowMs,
@@ -290,7 +312,10 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       return client.getIssue(input.owner, input.repo, number);
     },
     github_pr_create: async (input) => {
-      const pr = await (await gh()).createPullRequest(input);
+      const client = await gh();
+      // The default branch is not always "main".
+      const base = input.base ?? (await client.getBranchHead(input.owner, input.repo)).branch;
+      const pr = await client.createPullRequest({ ...input, base });
       await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
       return pr;
     },

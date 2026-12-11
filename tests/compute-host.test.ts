@@ -298,6 +298,30 @@ describe("ComputeHost exec and files", () => {
     expect(result.stderr).toContain("timed out");
   });
 
+  it("returns after a timeout even when a surviving child keeps the output pipes open", async () => {
+    vi.useFakeTimers();
+    try {
+      const { container, host: h } = await running();
+      const kill = vi.fn();
+      container.nextProc = () => ({
+        stdout: new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("partial output")); } }),
+        stderr: new ReadableStream({ start() {} }),
+        exitCode: new Promise<number>(() => {}),
+        kill,
+      });
+      const pending = h.exec(["sh", "-c", "git clone x & wait"], { timeoutMs: 1_000 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(kill).toHaveBeenCalledWith(9);
+      await vi.advanceTimersByTimeAsync(3_000);
+      const result = await pending;
+      expect(result.exitCode).toBe(124);
+      expect(result.stdout).toBe("partial output");
+      expect(result.stderr).toContain("timed out");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("signals ENVIRONMENT_GONE when the container is not running", async () => {
     const { host: h } = host();
     for (const call of [() => h.exec(["true"]), () => h.readFile("/a"), () => h.writeFile("/a", new Uint8Array())]) {

@@ -15,6 +15,7 @@ export interface SqlStoragePort {
 export interface R2ObjectBodyLike {
   readonly key: string;
   readonly size: number;
+  readonly customMetadata?: Record<string, string>;
   text(): Promise<string>;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
@@ -66,6 +67,7 @@ export function wrapCloudflareR2(bucket: R2Bucket): ObjectStorePort {
       return {
         key: obj.key,
         size: obj.size,
+        customMetadata: obj.customMetadata,
         text: () => obj.text(),
         arrayBuffer: () => obj.arrayBuffer(),
       };
@@ -131,6 +133,7 @@ export class InMemoryObjectStore implements ObjectStorePort {
     return {
       key,
       size: copy.byteLength,
+      customMetadata: entry.customMetadata,
       text: async () => new TextDecoder().decode(copy),
       arrayBuffer: async () => copy.buffer,
     };

@@ -3,6 +3,7 @@ import type { ThreadToUserOp } from "../src/domain/ops.ts";
 import { AGENT_TOOL_DEFINITIONS } from "../src/integrations/agent/tools.ts";
 import { GitHubClient } from "../src/integrations/github/client.ts";
 import { createThreadToolRegistry } from "../src/worker/agent-runtime.ts";
+import { InMemoryObjectStore } from "../src/worker/storage.ts";
 
 /**
  * The "Merge" and "Babysit" quick actions ask the agent to merge a pull request, so the agent has one
@@ -68,6 +69,7 @@ function registryFor(fetchImpl: typeof fetch) {
     userId: "user_a",
     threadId: "thr_1",
     session: {} as never,
+    objects: new InMemoryObjectStore(),
     callUser: async (op) => {
       ops.push(op);
       return {} as never;

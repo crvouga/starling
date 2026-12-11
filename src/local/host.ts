@@ -9,6 +9,7 @@ import type {
   LocalWebhookSimulationResult,
   StarlingControlPlane,
 } from "../worker/control-plane.ts";
+import { loadUpload, storeUpload } from "../worker/uploads.ts";
 import { World } from "./world.ts";
 
 export interface LocalHostOptions {
@@ -169,6 +170,9 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
     async createAutomatedThread(userId, params) {
       return user(userId).createAutomatedThread({ ...params, origin: "automation" });
     },
+
+    saveUpload: (userId, params) => storeUpload(world.objects, userId, params),
+    readUpload: (userId, uploadId) => loadUpload(world.objects, userId, uploadId),
 
     async readThreadFile(userId, threadId, path) {
       const sandboxId = user(userId).sandboxIdForThread(threadId);

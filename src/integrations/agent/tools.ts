@@ -114,6 +114,17 @@ export const AGENT_TOOL_DEFINITIONS = {
       content: z.string(),
     }),
   },
+  upload_to_sandbox: {
+    name: "upload_to_sandbox",
+    category: "execution",
+    description:
+      "Copy a file the user dropped into the chat (an `@upload:<id>/<name>` mention in their message) into the sandbox workspace so you can read or use it. Only the current user's own uploads can be copied. Returns the path it was written to (default /workspace/uploads/<name>).",
+    inputSchema: z.object({
+      sandboxId: z.string().min(1).optional(),
+      uploadId: z.string().regex(/^upl_[a-f0-9]{24}$/),
+      path: z.string().min(1).optional(),
+    }),
+  },
   sandbox_provision: {
     name: "sandbox_provision",
     category: "execution",
@@ -211,7 +222,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     name: "github_push",
     category: "github",
     description:
-      "Commit the changes made in a cloned repository to a branch on GitHub. The control plane performs the push; no credentials exist in the sandbox.",
+      "Commit every change made in a cloned repository (edited, new and deleted files) to a branch on GitHub in one commit, creating the branch if needed. Use a new branch name for new work, not the default branch. Call it again with the same branch to add more commits. The control plane performs the push; no credentials exist in the sandbox.",
     inputSchema: z.object({
       owner: z.string().min(1),
       repo: z.string().min(1),
@@ -241,8 +252,10 @@ export const AGENT_TOOL_DEFINITIONS = {
       repo: z.string().min(1),
       title: z.string().min(1).max(200),
       body: z.string(),
+      /** The branch with your changes (as pushed with github_push). */
       head: z.string().min(1),
-      base: z.string().default("main"),
+      /** The branch to merge into; the repository's default branch when omitted. */
+      base: z.string().min(1).optional(),
       draft: z.boolean().default(false),
     }),
   },

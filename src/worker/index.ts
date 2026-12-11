@@ -16,7 +16,9 @@ import { ComputeHost, Outbound } from "./compute-host.ts";
 import type { StarlingControlPlane } from "./control-plane.ts";
 import { clerkConfigFromEnv, parseOriginList, threadObjectName, type StarlingWorkerEnv } from "./env.ts";
 import { MachineProvisioningError, missingMachineSettings } from "./machines.ts";
+import { wrapCloudflareR2 } from "./storage.ts";
 import { Thread } from "./thread.ts";
+import { loadUpload, storeUpload } from "./uploads.ts";
 import { User } from "./user.ts";
 
 export { ComputeHost, Outbound, Thread, User };
@@ -153,6 +155,9 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     verifyAutomationSecret: async (userId, secret) => user(userId).verifyAutomationSecret(secret),
     createAutomatedThread: async (userId, params) =>
       user(userId).createAutomatedThread({ ...params, origin: "automation" }),
+
+    saveUpload: (userId, params) => storeUpload(wrapCloudflareR2(env.STORAGE), userId, params),
+    readUpload: (userId, uploadId) => loadUpload(wrapCloudflareR2(env.STORAGE), userId, uploadId),
 
     async readThreadFile(userId, threadId, path) {
       const sandboxId = await user(userId).sandboxIdForThread(threadId);
