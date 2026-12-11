@@ -1,6 +1,6 @@
 import type { SqlStoragePort } from "../worker/storage.ts";
 
-export const SYNC_SCHEMA_VERSION = 5;
+export const SYNC_SCHEMA_VERSION = 6;
 
 export function resourceRowId(threadId: string, resourceId: string): string {
   return `${threadId}\x1f${resourceId}`;
@@ -131,6 +131,7 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
       "parent_thread_id",
       "swarm_id",
       "swarm_name",
+      "deleted_at_ms",
       "user_id",
       "title",
       "model",
@@ -374,6 +375,7 @@ const REPLICATED_DDL_ALL = `
     parent_thread_id TEXT,
     swarm_id TEXT,
     swarm_name TEXT,
+    deleted_at_ms INTEGER,
     user_id TEXT NOT NULL,
     title TEXT NOT NULL,
     model TEXT NOT NULL,

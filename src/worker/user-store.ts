@@ -333,6 +333,7 @@ export class UserStore {
     addColumns("threads", {
       swarm_id: "TEXT",
       swarm_name: "TEXT",
+      deleted_at_ms: "INTEGER",
       agent_run_id: "TEXT",
       agent_run_status: "TEXT",
       agent_error_code: "TEXT",
@@ -1178,7 +1179,7 @@ export class UserStore {
         section: string;
         reason_code: string;
       }>(
-        "SELECT id, user_id, title, model, effort, parent_thread_id, sandbox_id, section, reason_code FROM threads WHERE id = ?",
+        "SELECT id, user_id, title, model, effort, parent_thread_id, sandbox_id, section, reason_code FROM threads WHERE id = ? AND deleted_at_ms IS NULL",
         threadId,
       )
       .toArray()[0];
@@ -1218,7 +1219,7 @@ export class UserStore {
     const found = new Set<string>();
     for (const rid of resourceIds) {
       for (const r of this.#sql
-        .exec<{ thread_id: string }>("SELECT DISTINCT thread_id FROM resources WHERE id = ?", rid)
+        .exec<{ thread_id: string }>("SELECT DISTINCT thread_id FROM resources WHERE id = ? AND thread_id IN (SELECT id FROM threads WHERE deleted_at_ms IS NULL)", rid)
         .toArray()) {
         found.add(r.thread_id);
       }
@@ -1229,7 +1230,8 @@ export class UserStore {
   /** Server-initiated thread creation (automation credentials, GitHub issue automation). */
   /** Public existence check for idempotent creation paths. */
   hasThread(threadId: string): boolean {
-    return this.#threadExists(threadId);
+    // Trashed automation threads still own their idempotency keys.
+    return this.#sql.exec("SELECT 1 FROM threads WHERE id = ?", threadId).toArray().length > 0;
   }
 
   createAutomatedThread(params: {
@@ -1352,6 +1354,20 @@ export class UserStore {
 
   #dispatchOp(op: ThreadToUserOp, nowMs: number): ThreadToUserResult {
     switch (op.kind) {
+      case "thread_manage":
+        return this.#manageThread(op, nowMs);
+      case "resource_update": {
+        const { resourceId, targetThreadId = op.threadId, ...changes } = op.request;
+        const source = this.getThreadMeta(op.threadId);
+        const target = this.getThreadMeta(targetThreadId);
+        if (!source || source.userId !== target?.userId) return deny("THREAD_NOT_FOUND", "Unknown thread");
+        const resource = this.#loadThreadResources(targetThreadId).find(r => r.id === resourceId);
+        if (!resource) return deny("RESOURCE_NOT_FOUND", "Unknown resource");
+        const updated = { ...resource, ...changes, version: Math.max(resource.version + 1, nowMs) };
+        upsertResourceRowInSql(this.#sql, targetThreadId, updated);
+        recomputeThreadLifecycleInSql(this.#sql, targetThreadId, nowMs);
+        return { status: "ok", value: updated };
+      }
       case "model_manage":
         return this.#manageModel(op, nowMs);
       case "reserve_run":
@@ -1423,8 +1439,9 @@ export class UserStore {
         return { status: "ok" };
       }
       case "remove_resource": {
+        if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
         this.#sql.exec("DELETE FROM resources WHERE id = ? AND thread_id = ?", op.resourceId, op.threadId);
-        if (this.#threadExists(op.threadId)) recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
+        recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
         this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
@@ -1486,7 +1503,58 @@ export class UserStore {
   }
 
   #threadExists(threadId: string): boolean {
-    return this.#sql.exec("SELECT 1 AS x FROM threads WHERE id = ?", threadId).toArray().length > 0;
+    return this.#sql.exec("SELECT 1 AS x FROM threads WHERE id = ? AND deleted_at_ms IS NULL", threadId).toArray().length > 0;
+  }
+
+  #manageThread(op: Extract<ThreadToUserOp, { kind: "thread_manage" }>, nowMs: number): ThreadToUserResult {
+    const source = this.getThreadMeta(op.threadId);
+    const missing = deny("THREAD_NOT_FOUND", "Unknown thread");
+    if (!source) return missing;
+    const { action, targetThreadId: id, parentThreadId, title, offset } = op.request;
+    if (action === "list" || action === "trash") {
+      const rows = this.#sql.exec(
+        `SELECT id, title, parent_thread_id AS parentThreadId, swarm_name AS swarmName, status_label AS status, model
+         FROM threads WHERE user_id = ? AND deleted_at_ms IS ${action === "list" ? "" : "NOT"} NULL
+         ORDER BY updated_at_ms DESC, id LIMIT 50 OFFSET ?`, source.userId, offset ?? 0,
+      ).toArray();
+      return { status: "ok", value: { threads: rows } };
+    }
+    if (action === "create") {
+      const threadId = this.#ids.next("thr");
+      MUTATION_REGISTRY.createThread.optimistic?.(this.#sql, { threadId, title: title! },
+        { mutationId: op.opId, userId: source.userId, nowMs, defaultModel: this.#defaultModel });
+      return { status: "ok", value: { threadId, title } };
+    }
+    if (!id) return missing;
+    if (action === "restore") {
+      if (!this.#sql.exec("SELECT 1 FROM threads WHERE id = ? AND user_id = ? AND deleted_at_ms IS NOT NULL", id, source.userId).toArray().length) return missing;
+      this.#sql.exec("UPDATE threads SET deleted_at_ms = NULL, updated_at_ms = ? WHERE id = ?", nowMs, id);
+    } else {
+      if (this.getThreadMeta(id)?.userId !== source.userId) return missing;
+      if (action === "rename") {
+        this.#sql.exec("UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?", title!, nowMs, id);
+      } else if (action === "move") {
+        const seen = new Set([id]);
+        let cursor = parentThreadId;
+        while (cursor) {
+          if (seen.has(cursor)) return deny("CYCLE", "A thread cannot be its own ancestor");
+          seen.add(cursor);
+          const parent = this.getThreadMeta(cursor);
+          if (parent?.userId !== source.userId) return missing;
+          cursor = parent.parentThreadId;
+        }
+        this.#sql.exec("UPDATE threads SET parent_thread_id = ?, swarm_id = NULL, swarm_name = NULL, updated_at_ms = ? WHERE id = ?", parentThreadId ?? null, nowMs, id);
+      } else if (action === "delete") {
+        if (id === op.threadId || this.#sql.exec(
+          `SELECT 1 FROM threads WHERE id = ? AND (has_active_agent OR has_pending_approval OR queued_count OR
+            EXISTS (SELECT 1 FROM threads WHERE parent_thread_id = ?) OR
+            EXISTS (SELECT 1 FROM private_reservations WHERE thread_id = ?) OR
+            EXISTS (SELECT 1 FROM private_outbox WHERE thread_id = ?))`, id, id, id, id,
+        ).toArray().length) return deny("THREAD_BUSY", "Delete only idle threads without children. Move children first, including any in trash.");
+        this.#sql.exec("UPDATE threads SET deleted_at_ms = ?, updated_at_ms = ? WHERE id = ?", nowMs, nowMs, id);
+      }
+    }
+    return { status: "ok", value: { action, threadId: id } };
   }
 
   #manageModel(op: Extract<ThreadToUserOp, { kind: "model_manage" }>, nowMs: number): ThreadToUserResult {

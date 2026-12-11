@@ -426,11 +426,11 @@ export const getThreads = defineQuery<
                FROM (SELECT display_name FROM resources WHERE thread_id = t.id ORDER BY role ASC, last_synced_at_ms DESC LIMIT 4) r
               ) AS resource_badges_joined
              FROM threads t
-             WHERE lower(t.title) LIKE ? OR lower(t.status_label) LIKE ?
+             WHERE t.deleted_at_ms IS NULL AND (lower(t.title) LIKE ? OR lower(t.status_label) LIKE ?
                OR EXISTS (
                  SELECT 1 FROM resources r2
                  WHERE r2.thread_id = t.id AND lower(r2.display_name) LIKE ?
-               )
+               ))
              ORDER BY t.updated_at_ms DESC
              LIMIT ? OFFSET ?`,
             `%${needle}%`,
@@ -446,7 +446,7 @@ export const getThreads = defineQuery<
               (SELECT GROUP_CONCAT(r.display_name, char(31))
                FROM (SELECT display_name FROM resources WHERE thread_id = t.id ORDER BY role ASC, last_synced_at_ms DESC LIMIT 4) r
               ) AS resource_badges_joined
-             FROM threads t
+             FROM threads t WHERE t.deleted_at_ms IS NULL
              ORDER BY t.updated_at_ms DESC
              LIMIT ? OFFSET ?`,
             limit,
@@ -563,7 +563,7 @@ export const getThreadSnapshot = defineQuery<
   run(sql, params) {
     if (!params.threadId) return null;
     const rows = sql
-      .exec<ThreadRow>("SELECT * FROM threads WHERE id = ?", params.threadId)
+      .exec<ThreadRow>("SELECT * FROM threads WHERE id = ? AND deleted_at_ms IS NULL", params.threadId)
       .toArray();
     const row = rows[0];
     if (!row) return null;

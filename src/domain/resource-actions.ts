@@ -65,7 +65,7 @@ export function resourceMention(resource: ResourceAssociation): string | null {
   const name = resource.displayName;
   if (resource.type === "artifact") {
     const key = resource.metadata.artifactKey;
-    if (key?.startsWith("upload:")) return `@upload:${key.slice(7)}/${name}`;
+    if (key?.startsWith("upload:")) return formatReference("upload", key.slice(7) + "/" + name);
     if (key) return formatReference("file", key);
   }
   if (resource.type === "folder" || resource.type === "process" || resource.type === "service") return formatReference(resource.type, name);

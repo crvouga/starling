@@ -153,7 +153,7 @@ describe("Agent-native intent shortcuts & minimal composable tool surface", () =
       "mockingbird_discover",
       "mockingbird_fleet_control",
     ]);
-    expect(Object.keys(AGENT_TOOL_DEFINITIONS).length).toBeLessThanOrEqual(30);
+    expect(Object.keys(AGENT_TOOL_DEFINITIONS).length).toBeLessThanOrEqual(33);
 
     // Canonical names & expanded orthogonal GitHub primitives
     expect(AGENT_TOOL_DEFINITIONS.exec_command.name).toBe("exec_command");

@@ -1,3 +1,4 @@
+import { ThreadManagementSchema, ResourceUpdateSchema } from "./thread-management.ts";
 import { ModelManagementSchema } from "./model-management.ts";
 import { SwarmSchema } from "./delegation.ts";
 import { z } from "zod";
@@ -20,6 +21,12 @@ const opId = z.string().min(1).max(128);
 
 /** Thread → User operations (the User DO owns all relational application metadata). */
 export const ThreadToUserOpSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("thread_manage"), opId, threadId: z.string(), request: ThreadManagementSchema,
+  }),
+  z.object({
+    kind: z.literal("resource_update"), opId, threadId: z.string(), request: ResourceUpdateSchema,
+  }),
   z.object({
     kind: z.literal("model_manage"),
     opId,

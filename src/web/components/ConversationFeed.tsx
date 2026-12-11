@@ -1,3 +1,6 @@
+import { parseMessageMentions } from "../../domain/mentions.ts";
+import { resolveWorkersAiModelSpec } from "../../domain/ai-config.ts";
+import { parseUploadRef } from "../../domain/uploads.ts";
 import { useCallback, useEffect, useId, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import { Alert, Button, CloseButton } from "@heroui/react";
 import { ArrowUpRight, Check, ChevronRight, CircleAlert, CircleCheck, CircleX, Copy, CornerDownRight, LoaderCircle, MousePointerClick } from "lucide-react";
@@ -151,6 +154,32 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
       return <SubAgentResultTool result={sub} summary={props.threadsById.get(sub.threadId)} onSelectThread={props.onSelectThread} />;
     }
     const action = parseUserActionMessage(msg.text);
+    const body: ReactNode[] = [];
+    let cursor = 0;
+    for (const mention of parseMessageMentions(msg.text).mentions) {
+      const { kind, raw, value } = mention;
+      const index = msg.text.indexOf(raw, cursor);
+      if (index < 0) continue;
+      body.push(msg.text.slice(cursor, index));
+      cursor = index + raw.length;
+      if (kind === "thread" && props.threadsById.has(value)) {
+        body.push(<button key={index} type="button" className="font-medium underline underline-offset-2"
+          draggable onDragStart={event => {
+            event.dataTransfer.setData("application/x-starling-thread", value);
+            event.dataTransfer.setData("text/plain", raw);
+          }}
+          onClick={() => props.onSelectThread?.(value)}>{props.threadsById.get(value)?.title}</button>);
+      } else if (kind === "ref") {
+        const resource = thread.resources.find(r => r.id === value);
+        if (resource && !inlineResources.includes(resource)) inlineResources.push(resource);
+        if (!resource) body.push("Unavailable resource");
+      } else if (kind === "model") {
+        body.push(resolveWorkersAiModelSpec(parseMessageMentions(raw).model).displayName);
+      } else if (kind === "upload") {
+        body.push("@" + (parseUploadRef(value)?.name ?? "file"));
+      } else body.push(raw);
+    }
+    body.push(msg.text.slice(cursor));
     return (
       <article className="ml-auto flex max-w-[85%] flex-col items-end" data-message-id={msg.id} title={timestamp} onContextMenu={onContextMenu}>
         <div className="max-w-full rounded-2xl bg-default px-4 py-2.5 text-sm">
@@ -168,7 +197,7 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
                 )}
               </span>
             ) : (
-              msg.text.replace(/@upload:upl_[a-f0-9]{24}\//g, "@")
+              body
             )}
           </div>
         </div>
@@ -222,7 +251,9 @@ function CopyMessage({ text }: { readonly text: string }) {
     <button
       type="button"
       aria-label={copied ? "Copied" : "Copy message"}
-      title={copied ? "Copied" : "Copy"}
+      draggable
+      onDragStart={event => event.dataTransfer.setData("text/plain", text)}
+      title={copied ? "Copied" : "Copy or drag into a draft"}
       className="mt-1 rounded-lg p-1.5 text-muted hover:bg-default hover:text-foreground"
       onClick={() => void navigator.clipboard?.writeText(text).then(() => setCopied(true)).catch(() => {})}
     >

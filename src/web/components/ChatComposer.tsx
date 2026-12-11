@@ -23,6 +23,8 @@ import { ResourceTypeIcon } from "../ui/icons.tsx";
  */
 export interface ChatComposerProps {
   readonly draft: string;
+  readonly context: string;
+  readonly onContextChange: (value: string) => void;
   readonly threads: ReadonlyMap<string, ThreadSummary>;
   readonly model?: string;
   readonly resources: readonly ResourceAssociation[];
@@ -106,13 +108,22 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const insertContext = (text: string) => {
     if (!text) return;
-    const isModel = text.startsWith("@model:") && !/\s/.test(text);
-    const current = isModel ? props.draft.replace(/(^|\s)@model:\S+/g, "$1").trimEnd() : props.draft;
-    const next = current + (current && !/\s$/.test(current) ? " " : "") + text + " ";
-    props.onDraftChange(next);
+    const tokens = parseMessageMentions(text).mentions.map(m => m.raw);
+    if (tokens.length && tokens.join(" ") === text) {
+      const existing = parseMessageMentions(props.context).mentions;
+      const replaceModel = tokens.some(t => t.startsWith("@model:"));
+      const keep = existing.filter(m => !replaceModel || m.kind !== "model");
+      props.onContextChange([...new Set([...keep.map(m => m.raw), ...tokens])].join(" "));
+      if (replaceModel) props.onDraftChange(props.draft.replace(/(^|\s)@model:\S+/g, "$1").trimEnd());
+      focusAt(props.draft.length);
+    } else {
+      const el = textarea();
+      const start = el?.selectionStart ?? props.draft.length;
+      props.onDraftChange(props.draft.slice(0, start) + text + props.draft.slice(el?.selectionEnd ?? start));
+      focusAt(start + text.length);
+    }
     setModelsOpen(false);
     setMentionDismissed(true);
-    focusAt(next.length);
   };
   const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
     if (!acceptsDrop(e.dataTransfer)) return;
@@ -166,7 +177,7 @@ export function ChatComposer(props: ChatComposerProps) {
     focusAt();
   }, [props.focusSeq]);
 
-  const parsedMentions = useMemo(() => parseMessageMentions(props.draft), [props.draft]);
+  const parsedMentions = useMemo(() => parseMessageMentions(props.draft + "\n" + props.context), [props.draft, props.context]);
   const activeMention = useMemo(
     () => (mentionDismissed ? null : findActiveMentionAtCursor(props.draft, cursorPos)),
     [props.draft, cursorPos, mentionDismissed],
@@ -236,7 +247,7 @@ export function ChatComposer(props: ChatComposerProps) {
     }
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       take();
-      if (props.draft.trim() && !props.sending && !uploading) props.onSend(props.running ? "steer" : "send");
+      if ((props.draft.trim() || props.context) && !props.sending && !uploading) props.onSend(props.running ? "steer" : "send");
       return;
     }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
@@ -250,8 +261,8 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const stopping = props.running && !props.draft.trim();
-  const canSend = props.draft.trim().length > 0 && !props.sending && !uploading;
+  const stopping = props.running && !(props.draft.trim() || props.context);
+  const canSend = (props.draft.trim() || props.context).length > 0 && !props.sending && !uploading;
   return (
     <div
       ref={wrapperRef}
@@ -392,7 +403,8 @@ export function ChatComposer(props: ChatComposerProps) {
                     <button aria-label={`Remove ${m.raw}`} className="!p-0.5" onClick={() => {
                       const start = props.draft.indexOf(m.raw);
                       if (start >= 0) props.onDraftChange(props.draft.slice(0, start) + props.draft.slice(start + m.raw.length).replace(/^ /, ""));
-                      focusAt(start);
+                      else props.onContextChange(parseMessageMentions(props.context).mentions.filter(item => item.raw !== m.raw).map(item => item.raw).join(" "));
+                      focusAt(start < 0 ? props.draft.length : start);
                     }}><X /></button>
                   </span>
                 ))}

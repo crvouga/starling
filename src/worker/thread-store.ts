@@ -586,6 +586,13 @@ export class ThreadStore {
     return this.#sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = ?", runId).toArray()[0]?.status ?? null;
   }
 
+  recentMessages(offset: number) {
+    return this.#sql.exec<{ role: string; content: string; truncated: number }>(
+      `SELECT role, substr(text,1,1500) AS content, length(text) > 1500 AS truncated FROM messages
+       WHERE role IN ('user','assistant') ORDER BY seq DESC LIMIT 20 OFFSET ?`, offset,
+    ).toArray().reverse();
+  }
+
   history(limit = 60): { role: "user" | "assistant" | "system"; content: string }[] {
     return this.#sql
       .exec<{ role: "user" | "assistant" | "system"; text: string }>(

@@ -50,8 +50,8 @@ export interface AgentRuntimeDeps {
   /** The bucket holding the user's uploads (`tenants/<user>/uploads/<id>`). */
   readonly objects: ObjectStorePort;
   readonly callUser: (op: ThreadToUserOp) => Promise<ThreadToUserResult>;
-  readonly resources: () => Promise<readonly ResourceAssociation[]>;
-  readonly threadStatus: (threadId: string) => Promise<ThreadStatusView>;
+  readonly resources: (targetThreadId?: string) => Promise<readonly ResourceAssociation[]>;
+  readonly threadStatus: (threadId: string, includeMessages?: boolean, offset?: number) => Promise<ThreadStatusView>;
   readonly github: () => Promise<GitHubClient>;
   readonly newId: (prefix: string) => string;
   readonly now: () => number;
@@ -65,11 +65,11 @@ export interface AgentRuntimeDeps {
  * backend serves it); everything touching user-owned metadata is a typed operation to the User DO.
  */
 export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry {
-  const associate = async (resource: ResourceAssociation, newUploadId?: string): Promise<void> => {
+  const associate = async (resource: ResourceAssociation, newUploadId?: string, threadId = d.threadId): Promise<void> => {
     const result = await d.callUser({
       kind: "associate_resource",
       opId: `assoc:${d.newId("res")}`,
-      threadId: d.threadId,
+      threadId,
       resource,
     });
     if (result.status === "denied") {
@@ -245,6 +245,16 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       return { sandboxId };
     },
 
+    thread_manage: async (request) => {
+      const result = await d.callUser({ kind: "thread_manage", opId: d.newId("manage"), threadId: d.threadId, request });
+      if (result.status !== "ok") throw new Error(result.status === "denied" ? result.message : "Unexpected thread response");
+      return result.value;
+    },
+    resource_update: async (request) => {
+      const result = await d.callUser({ kind: "resource_update", opId: d.newId("update"), threadId: d.threadId, request });
+      if (result.status !== "ok") throw new Error(result.status === "denied" ? result.message : "Unexpected resource response");
+      return result.value;
+    },
     model_manage: async (request) => {
       const result = await d.callUser({
         kind: "model_manage",
@@ -268,7 +278,7 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     },
     thread_create_child: async (input) => {
       const childThreadId = d.newId("thr");
-      await d.callUser({
+      const result = await d.callUser({
         kind: "create_child_thread",
         opId: `child:${childThreadId}`,
         parentThreadId: d.threadId,
@@ -276,6 +286,7 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
         title: input.title,
         prompt: input.instruction,
       });
+      if (result.status === "denied") throw new Error(result.message);
       return { threadId: childThreadId };
     },
     thread_send: async (input) => {
@@ -289,10 +300,10 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       if (res.status === "denied") throw new Error(res.message);
       return { delivered: true };
     },
-    thread_status: (input) => d.threadStatus(input.targetThreadId),
+    thread_status: (input) => d.threadStatus(input.targetThreadId, input.includeMessages, input.offset),
 
-    resource_inspect: async ({ resourceId }) => {
-      const resources = await d.resources();
+    resource_inspect: async ({ resourceId, targetThreadId }) => {
+      const resources = await d.resources(targetThreadId);
       if (resourceId) {
         const resource = resources.find((r) => r.id === resourceId);
         if (!resource) throw new Error("Resource not found in this thread");
@@ -320,16 +331,17 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
         staleAfterMs: null,
         version: nowMs,
       };
-      await associate(res);
+      await associate(res, undefined, input.targetThreadId);
       return { associated: res.id };
     },
     resource_remove: async (input) => {
-      await d.callUser({
+      const result = await d.callUser({
         kind: "remove_resource",
         opId: `rm:${d.newId("rm")}`,
-        threadId: d.threadId,
+        threadId: input.targetThreadId ?? d.threadId,
         resourceId: input.resourceId,
       });
+      if (result.status === "denied") throw new Error(result.message);
       return { removed: input.resourceId };
     },
 

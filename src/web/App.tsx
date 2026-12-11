@@ -871,12 +871,14 @@ function WorkspaceShell(props: WorkspaceProps) {
 
   const sending = !syncStatus.ready || (selectedThreadId !== null && !paneThread) || createThreadMut.pending || sendMessageMut.pending || resolveApprovalMut.pending;
   const activeDraftKey = selectedThreadId ?? "__new__";
+  const contextKey = "context:" + activeDraftKey;
+  const draftContext = drafts[contextKey] ?? "";
   const draft = drafts[activeDraftKey] ?? "";
 
   // Auto-select first replicated thread on initial load unless user explicitly clicked New Thread
   useEffect(() => {
     const params = new URL(window.location.href).searchParams;
-    if (selectedThreadId || userClearedSelectionRef.current || params.has("new") || params.has("thread") || draft) return;
+    if (selectedThreadId || userClearedSelectionRef.current || params.has("new") || params.has("thread") || draft || draftContext) return;
     const first =
       threads.attention[0] ??
       threads.working[0] ??
@@ -884,7 +886,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       threads.settled[0] ??
       null;
     if (first) navigate({ threadId: first.id, resourceId: null, view: "conversation" }, true);
-  }, [selectedThreadId, threads, draft]);
+  }, [selectedThreadId, threads, draft, draftContext]);
 
   // Apply replicated theme preference automatically across tabs/devices
   useEffect(() => {
@@ -1424,7 +1426,7 @@ function WorkspaceShell(props: WorkspaceProps) {
     mode: "send" | "queue" | "steer" = "send",
     overrideText?: string,
   ) => {
-    const text = (overrideText ?? draft).trim();
+    const text = (overrideText ?? [draft, draftContext].filter(Boolean).join("\n")).trim();
     if (!text || sending) return false;
     setSendError(null);
 
@@ -1438,7 +1440,7 @@ function WorkspaceShell(props: WorkspaceProps) {
         userClearedSelectionRef.current = false;
         setSelectedThreadId(threadId);
         setComposerFocusSeq((n) => n + 1);
-        if (!overrideText) setDrafts((prev) => ({ ...prev, __new__: "" }));
+        if (!overrideText) setDrafts((prev) => ({ ...prev, __new__: "", [contextKey]: "" }));
         const created = createThreadMut.mutate({
           threadId,
           effort: profile.preferences.defaultEffort,
@@ -1454,7 +1456,7 @@ function WorkspaceShell(props: WorkspaceProps) {
         const messageId = newClientId("msg");
         const runId = newClientId("run");
         const queuedId = newClientId("qcmd");
-        if (!overrideText) setDrafts((prev) => ({ ...prev, [selectedThreadId]: "" }));
+        if (!overrideText) setDrafts((prev) => ({ ...prev, [selectedThreadId]: "", [contextKey]: "" }));
         await sendMessageMut.mutate({
           threadId: selectedThreadId,
           messageId,
@@ -1467,7 +1469,7 @@ function WorkspaceShell(props: WorkspaceProps) {
     } catch (err) {
       // The replica already rolled the optimistic rows back; hand the text back to the composer.
       const key = selectedThreadId ?? "__new__";
-      if (!overrideText) setDrafts((prev) => ({ ...prev, [key]: prev[key] || text }));
+      if (!overrideText) setDrafts((prev) => ({ ...prev, [key]: prev[key] || draft, [contextKey]: prev[contextKey] || draftContext }));
       console.error("Message was not accepted", err);
       setSendError(err instanceof Error ? err.message : String(err));
       return false;
@@ -1774,6 +1776,8 @@ function WorkspaceShell(props: WorkspaceProps) {
             }}
             draftKey={activeDraftKey}
             draft={draft}
+            context={draftContext}
+            onContextChange={(val) => setDrafts((prev) => ({ ...prev, [contextKey]: val }))}
             onDraftChange={(val) => setDrafts((prev) => ({ ...prev, [activeDraftKey]: val }))}
             availableRepos={repos}
             sending={sending}

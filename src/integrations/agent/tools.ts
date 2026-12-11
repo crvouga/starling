@@ -1,3 +1,4 @@
+import { ThreadManagementSchema, ResourceUpdateSchema } from "../../domain/thread-management.ts";
 import { ModelManagementSchema } from "../../domain/model-management.ts";
 import { SwarmSchema } from "../../domain/delegation.ts";
 import { z } from "zod";
@@ -153,6 +154,18 @@ export const AGENT_TOOL_DEFINITIONS = {
   },
 
   // --- Threads ---
+  thread_manage: {
+    name: "thread_manage",
+    category: "threads",
+    description: "List threads or trash (50 per page, offset). Create a standalone thread with title, then use thread_send to start work. Supply targetThreadId to rename with title, move under parentThreadId (null for root, leaves swarm), delete an idle leaf to trash or restore it.",
+    inputSchema: ThreadManagementSchema,
+  },
+  resource_update: {
+    name: "resource_update",
+    category: "resources",
+    description: "Edit a resource label, subtitle or blocking role without replacing the resource or its metadata.",
+    inputSchema: ResourceUpdateSchema,
+  },
   model_manage: {
     name: "model_manage",
     category: "threads",
@@ -188,9 +201,11 @@ export const AGENT_TOOL_DEFINITIONS = {
   thread_status: {
     name: "thread_status",
     category: "threads",
-    description: "Read the authoritative lifecycle status and unresolved obligations of a thread.",
+    description: "Read owned thread details. Set includeMessages for up to 20 recent messages, offset counts back from newest.",
     inputSchema: z.object({
       targetThreadId: z.string().min(1),
+      includeMessages: z.boolean().optional(),
+      offset: z.number().int().min(0).optional(),
     }),
   },
 
@@ -198,8 +213,9 @@ export const AGENT_TOOL_DEFINITIONS = {
   resource_associate: {
     name: "resource_associate",
     category: "resources",
-    description: "Associate a typed, observable resource with the current thread. Use publish_file to deliver generated files. For folder, process or service use the workspace path, process name or service name as displayName. Use custom for other resources, with a descriptive subtitle and optional URL.",
+    description: "Associate a typed, observable resource with the current thread or an owned targetThreadId. Use publish_file to deliver generated files. For folder, process or service use the workspace path, process name or service name as displayName. Use custom for other resources, with a descriptive subtitle and optional URL.",
     inputSchema: z.object({
+      targetThreadId: z.string().min(1).max(128).optional(),
       id: z.string().min(1),
       type: z.enum(ASSOCIABLE_RESOURCE_TYPES),
       displayName: z.string().min(1),
@@ -215,13 +231,15 @@ export const AGENT_TOOL_DEFINITIONS = {
     description: "List this thread's resources, or supply resourceId to inspect one resource's metadata, including artifactKey for uploads.",
     inputSchema: z.object({
       resourceId: z.string().min(1).optional(),
+      targetThreadId: z.string().min(1).optional(),
     }),
   },
   resource_remove: {
     name: "resource_remove",
     category: "resources",
-    description: "Remove a resource association from the thread.",
+    description: "Detach a resource from this thread or an owned targetThreadId. The underlying file or service is preserved.",
     inputSchema: z.object({
+      targetThreadId: z.string().min(1).max(128).optional(),
       resourceId: z.string().min(1),
     }),
   },

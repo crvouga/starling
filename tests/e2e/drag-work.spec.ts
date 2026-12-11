@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 
-test("threads, attached resources and models can be dragged into an unsent draft", async ({ browser, baseURL, isMobile }) => {
+test("threads, attached resources and models can be dragged into a draft and opened after sending", async ({ browser, baseURL, isMobile }) => {
   test.skip(isMobile, "Desktop drag gestures");
   const proof = process.env.STARLING_PROOF_DIR;
   const viewport = { width: 1440, height: 900 };
@@ -25,24 +25,33 @@ test("threads, attached resources and models can be dragged into an unsent draft
     await input.fill("Compare the forecast with these targets and draft a one-page brief.");
     await pause();
     await page.getByRole("button", { name: /Review quarterly targets/ }).dragTo(input);
-    await expect(input).toHaveValue(/@thread:thr_/);
+    await expect(page.getByRole("button", { name: /^Remove @thread:/ })).toBeVisible();
     await pause();
     await file.dragTo(input);
-    await expect(input).toHaveValue(/@upload:upl_.*Forecast.csv/);
+    await expect(page.getByRole("button", { name: /^Remove @upload:/ })).toBeVisible();
     await pause();
     await page.getByRole("button", { name: "Choose model" }).click();
     await pause();
     await page.getByRole("button", { name: /Kimi K2/ }).dragTo(input);
-    await expect(input).toHaveValue(/@model:@cf\/moonshotai/);
-    await expect(input).toHaveValue(/^Compare the forecast.*@thread:.*@upload:/);
+    await expect(page.getByRole("button", { name: /^Remove @model:/ })).toBeVisible();
+    await expect(input).toHaveValue("Compare the forecast with these targets and draft a one-page brief.");
     await page.mouse.move(900, 500);
     await pause();
-    if (proof) await page.screenshot({ path: proof + "/draft.png" });
+    if (proof) await page.screenshot({ path: proof + "/context.png" });
     await page.reload();
-    await expect(input).toHaveValue(/^Compare the forecast.*@thread:.*@upload:.*@model:/);
+    await expect(page.getByRole("button", {name: /^Remove @/})).toHaveCount(3);
+    await expect(input).toHaveValue("Compare the forecast with these targets and draft a one-page brief.");
+    await pause();
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    const reference = page.getByRole("log").getByRole("button", { name: "Review quarterly targets" });
+    await expect(reference).toBeVisible();
+    await expect(page.getByRole("button", {name: /^Remove @/})).toHaveCount(0);
+    await pause();
+    await reference.click();
+    await expect(page.getByRole("heading", { name: "Review quarterly targets" })).toBeVisible();
     await pause();
   } finally {
     await context.close();
-    if (proof) await page.video()?.saveAs(proof + "/draft.webm");
+    if (proof) await page.video()?.saveAs(proof + "/navigate.webm");
   }
 });

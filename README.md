@@ -12,6 +12,13 @@ A workspace for working with agents on documents, data, software and other tasks
 2. **Create a thread** with **+** or `⌘N` (`⌘⇧O` in a browser tab). Describe the work in the middle pane. Drop in a file, paste it, or use the paperclip. No repository is required.
 3. **Work with resources** on the right. Choose **Add resource** to attach something to an existing thread without starting a run. In a new thread, attachments go into the first message. Open an item beside the conversation, expand it for more room, or use **Add to message** to reference it again.
 
+### Working across threads
+
+- Drag a thread, resource or model into the composer. Review the labels before sending, or remove one with its × button. Use `@` to search by name from the keyboard. Select a thread reference in a sent message to open it.
+- Choose **Sub-agent** to delegate one task or **Swarm** to assign two to eight independent tasks. Give each agent a self-contained brief. Follow work in the left sidebar and open any child to steer it directly. Results return to the parent.
+- Ask the agent to read a referenced thread, organize threads under a parent, rename a resource or change its blocking role. Only idle threads without children can go to trash. Ask for the trash list to find and restore one. Removing a resource detaches it from the thread.
+- Ask for available models, save a named model and effort preset, or apply a preset to a thread. Presets are personal. Changing a preset leaves previous thread selections unchanged.
+
 ### Working with files and services
 
 - Ask the agent to analyze a workbook, verify the totals, and return a new file. It can publish a download that survives sandbox shutdown. The viewer shows worksheet values, CSV and TSV tables, PDF pages, text and raster images. Download the original for full formatting or larger tables.

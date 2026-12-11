@@ -153,7 +153,10 @@ export class LocalReplicaEngine {
             this.#sql.exec(`DROP TABLE IF EXISTS ${table}`);
           }
           this.#sql.exec("DELETE FROM _sync_base_rows");
-          this.#sql.exec("DELETE FROM _sync_mutations");
+          // Versions 4–6 share a mutation format. Replay unsent work over the fresh snapshot.
+          if (storedUser !== userId || !["4", "5"].includes(storedVersion) || SYNC_SCHEMA_VERSION !== 6) {
+            this.#sql.exec("DELETE FROM _sync_mutations");
+          }
           this.#sql.exec("DELETE FROM _sync_server_touched");
           this.#sql.exec("DELETE FROM _sync_meta");
         });

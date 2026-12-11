@@ -18,6 +18,7 @@ import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { useThreadSubscription } from "../../sync/react.tsx";
+import { DelegationPanel } from "./DelegationPanel.tsx";
 import { ChatComposer } from "./ChatComposer.tsx";
 import { ConversationFeed } from "./ConversationFeed.tsx";
 import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
@@ -34,6 +35,8 @@ interface ThreadPaneProps {
   readonly onRegenerateTitle: () => void;
   readonly draftKey: string;
   readonly draft: string;
+  readonly context: string;
+  readonly onContextChange: (value: string) => void;
   readonly onDraftChange: (value: string) => void;
   readonly availableRepos: readonly GitHubRepoSummary[];
   readonly sending: boolean;
@@ -356,12 +359,15 @@ export function ThreadPane(props: ThreadPaneProps) {
             <Button size="sm" variant="secondary" isDisabled={props.sending} onPress={() => props.onSendText("Continue the unfinished work from this thread. First inspect the current workspace and the last run's error. Preserve completed work and verify existing external changes before attempting them again.")}>Continue work</Button>
           </div>
         )}
+        {thread && props.onSelectThread && <DelegationPanel thread={thread} threadsById={props.threadsById} onSelectThread={props.onSelectThread} />}
         <ChatComposer
           key={props.draftKey}
           resources={thread?.resources ?? []}
           threads={props.threadsById}
           model={thread?.model}
           draft={props.draft}
+          context={props.context}
+          onContextChange={props.onContextChange}
           onDraftChange={props.onDraftChange}
           running={Boolean(activeRun)}
           sending={props.sending}

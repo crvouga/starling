@@ -2,6 +2,7 @@ import type { ExecutionPort } from "../compute/port.ts";
 import { DEFAULT_WORKERS_AI_MODEL, WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
 import type { ExecutionTarget, MachineAccess } from "../domain/compute.ts";
 import { parseMessageMentions } from "../domain/mentions.ts";
+import { redactSecrets } from "../domain/security.ts";
 import type { QuotaDecision } from "../domain/cost.ts";
 import {
   MAX_OUTBOX_ATTEMPTS,
@@ -32,6 +33,8 @@ const DIRECT_OPS = new Set<ThreadToUserOp["kind"]>([
   "commit_checkpoint",
   "reserve_run",
   "model_manage",
+  "thread_manage",
+  "resource_update",
   "send_to_thread",
   "create_child_thread",
   "create_swarm",
@@ -63,6 +66,7 @@ export interface UserApi {
  * development host and the simulation tests each supply these; the logic itself is identical.
  */
 export interface ThreadRuntimePorts {
+  readonly readMessages: (userId: string, threadId: string, offset: number) => Promise<ReturnType<ThreadStore["recentMessages"]>>;
   readonly store: ThreadStore;
   readonly objects: ObjectStorePort;
   /** The owning user's authoritative object (typed operations in, tenant verification out). */
@@ -94,7 +98,7 @@ interface RunNext {
 // Keep explicit message overrides separate from cached defaults. The User DO resolves the
 // current selection atomically with the reservation, including for already-open threads.
 function nextRun(runId: string, text: string, effort?: ReasoningEffort): RunNext {
-  const directives = parseMessageMentions(text);
+  const directives = parseMessageMentions(redactSecrets(text.trim()));
   return { runId, model: directives.model, effort: directives.effort ?? effort };
 }
 
@@ -189,6 +193,7 @@ export class ThreadRuntime {
     input: unknown;
   }): Promise<{ deduplicated: boolean; patch: SyncPatch | null; result: Record<string, unknown> }> {
     const meta = await this.#ensureInit(params.actorUserId, params.threadId);
+    if (!await this.#p.user(params.actorUserId).getThreadMeta(params.threadId)) throw new Error("Thread not found");
     // Wait for explicit regeneration so the UI knows when it finishes, even if the title is
     // unchanged. Do not hold transcript broadcasts while the model is answering.
     if (params.name === "regenerateThreadTitle") {
@@ -359,6 +364,11 @@ export class ThreadRuntime {
   // ---------------------------------------------------------------------------
   // Initialization (tenant verification against the User DO, once)
   // ---------------------------------------------------------------------------
+
+  async readMessages(userId: string, threadId: string, offset: number) {
+    await this.#ensureInit(userId, threadId);
+    return this.#store.recentMessages(offset);
+  }
 
   async #ensureInit(userId: string, threadId: string): Promise<ThreadMeta> {
     const existing = this.#store.getMeta();
@@ -554,7 +564,10 @@ export class ThreadRuntime {
         const level = res.value.effort;
         if (level === "low" || level === "medium" || level === "high" || level === "xhigh") {
           effort = run.effort ?? level;
-          this.#store.cacheUserMeta({ title: meta.title, model, effort: level });
+          const cached = this.#store.getMeta();
+          if (cached && (cached.model !== model || cached.effort !== level)) {
+            this.#store.cacheUserMeta({ title: cached.title, model, effort: level });
+          }
         }
       }
     } catch {
@@ -590,12 +603,19 @@ export class ThreadRuntime {
       session,
       objects: this.#p.objects,
       callUser: (op) => this.#callUser(op),
-      resources: () => this.#p.user(meta.ownerUserId).getThreadResources(meta.threadId),
-      threadStatus: async (threadId) => {
+      resources: async (id = meta.threadId) => {
+        const user = this.#p.user(meta.ownerUserId);
+        if (id !== meta.threadId && (await user.getThreadMeta(id))?.userId !== meta.ownerUserId) throw new Error("Unknown thread");
+        return user.getThreadResources(id);
+      },
+      threadStatus: async (threadId, includeMessages, offset = 0) => {
         const target = await this.#p.user(meta.ownerUserId).getThreadMeta(threadId);
-        return target
-          ? { threadId: target.id, section: target.section, statusLabel: target.reasonCode }
-          : { threadId, status: "not_found" as const };
+        if (target?.userId !== meta.ownerUserId) return { threadId, status: "not_found" as const };
+        const messages = !includeMessages ? undefined : threadId === meta.threadId
+          ? this.#store.recentMessages(offset)
+          : await this.#p.readMessages(meta.ownerUserId, threadId, offset);
+        return { threadId, title: target.title, parentThreadId: target.parentThreadId, model: target.model,
+          section: target.section, statusLabel: target.reasonCode, messages };
       },
       github: () => this.#p.github(meta.ownerUserId),
       newId: (prefix) => this.#ids.next(prefix),

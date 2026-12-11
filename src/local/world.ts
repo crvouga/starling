@@ -196,6 +196,7 @@ export class World {
     node.runtime = holder.rt = new ThreadRuntime({
       store: node.store,
       objects: this.objects,
+      readMessages: (uid, id, offset) => this.thread(uid, id).readMessages(uid, id, offset),
       user: (uid) => ({
         applyThreadOp: async (op) => {
           if (this.faults.threadToUser?.(op)) throw new Error("injected: thread→user delivery failed");

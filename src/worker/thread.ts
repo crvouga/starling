@@ -3,7 +3,7 @@ import { connectCompute } from "../compute/connect.ts";
 import { getClerkGitHubOAuthToken } from "../integrations/clerk/auth.ts";
 import { GitHubClient } from "../integrations/github/client.ts";
 import type { SyncServerMessage } from "../sync/schema.ts";
-import { clerkConfigFromEnv, type StarlingWorkerEnv } from "./env.ts";
+import { threadObjectName, clerkConfigFromEnv, type StarlingWorkerEnv } from "./env.ts";
 import { wrapCloudflareR2, wrapCloudflareSql } from "./storage.ts";
 import { ThreadRuntime } from "./thread-runtime.ts";
 import { ThreadStore } from "./thread-store.ts";
@@ -23,6 +23,7 @@ export class Thread extends DurableObject<StarlingWorkerEnv> {
     });
     this.#runtime = new ThreadRuntime({
       store,
+      readMessages: (uid, id, offset) => env.THREADS.getByName(threadObjectName(uid, id)).readMessages(uid, id, offset),
       objects: wrapCloudflareR2(env.STORAGE),
       user: (userId) => {
         const stub = env.USERS.getByName(userId);
@@ -57,6 +58,9 @@ export class Thread extends DurableObject<StarlingWorkerEnv> {
     void ctx.blockConcurrencyWhile(() => this.#runtime.recoverOnStart());
   }
 
+  readMessages(uid: string, id: string, offset: number) {
+    return this.#runtime.readMessages(uid, id, offset);
+  }
   getSnapshot(params: { userId: string; threadId: string }) {
     return this.#runtime.getSnapshot(params);
   }
