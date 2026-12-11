@@ -30,7 +30,7 @@ Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI 
 
 `npm run Localhost:sim` is the in-process **simulation** used by the e2e tests: production `UserRuntime`/`ThreadRuntime` over `node:sqlite` with a scripted AI, temp-directory sandboxes, a fake GitHub and Localhost Dev Mode sign-in. It needs no accounts. The simulated agent understands `/exec <cmd>`, `/pr owner/repo#N`, `/delegate <task>` (spawns a sub-agent), `/ui` (renders an A2UI surface) and `/fail` (a failed run, shown inline).
 
-- **HeroUI Pro (required)**: the chat is built on `@heroui-pro/react`'s AI components (`ChatConversation`, `ChatMessage`, `PromptInput`, `ChatTool`, `Markdown` …). Installing it needs the license token: keep it in `~/.config/starling/heroui-auth-token` (mode 600; `npm run Localhost` reads it for `npm ci`) or export `HEROUI_AUTH_TOKEN` before `npm ci`. CI reads the `HEROUI_AUTH_TOKEN` Actions secret. Without it the build stops with instructions ([`vite.config.ts`](vite.config.ts)).
+- **HeroUI Pro (required)**: the chat is built on `@heroui-pro/react`'s AI components (`ChatConversation`, `ChatMessage`, `PromptInput`, `ChatTool`, `Markdown` …). Installing it needs the license token: keep it in `~/.config/starling/heroui-auth-token` (mode 600; `npm run Localhost` reads it for `npm ci`) or export `HEROUI_AUTH_TOKEN` before `npm ci`. `npm run Localhost` asks for it once, hidden, and saves it there (GitHub Actions secrets are write-only, so it cannot be fetched from GitHub). CI reads the `HEROUI_AUTH_TOKEN` Actions secret. Without it the build stops with instructions ([`vite.config.ts`](vite.config.ts)).
 - **Built-in AI**: Starling runs exclusively on Cloudflare Workers AI—no third-party AI SDKs or user-supplied API keys are required.
 
 ---
