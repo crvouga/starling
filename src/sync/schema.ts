@@ -1,6 +1,6 @@
 import type { SqlStoragePort } from "../worker/storage.ts";
 
-export const SYNC_SCHEMA_VERSION = 4;
+export const SYNC_SCHEMA_VERSION = 5;
 
 export function resourceRowId(threadId: string, resourceId: string): string {
   return `${threadId}\x1f${resourceId}`;
@@ -75,6 +75,7 @@ export const PRIVATE_SERVER_TABLES = [
   "private_machine_secrets",
   "private_enrollments",
   "private_automation_credentials",
+  "private_model_presets",
   "private_processed_ops",
   "private_fenced_environments",
   "private_outbox",
@@ -128,6 +129,8 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
     columns: [
       "id",
       "parent_thread_id",
+      "swarm_id",
+      "swarm_name",
       "user_id",
       "title",
       "model",
@@ -369,6 +372,8 @@ const REPLICATED_DDL_ALL = `
   CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY,
     parent_thread_id TEXT,
+    swarm_id TEXT,
+    swarm_name TEXT,
     user_id TEXT NOT NULL,
     title TEXT NOT NULL,
     model TEXT NOT NULL,

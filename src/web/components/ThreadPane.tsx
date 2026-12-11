@@ -359,6 +359,8 @@ export function ThreadPane(props: ThreadPaneProps) {
         <ChatComposer
           key={props.draftKey}
           resources={thread?.resources ?? []}
+          threads={props.threadsById}
+          model={thread?.model}
           draft={props.draft}
           onDraftChange={props.onDraftChange}
           running={Boolean(activeRun)}

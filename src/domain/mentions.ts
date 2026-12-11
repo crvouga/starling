@@ -10,6 +10,8 @@ import { parseUploadRef } from "./uploads.ts";
  *   `@repo:`, `@pr:`, `@issue:`, `@file:`, `@upload:`, `@emulator:`, `@service:`, `@url:`
  */
 export type MentionKind =
+  | "thread"
+  | "ref"
   | "model"
   | "effort"
   | "repo"
@@ -71,7 +73,7 @@ export function formatReference(kind: MentionKind, name: string): string {
 }
 
 const MENTION_REGEX =
-  /(?:^|[\s(])@(model|effort|repo|pr|issue|folder|process|resource|file|upload|emulator|service|url):("(?:[^"\\]|\\.)*"|[^\s)]+)/g;
+  /(?:^|[\s(])@(thread|ref|model|effort|repo|pr|issue|folder|process|resource|file|upload|emulator|service|url):("(?:[^"\\]|\\.)*"|[^\s)]+)/g;
 
 /**
  * Strips typed `@kind:value` directives to derive clean, readable titles from messages

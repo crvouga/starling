@@ -1,4 +1,4 @@
-import { WORKERS_AI_RUN_LIMITS, DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
+import { WORKERS_AI_EVALUATED_CANDIDATES, WORKERS_AI_RUN_LIMITS, DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import {
   addModelUsage,
   addSandboxUsage,
@@ -61,6 +61,7 @@ import {
   type UserProfile,
 } from "../domain/types.ts";
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
+import type { Delegation } from "../domain/delegation.ts";
 import {
   MUTATION_REGISTRY,
   recomputeThreadLifecycleInSql,
@@ -214,6 +215,11 @@ const SERVER_PRIVATE_DDL = `
     created_at_ms INTEGER NOT NULL,
     revoked_at_ms INTEGER
   );
+  CREATE TABLE IF NOT EXISTS private_model_presets (
+    name TEXT PRIMARY KEY COLLATE NOCASE,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS private_processed_ops (
     op_id TEXT PRIMARY KEY,
     result_json TEXT NOT NULL,
@@ -325,6 +331,8 @@ export class UserStore {
     };
     addColumns("user_profile", { compute_preference: "TEXT NOT NULL DEFAULT 'automatic'" });
     addColumns("threads", {
+      swarm_id: "TEXT",
+      swarm_name: "TEXT",
       agent_run_id: "TEXT",
       agent_run_status: "TEXT",
       agent_error_code: "TEXT",
@@ -626,6 +634,9 @@ export class UserStore {
         nowMs,
         defaultModel: this.#defaultModel,
       });
+      if (params.name === "delegate") {
+        this.#launchDelegation(parsedInput as Delegation, nowMs);
+      }
       if (params.name === "createThread") {
         const threadId = (parsedInput as { threadId: string }).threadId;
         this.#sql.exec(
@@ -1315,8 +1326,34 @@ export class UserStore {
     return result;
   }
 
+  #launchDelegation({ parentThreadId, assignment }: Delegation, nowMs: number) {
+    if (!this.#threadExists(parentThreadId)) throw new Error("Unknown parent thread");
+    const swarmId = "tasks" in assignment ? this.#ids.next("swarm") : null;
+    const name = "tasks" in assignment ? assignment.name : null;
+    const tasks = "tasks" in assignment ? assignment.tasks : [assignment];
+    const children = tasks.map(({ title, instruction }) => {
+      const threadId = this.#ids.next("thr");
+      const result = this.#dispatchOp({
+        kind: "create_child_thread",
+        opId: `child:${threadId}`,
+        parentThreadId,
+        childThreadId: threadId,
+        title,
+        prompt: instruction,
+      }, nowMs);
+      if (result.status === "denied") throw new Error(result.message);
+      if (swarmId) {
+        this.#sql.exec("UPDATE threads SET swarm_id = ?, swarm_name = ? WHERE id = ?", swarmId, name, threadId);
+      }
+      return { threadId, title };
+    });
+    return { swarmId, name, children };
+  }
+
   #dispatchOp(op: ThreadToUserOp, nowMs: number): ThreadToUserResult {
     switch (op.kind) {
+      case "model_manage":
+        return this.#manageModel(op, nowMs);
       case "reserve_run":
         return this.#reserveRun(op, nowMs);
       case "settle_run":
@@ -1391,6 +1428,10 @@ export class UserStore {
         this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
+      case "create_swarm": {
+        if (!this.#threadExists(op.parentThreadId)) return deny("THREAD_NOT_FOUND", "Unknown parent thread");
+        return { status: "ok", value: this.#launchDelegation(op, nowMs) };
+      }
       case "create_child_thread": {
         const parent = this.getThreadMeta(op.parentThreadId);
         if (!parent) return deny("THREAD_NOT_FOUND", "Unknown parent thread");
@@ -1448,12 +1489,55 @@ export class UserStore {
     return this.#sql.exec("SELECT 1 AS x FROM threads WHERE id = ?", threadId).toArray().length > 0;
   }
 
+  #manageModel(op: Extract<ThreadToUserOp, { kind: "model_manage" }>, nowMs: number): ThreadToUserResult {
+    const { action, name, model, effort, targetThreadId } = op.request;
+    const source = this.getThreadMeta(op.threadId);
+    const target = targetThreadId ? this.getThreadMeta(targetThreadId) : source;
+    if (!source || !target || source.userId !== target.userId) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    type Preset = { name: string; model: string; effort: typeof target.effort };
+    if (action === "list") {
+      const presets = this.#sql.exec<Preset>("SELECT name, model, effort FROM private_model_presets ORDER BY name").toArray();
+      return { status: "ok", value: {
+        models: WORKERS_AI_EVALUATED_CANDIDATES,
+        presets,
+        selected: { threadId: target.id, model: target.model, effort: target.effort },
+      } };
+    }
+    const preset = name ? this.#sql.exec<Preset>(
+      "SELECT name, model, effort FROM private_model_presets WHERE name = ?", name,
+    ).toArray()[0] : undefined;
+    if (name && !preset && action !== "create") return deny("PRESET_NOT_FOUND", "Unknown model preset");
+    if (action === "delete") {
+      this.#sql.exec("DELETE FROM private_model_presets WHERE name = ?", name!);
+      return { status: "ok", value: { deleted: name } };
+    }
+    const chosen = model ?? preset!.model;
+    if (!WORKERS_AI_EVALUATED_CANDIDATES.some(({ id }) => id === chosen)) {
+      return deny("UNSUPPORTED_MODEL", "This model is no longer supported. Update the preset first.");
+    }
+    if (action === "select") {
+      const level = effort ?? preset?.effort ?? target.effort;
+      this.#sql.exec("UPDATE threads SET model = ?, effort = ?, updated_at_ms = ? WHERE id = ?", chosen, level, nowMs, target.id);
+      return { status: "ok", value: { selected: { threadId: target.id, model: chosen, effort: level } } };
+    }
+    if (action === "create" && preset) return deny("PRESET_EXISTS", "A preset with this name already exists");
+    const level = effort ?? preset?.effort ?? "medium";
+    this.#sql.exec(
+      `INSERT INTO private_model_presets (name, model, effort) VALUES (?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET model = excluded.model, effort = excluded.effort`,
+      name!, chosen, level,
+    );
+    return { status: "ok", value: { preset: { name: preset?.name ?? name, model: chosen, effort: level } } };
+  }
+
   #reserveRun(op: Extract<ThreadToUserOp, { kind: "reserve_run" }>, nowMs: number): ThreadToUserResult {
-    if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    const thread = this.getThreadMeta(op.threadId);
+    if (!thread) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    const model = op.model ?? thread.model;
     const profile = this.getProfile();
     const budgetCap = this.#effectiveMonthlyBudgetUsd(profile);
     const maxTokens = Math.min(op.maxTokens, WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun * 4);
-    const amount = estimateRunReservationUsd(maxTokens, op.model);
+    const amount = estimateRunReservationUsd(maxTokens, model);
     const committed = this.#committedUsd();
     if (committed + amount > budgetCap) {
       return deny(
@@ -1469,7 +1553,9 @@ export class UserStore {
       nowMs,
     );
     this.recordUsage({ workerRequests: 1, doRequests: 2, doSqliteRowsWritten: 2, doSqliteRowsRead: 4 });
-    return { status: "ok", value: { reservedUsd: amount } };
+    // Persist explicit @model directives before inference. Settlement may arrive after a newer selection.
+    if (model !== thread.model) this.#sql.exec("UPDATE threads SET model = ? WHERE id = ?", model, op.threadId);
+    return { status: "ok", value: { reservedUsd: amount, model, effort: thread.effort } };
   }
 
   #settleRun(op: Extract<ThreadToUserOp, { kind: "settle_run" }>, nowMs: number): ThreadToUserResult {
@@ -1508,8 +1594,7 @@ export class UserStore {
     if (meta) {
       this.#sql.exec(
         `UPDATE threads
-            SET model = ?,
-                agent_runs = agent_runs + ?,
+            SET agent_runs = agent_runs + ?,
                 agent_steps = agent_steps + ?,
                 input_tokens = input_tokens + ?,
                 cached_input_tokens = cached_input_tokens + ?,
@@ -1517,7 +1602,6 @@ export class UserStore {
                 estimated_ai_usd = estimated_ai_usd + ?,
                 updated_at_ms = ?
           WHERE id = ?`,
-        model,
         runsDelta,
         stepsDelta,
         op.inputTokens,

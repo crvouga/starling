@@ -1,3 +1,4 @@
+import { dragResource } from "../workspace-drag.ts";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowLeft, ArrowRight, Maximize2, Minimize2, ExternalLink, MessageSquareText, MoreHorizontal, PanelLeft, PanelRight, Plus, RotateCw, X } from "lucide-react";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
@@ -100,7 +101,7 @@ export function ResourceBrowser(props: {
               const title = item?.displayName ?? "Resource";
               return (
                 <div key={tab.id} className="flex shrink-0 items-center" onContextMenu={(e) => menu.openFromEvent(e, tabMenu(tab.id), `Tab ${title}`)} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); props.onChangeTabs((t) => closeTab(t, tab.id), false); } }}>
-                  <button role="tab" id={`workspace-tab-${tab.id}`} aria-controls="workspace-resource-view" aria-selected={selected === tab.id} tabIndex={selected === tab.id ? 0 : -1} data-tab-id={tab.id} title={title} onClick={() => select(tab.id)} className={`${tabClass(tab.id)} max-w-56`}>
+                  <button role="tab" id={`workspace-tab-${tab.id}`} aria-controls="workspace-resource-view" aria-selected={selected === tab.id} tabIndex={selected === tab.id ? 0 : -1} data-tab-id={tab.id} draggable={!!item} onDragStart={(e) => item && dragResource(e.dataTransfer, item)} title={title} onClick={() => select(tab.id)} className={`${tabClass(tab.id)} max-w-56`}>
                     <ResourceTypeIcon type={item?.type ?? "url"} className="size-4" /><span className="truncate">{title}</span>
                   </button>
                   <button aria-label={`Close ${title}`} title={`Close ${title}`} onClick={() => props.onChangeTabs((t) => closeTab(t, tab.id), false)} className={`${ICON_BUTTON_CLASS} shrink-0`}><X /></button>

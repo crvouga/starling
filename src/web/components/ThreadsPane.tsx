@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Chip, ScrollShadow, Separator } from "@heroui/react";
-import { ChevronLeft, CornerDownRight, SquarePen } from "lucide-react";
+import { ChevronLeft, CornerDownRight, Network, SquarePen } from "lucide-react";
 import type { ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSummary } from "../../domain/thread.ts";
+import { buildThreadTree, visibleThreadTree, type ThreadTreeRow } from "../../domain/thread-tree.ts";
 import type { ThreadsBySectionResult } from "../../sync/queries.ts";
 import { useActionShortcut } from "../keyboard/keyboard-context.ts";
 import { useRovingTabindex, usePaneKeyHandler } from "../keyboard/list-navigation.ts";
@@ -89,6 +90,7 @@ function useSettledSections(threads: ThreadsBySectionResult): SectionLists {
   let nextDue = Number.POSITIVE_INFINITY;
   for (const key of ALL_SECTION_KEYS) {
     for (const thread of threads[key]) {
+      if (seen.has(thread.id)) continue;
       seen.add(thread.id);
       const placed = placements.current.get(thread.id);
       if (!placed || placed.section === key || reduced) {
@@ -160,28 +162,43 @@ export function ThreadsPane(props: ThreadsPaneProps) {
     });
   };
 
-  const sections = useSettledSections(props.threads);
-  const allThreads = ALL_SECTION_KEYS.flatMap((key) => sections[key]);
+  const placed = useSettledSections(props.threads);
+  const allThreads = ALL_SECTION_KEYS.flatMap((key) => placed[key]);
+  const tree = buildThreadTree(allThreads);
+  const byId = new Map(tree.map((row) => [row.thread.id, row]));
+  const sections: SectionLists = { attention: [], working: [], snoozed: [], settled: [] };
+  for (const key of ALL_SECTION_KEYS) {
+    for (const thread of placed[key]) {
+      const row = byId.get(thread.id)!;
+      if (!row.depth && !row.descendants && !row.swarm) sections[key].push(thread);
+    }
+  }
+  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set());
+  const toggleBranch = (id: string) => setFolded((previous) => {
+    const next = new Set(previous);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  });
   const [query, setQuery] = useState("");
   const term = query.trim().toLowerCase();
-  const matches = term ? allThreads.filter((t) =>
-    [t.title, t.statusLabel, ...t.resourceBadges].some((text) => text.toLowerCase().includes(term)),
-  ) : [];
+  const { visible, matches, headers } = visibleThreadTree(tree, folded, props.selectedThreadId, term);
+  const firstMatch = visible.find((row) => matches.has(row.thread.id));
+  const swarms = visible.filter((row) => row.depth || row.descendants || row.swarm);
 
-  // Keyboard navigation can select a thread that lives in a collapsed section. It peeks out of the
-  // collapsed section (see SectionRows), so just keep it in view.
-  const selectedSectionRef = useRef<ThreadSection | null>(null);
-  selectedSectionRef.current =
-    ALL_SECTION_KEYS.find((key) => sections[key].some((t) => t.id === props.selectedThreadId)) ?? null;
+  // Reveal a search result after returning to the normal list, or on a palette jump.
   useEffect(() => {
-    const key = selectedSectionRef.current;
-    if (!props.revealSeq || !props.selectedThreadId || !key) return;
-    requestAnimationFrame(() => {
+    if (props.revealSeq) setQuery("");
+  }, [props.revealSeq]);
+
+  useEffect(() => {
+    if (term) return;
+    const frame = requestAnimationFrame(() => {
       asideRef.current
         ?.querySelector<HTMLElement>('[aria-current="page"]')
         ?.scrollIntoView({ block: "nearest" });
     });
-  }, [props.revealSeq]);
+    return () => cancelAnimationFrame(frame);
+  }, [props.revealSeq, term]);
 
   const sectionMenu = (key: ThreadSection): MenuEntry[] => [
     {
@@ -219,17 +236,38 @@ export function ThreadsPane(props: ThreadsPaneProps) {
       return;
     }
 
-    const thread = allThreads.find((t) => t.id === item.dataset.threadId);
-    if (!thread) return;
+    const row = byId.get(item.dataset.threadId ?? "");
+    if (!row) return;
+    const { thread, parentId, descendants } = row;
+    const focusRow = (id: string) => asideRef.current
+      ?.querySelector<HTMLElement>(`[data-thread-id="${CSS.escape(id)}"]`)?.focus();
 
     if (e.key === "Enter") {
       e.preventDefault();
+      setQuery("");
       props.onOpenThread(thread.id);
       return;
     }
-    if (e.key === "ArrowLeft") {
-      // Jump back to the section header of this row.
+    if (e.key === "ArrowRight" && descendants) {
       e.preventDefault();
+      if (!term && folded.has(thread.id)) toggleBranch(thread.id);
+      else {
+        const child = visible.find((entry) => entry.parentId === thread.id);
+        if (child) focusRow(child.thread.id);
+      }
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (!term && descendants && !folded.has(thread.id)) {
+        toggleBranch(thread.id);
+        return;
+      }
+      if (parentId !== null) {
+        focusRow(parentId);
+        return;
+      }
+      if (term || descendants) return;
       asideRef.current
         ?.querySelector<HTMLElement>(`[data-section="${item.dataset.rowSection ?? thread.section}"]`)
         ?.focus();
@@ -253,6 +291,39 @@ export function ThreadsPane(props: ThreadsPaneProps) {
   const attentionCollapsed = collapsed.attention;
   const rowMenu = (thread: ThreadSummary) => (e: React.MouseEvent<HTMLButtonElement>) =>
     menu.openFromEvent(e, props.getThreadMenu(thread), "Thread actions");
+
+  const renderTreeRow = ({ thread, depth, descendants, settled, attention }: ThreadTreeRow) => {
+    const swarm = headers.get(thread.id);
+    const open = !folded.has(thread.id);
+    const attentionLabel = attention ? ` · ${attention} need${attention === 1 ? "s" : ""} attention` : "";
+    const progress = descendants ? `${settled}/${descendants} settled${attentionLabel}` : undefined;
+    return (
+      <div key={thread.id} style={{ paddingLeft: Math.min(depth, 6) * 14 }}
+        className="grid grid-cols-[auto_minmax(0,1fr)] items-start pb-0.5" data-depth={depth}>
+        {swarm && (
+          <div className="col-span-2 mt-1 flex w-full items-center gap-2 px-3 py-1 text-xs font-medium text-muted">
+            <span className="min-w-0 flex-1 truncate" title={swarm.name}>{swarm.name}</span>
+            <span className="tabular-nums">{swarm.settled}/{swarm.total} settled</span>
+          </div>
+        )}
+        {!!descendants && !term && (
+          <button type="button" tabIndex={-1} aria-expanded={open}
+            aria-label={`${open ? "Collapse" : "Expand"} children of ${thread.title}`}
+            onClick={() => toggleBranch(thread.id)}
+            className="mt-1 flex h-8 w-6 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-default">
+            <DisclosureChevron open={open} className="size-4" />
+          </button>
+        )}
+        <ThreadRow thread={thread} section={thread.section} selected={thread.id === props.selectedThreadId}
+          leaving={false} peeking={false} colored={thread.section === "attention"}
+          retitling={props.retitlingIds?.has(thread.id) ?? false}
+          onSelect={() => { setQuery(""); props.onSelectThread(thread.id); }} onContextMenu={rowMenu(thread)}
+          expanded={descendants && !term ? open : undefined}
+          progress={progress}
+        />
+      </div>
+    );
+  };
 
   return (
     <aside
@@ -290,9 +361,9 @@ export function ThreadsPane(props: ThreadsPaneProps) {
           onChange={(e) => setQuery(e.currentTarget.value)}
           onKeyDown={(e) => {
             if (e.key === "Escape") { e.stopPropagation(); setQuery(""); }
-            if (e.key === "Enter" && matches.length && !e.nativeEvent.isComposing) {
+            if (e.key === "Enter" && firstMatch && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              props.onOpenThread(matches[0]!.id);
+              props.onOpenThread(firstMatch.thread.id);
               setQuery("");
             }
           }}
@@ -304,13 +375,8 @@ export function ThreadsPane(props: ThreadsPaneProps) {
         <nav aria-label="Thread sections" className="flex min-h-0 flex-1 flex-col">
           {term ? (
             <div aria-label="Thread matches" role="region" className="min-h-0 flex-1 overflow-y-auto p-2">
-              {matches.length === 0 && <p className="px-3 py-2 text-sm text-muted">No matching threads.</p>}
-              {matches.map((thread) => (
-                <ThreadRow key={thread.id} thread={thread} section={thread.section}
-                  selected={thread.id === props.selectedThreadId} leaving={false} peeking={false}
-                  colored={thread.section === "attention"} retitling={props.retitlingIds?.has(thread.id) ?? false}
-                  onSelect={() => { setQuery(""); props.onSelectThread(thread.id); }} onContextMenu={rowMenu(thread)} />
-              ))}
+              {matches.size === 0 && <p className="px-3 py-2 text-sm text-muted">No matching threads.</p>}
+              {visible.map(renderTreeRow)}
             </div>
           ) : <>
           <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
@@ -350,6 +416,15 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                 />
               </div>
             </section>
+            {swarms.length > 0 && (
+              <section aria-label="Swarms" className="mt-3 border-t border-border/60 pt-2">
+                <h2 className="flex items-center gap-2.5 px-3 py-2 text-base font-semibold md:text-sm">
+                  <Network className="size-4 text-muted" />
+                  Swarms
+                </h2>
+                {swarms.map(renderTreeRow)}
+              </section>
+            )}
           </ScrollShadow>
 
           {/* Bottom-anchored strictly neutral dock */}
@@ -481,6 +556,8 @@ function ThreadRow(props: {
   onContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => void;
   /** Its title is being regenerated. */
   retitling: boolean;
+  expanded?: boolean;
+  progress?: string;
 }) {
   const { thread, selected, colored } = props;
   const secondaryText =
@@ -494,12 +571,19 @@ function ThreadRow(props: {
       data-kb-item={props.leaving ? undefined : ""}
       data-thread-id={props.leaving ? undefined : thread.id}
       data-row-section={props.section}
+      aria-expanded={props.expanded}
+      draggable={!props.leaving}
+      onDragStart={(event) => {
+        event.dataTransfer.effectAllowed = "copy";
+        event.dataTransfer.setData("application/x-starling-thread", thread.id);
+        event.dataTransfer.setData("text/plain", "@thread:" + thread.id);
+      }}
       data-peeking={props.peeking ? "true" : undefined}
       tabIndex={props.leaving ? -1 : undefined}
       onClick={props.leaving ? undefined : props.onSelect}
       onContextMenu={props.leaving ? undefined : props.onContextMenu}
       aria-current={selected && !props.leaving ? "page" : undefined}
-      className={`group w-full rounded-xl px-3 py-2.5 text-left transition-colors md:py-2 ${
+      className={`group col-start-2 w-full min-w-0 rounded-xl px-3 py-2.5 text-left transition-colors md:py-2 ${
         selected
           ? "bg-default text-foreground"
           : "text-foreground/85 hover:bg-default/60 hover:text-foreground"
@@ -537,6 +621,7 @@ function ThreadRow(props: {
           <SectionIcon section="working" className="size-4" />
         ) : null}
       </div>
+      {props.progress && <div className="mt-1 text-xs tabular-nums text-muted">{props.progress}</div>}
     </button>
   );
 }

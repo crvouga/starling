@@ -5,7 +5,9 @@ import { findActiveMentionAtCursor, parseMessageMentions, type MentionKind } fro
 import type { QueuedCommand } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { formatUploadRef, parseUploadRef } from "../../domain/uploads.ts";
-import { resourceMention } from "../../domain/resource-actions.ts";
+import { WORKERS_AI_EVALUATED_CANDIDATES, resolveWorkersAiModelSpec } from "../../domain/ai-config.ts";
+import { acceptsDrop, dragModel, droppedText, referenceFor } from "../workspace-drag.ts";
+import type { ThreadSummary } from "../../domain/thread.ts";
 import { describeResource, type ResourceAssociation } from "../../domain/resources.ts";
 import { api } from "../api.ts";
 import { ResourceTypeIcon } from "../ui/icons.tsx";
@@ -21,6 +23,8 @@ import { ResourceTypeIcon } from "../ui/icons.tsx";
  */
 export interface ChatComposerProps {
   readonly draft: string;
+  readonly threads: ReadonlyMap<string, ThreadSummary>;
+  readonly model?: string;
   readonly resources: readonly ResourceAssociation[];
   readonly onDraftChange: (value: string) => void;
   readonly running: boolean;
@@ -67,7 +71,8 @@ export function ChatComposer(props: ChatComposerProps) {
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
-  const [dragging, setDragging] = useState(false);
+  const [dragging, setDragging] = useState<"files" | "context" | null>(null);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [uploads, setUploads] = useState<readonly UploadState[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepth = useRef(0);
@@ -99,29 +104,39 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const insertContext = (text: string) => {
+    if (!text) return;
+    const isModel = text.startsWith("@model:") && !/\s/.test(text);
+    const current = isModel ? props.draft.replace(/(^|\s)@model:\S+/g, "$1").trimEnd() : props.draft;
+    const next = current + (current && !/\s$/.test(current) ? " " : "") + text + " ";
+    props.onDraftChange(next);
+    setModelsOpen(false);
+    setMentionDismissed(true);
+    focusAt(next.length);
+  };
   const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e.dataTransfer)) return;
     e.preventDefault();
     dragDepth.current += 1;
-    setDragging(true);
+    setDragging(e.dataTransfer.types.includes("Files") ? "files" : "context");
   };
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   };
   const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e.dataTransfer)) return;
     dragDepth.current = Math.max(0, dragDepth.current - 1);
-    if (dragDepth.current === 0) setDragging(false);
+    if (dragDepth.current === 0) setDragging(null);
   };
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e.dataTransfer)) return;
     e.preventDefault();
     dragDepth.current = 0;
-    setDragging(false);
-    attachFiles(Array.from(e.dataTransfer.files));
+    setDragging(null);
+    if (e.dataTransfer.files.length) attachFiles(Array.from(e.dataTransfer.files));
+    else insertContext(droppedText(e.dataTransfer, props.threads, props.resources));
   };
   const onPasteCapture = (e: ClipboardEvent<HTMLDivElement>) => {
     const files = Array.from(e.clipboardData?.files ?? []);
@@ -159,13 +174,16 @@ export function ChatComposer(props: ChatComposerProps) {
   const suggestions = useMemo<MentionSuggestion[]>(() => {
     if (!activeMention) return [];
     const attached = props.resources.flatMap((resource) => {
-      const token = resourceMention(resource);
+      const token = referenceFor(resource);
       if (!token) return [];
       const mention = parseMessageMentions(token).mentions[0];
       return mention ? [{ token, kind: mention.kind, detail: describeResource(resource) }] : [];
     });
     const all: MentionSuggestion[] = [
       ...attached,
+      ...Array.from(props.threads.values(), thread => ({
+        token: "@thread:" + thread.id, kind: "thread" as const, detail: thread.title,
+      })),
       ...SERVICE_NAMES.map((name) => ({
         token: `@${activeMention.query.startsWith("emulator:") ? "emulator" : "service"}:${name}`,
         kind: "service" as const, detail: "Emulated service",
@@ -177,7 +195,7 @@ export function ChatComposer(props: ChatComposerProps) {
     const unique = Array.from(new Map(all.map((s) => [s.token, s])).values());
     if (unique.some((s) => s.token.toLowerCase() === "@" + q)) return [];
     return unique.filter((s) => s.token.toLowerCase().includes(q) || s.detail.toLowerCase().includes(q) || s.kind.startsWith(q)).slice(0, 8);
-  }, [activeMention, props.availableRepos, props.resources]);
+  }, [activeMention, props.availableRepos, props.resources, props.threads]);
 
   useEffect(() => setMentionIndex(0), [activeMention?.query]);
 
@@ -201,6 +219,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   // Suggestions and steering take precedence over ordinary submission.
   const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (modelsOpen && e.key === "Escape") { e.stopPropagation(); setModelsOpen(false); return; }
     if (e.nativeEvent.isComposing || (e.target as HTMLElement).tagName !== "TEXTAREA") return;
     const take = () => {
       e.preventDefault();
@@ -251,7 +270,7 @@ export function ChatComposer(props: ChatComposerProps) {
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-accent bg-background/90 text-sm font-medium text-accent"
         >
-          <Paperclip className="size-4" /> Drop files to attach them
+          <Paperclip className="size-4" /> {dragging === "files" ? "Drop files to attach them" : "Drop to add to your message"}
         </div>
       )}
       {uploads.length > 0 && (
@@ -284,7 +303,19 @@ export function ChatComposer(props: ChatComposerProps) {
           e.currentTarget.value = "";
         }}
       />
-      {suggestions.length > 0 && (
+      {modelsOpen && (
+        <div role="group" aria-label="Models" className="absolute bottom-full left-0 z-30 mb-2 max-h-[42dvh] w-80 max-w-full overflow-auto rounded-xl border border-border bg-surface p-2 shadow-lg">
+          <p className="px-2 py-1 text-xs text-muted">Choose or drag a model for this message</p>
+          {WORKERS_AI_EVALUATED_CANDIDATES.map(model => (
+            <button key={model.id} draggable onDragStart={e => dragModel(e.dataTransfer, model.id)}
+              onClick={() => insertContext("@model:" + model.id)}
+              className="flex w-full items-center justify-between rounded-lg p-2 text-left text-sm hover:bg-default">
+              {model.displayName}<span className="text-xs text-muted">{Math.round(model.contextWindowTokens / 1024)}K</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {!modelsOpen && suggestions.length > 0 && (
         <Surface className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-[40dvh] overflow-y-auto rounded-2xl border border-border p-1.5 shadow-lg md:max-h-72">
           <ListBox
             aria-label="Resource mention suggestions"
@@ -343,6 +374,10 @@ export function ChatComposer(props: ChatComposerProps) {
         <div className="flex items-center gap-1">
           <button aria-label="Attach files" title="Attach files or drop them here" onClick={() => fileInputRef.current?.click()}><Paperclip /></button>
           <button aria-label="Add mention" title="Mention a resource, model, or effort" onClick={insertMentionTrigger}><AtSign /></button>
+          <button aria-label="Choose model" aria-expanded={modelsOpen} title={resolveWorkersAiModelSpec(parsedMentions.model ?? props.model).displayName}
+            onClick={() => setModelsOpen(!modelsOpen)} className="flex items-center gap-1 text-xs text-muted">
+            <Cpu /><span className="hidden lg:inline">{resolveWorkersAiModelSpec(parsedMentions.model ?? props.model).displayName.split(" ")[0]}</span>
+          </button>
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {parsedMentions.mentions.map((m, idx) => (
                   <span
@@ -350,7 +385,15 @@ export function ChatComposer(props: ChatComposerProps) {
                     className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-default px-2 font-mono text-xs text-foreground"
                   >
                     <MentionKindIcon kind={m.kind} />
-                    <span>{m.kind === "upload" ? (parseUploadRef(m.value)?.name ?? m.raw) : m.raw}</span>
+                    <span className="max-w-40 truncate" title={m.raw}>{m.kind === "upload" ? (parseUploadRef(m.value)?.name ?? m.raw)
+                      : m.kind === "thread" ? props.threads.get(m.value)?.title ?? m.raw
+                      : m.kind === "ref" ? props.resources.find(r => r.id === m.value)?.displayName ?? m.raw
+                      : m.kind === "model" ? resolveWorkersAiModelSpec(parsedMentions.model).displayName : m.raw}</span>
+                    <button aria-label={`Remove ${m.raw}`} className="!p-0.5" onClick={() => {
+                      const start = props.draft.indexOf(m.raw);
+                      if (start >= 0) props.onDraftChange(props.draft.slice(0, start) + props.draft.slice(start + m.raw.length).replace(/^ /, ""));
+                      focusAt(start);
+                    }}><X /></button>
                   </span>
                 ))}
               </div>
@@ -374,6 +417,8 @@ export function ChatComposer(props: ChatComposerProps) {
 
 function MentionKindIcon({ kind }: { kind: MentionKind }) {
   switch (kind) {
+    case "thread": return <ResourceTypeIcon type="agent_session" />;
+    case "ref": return <ResourceTypeIcon type="custom" />;
     case "model":
       return <Cpu aria-hidden="true" className="size-4 shrink-0 text-muted" />;
     case "effort":

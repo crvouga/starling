@@ -1,6 +1,7 @@
 import type { ExecutionPort } from "../compute/port.ts";
 import { DEFAULT_WORKERS_AI_MODEL, WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
 import type { ExecutionTarget, MachineAccess } from "../domain/compute.ts";
+import { parseMessageMentions } from "../domain/mentions.ts";
 import type { QuotaDecision } from "../domain/cost.ts";
 import {
   MAX_OUTBOX_ATTEMPTS,
@@ -30,8 +31,10 @@ const DIRECT_OPS = new Set<ThreadToUserOp["kind"]>([
   "renew_lease",
   "commit_checkpoint",
   "reserve_run",
+  "model_manage",
   "send_to_thread",
   "create_child_thread",
+  "create_swarm",
 ]);
 
 const STREAM_BATCH_MS = 50;
@@ -84,8 +87,15 @@ export interface ThreadRuntimePorts {
 
 interface RunNext {
   readonly runId: string;
-  readonly effort: ReasoningEffort;
+  readonly effort?: ReasoningEffort;
   readonly model?: string;
+}
+
+// Keep explicit message overrides separate from cached defaults. The User DO resolves the
+// current selection atomically with the reservation, including for already-open threads.
+function nextRun(runId: string, text: string, effort?: ReasoningEffort): RunNext {
+  const directives = parseMessageMentions(text);
+  return { runId, model: directives.model, effort: directives.effort ?? effort };
 }
 
 /**
@@ -212,7 +222,7 @@ export class ThreadRuntime {
             attachments: input.attachments,
           });
           if (!out.deduplicated && out.plan?.action === "started_run") {
-            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort, model: out.plan.model });
+            this.#startRunner(nextRun(out.plan.runId, input.text, input.effort));
           }
           await this.#flushOutbox();
           if (out.enqueuedOps.some((op) => op.kind === "set_title")) this.#titleInBackground(`auto:${params.mutationId}`);
@@ -256,7 +266,7 @@ export class ThreadRuntime {
         case "deliver_message": {
           const out = this.#store.deliverMessage(command);
           if (!out.deduplicated && out.plan?.action === "started_run") {
-            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort, model: out.plan.model });
+            this.#startRunner(nextRun(out.plan.runId, command.text, command.effort));
           }
           if (out.enqueuedOps.some((op) => op.kind === "set_title")) this.#titleInBackground(`auto:${command.opId}`);
           break;
@@ -482,7 +492,7 @@ export class ThreadRuntime {
         });
       }
     }
-    if (next) this.#startRunner({ runId: next.runId, effort: next.effort });
+    if (next) this.#startRunner(nextRun(next.runId, next.text, next.effort));
   }
 
   #startRunner(first: RunNext): void {
@@ -521,7 +531,8 @@ export class ThreadRuntime {
     const meta = this.#store.getMeta()!;
     const abort = new AbortController();
     this.#abort = abort;
-    const model = run.model || meta.model || this.#p.config.defaultModel || DEFAULT_WORKERS_AI_MODEL;
+    let effort = run.effort ?? meta.effort;
+    let model = run.model || meta.model || this.#p.config.defaultModel || DEFAULT_WORKERS_AI_MODEL;
     const maxSteps = this.#p.config.maxAgentSteps ?? WORKERS_AI_RUN_LIMITS.maxStepsPerRun;
     const maxTokens = this.#p.config.maxRunTokens ?? WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun;
     const runStartedAtMs = this.#clock.now();
@@ -534,10 +545,18 @@ export class ThreadRuntime {
         opId: `reserve:${run.runId}`,
         threadId: meta.threadId,
         runId: run.runId,
-        model,
+        model: run.model,
         maxTokens,
       });
       if (res.status === "denied") denied = { code: res.code, message: res.message };
+      if (res.status === "ok" && typeof res.value?.model === "string") {
+        model = res.value.model;
+        const level = res.value.effort;
+        if (level === "low" || level === "medium" || level === "high" || level === "xhigh") {
+          effort = run.effort ?? level;
+          this.#store.cacheUserMeta({ title: meta.title, model, effort: level });
+        }
+      }
     } catch {
       denied = { code: "CONTROL_PLANE_UNAVAILABLE", message: "Could not reserve spend with the control plane. Try again shortly." };
     }
@@ -591,7 +610,7 @@ export class ThreadRuntime {
         ai: this.#p.ai,
         model,
         threadId: meta.threadId,
-        effort: run.effort,
+        effort,
         history: this.#store.history(),
         toolRegistry: registry,
         toolContext: { actorUserId: meta.ownerUserId, threadId: meta.threadId, threadOwnerUserId: meta.ownerUserId },
@@ -761,7 +780,7 @@ export class ThreadRuntime {
 
   #finishNow(runId: string, outcome: { status: "completed" | "failed"; errorCode?: string; errorMessage?: string }): RunNext | null {
     const out = this.#store.finishRun({ runId, ...outcome });
-    return out.next ? { runId: out.next.runId, effort: out.next.effort } : null;
+    return out.next ? nextRun(out.next.runId, out.next.text, out.next.effort) : null;
   }
 
   async #finish(runId: string, outcome: { status: "failed"; errorCode: string; errorMessage: string }): Promise<RunNext | null> {

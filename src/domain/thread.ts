@@ -98,6 +98,8 @@ export interface ThreadUsageMetrics {
 export interface ThreadSummary {
   readonly id: string;
   readonly parentThreadId?: string | null;
+  readonly swarmId?: string | null;
+  readonly swarmName?: string | null;
   readonly title: string;
   readonly section: ThreadSection;
   readonly reasonCode: ThreadLifecycleDecision["reasonCode"];
@@ -117,6 +119,8 @@ export interface ThreadSummary {
 export interface ThreadSnapshot {
   readonly id: string;
   readonly parentThreadId?: string | null;
+  readonly swarmId?: string | null;
+  readonly swarmName?: string | null;
   readonly userId: string;
   readonly title: string;
   readonly createdAtMs: number;
