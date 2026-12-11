@@ -43,10 +43,11 @@ test.describe("Files in the chat input (desktop)", () => {
 
   test("the paperclip picks files too, and a failed upload says why", async ({ page }, testInfo) => {
     await signInAs(page, `e2e-upload-pick-${testInfo.project.name}`);
-    await page.getByLabel("Attach files").setInputFiles({ name: "empty.txt", mimeType: "text/plain", buffer: Buffer.alloc(0) });
+    const picker = page.locator('input[type="file"]');
+    await picker.setInputFiles({ name: "empty.txt", mimeType: "text/plain", buffer: Buffer.alloc(0) });
     await expect(page.getByRole("alert").filter({ hasText: "empty.txt" })).toContainText(/empty/i);
 
-    await page.getByLabel("Attach files").setInputFiles({ name: "ok.csv", mimeType: "text/csv", buffer: Buffer.from("a,b\n1,2\n") });
+    await picker.setInputFiles({ name: "ok.csv", mimeType: "text/csv", buffer: Buffer.from("a,b\n1,2\n") });
     await expect(page.getByLabel("Message composer")).toHaveValue(/@upload:upl_[a-f0-9]{24}\/ok\.csv/, { timeout: 15_000 });
   });
 });
