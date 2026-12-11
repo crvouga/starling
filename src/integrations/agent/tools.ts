@@ -66,7 +66,7 @@ export const AGENT_TOOL_DEFINITIONS = {
   process_start: {
     name: "process_start",
     category: "execution",
-    description: "Start a supervised background process inside a sandbox.",
+    description: "Start a supervised background process inside a sandbox. Declaring a port attaches a preview resource that opens with a fresh signed URL. Use letters, digits, dots, underscores, or hyphens in the process name.",
     inputSchema: z.object({
       sandboxId: z.string().min(1).optional(),
       name: z.string().min(1).max(64),

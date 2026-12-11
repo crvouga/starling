@@ -2419,7 +2419,7 @@ export class UserStore {
   // ===========================================================================
 
   /** Current assignment for a logical sandbox (preview routing); null when not executing. */
-  resolveSandboxTarget(sandboxId: string): {
+  resolveSandboxTarget(sandboxId: string, generation?: number): {
     generation: number;
     backend: ComputeBackend;
     environmentId: string;
@@ -2440,7 +2440,10 @@ export class UserStore {
         sandboxId,
       )
       .toArray()[0];
-    if (!l || l.status !== "active" || l.expires_at_ms <= nowMs) return null;
+    if (!l) return null;
+    // Cleanup may address an expired/released generation, but never a newer holder.
+    // Preview routing (no generation argument) still requires a live, unexpired lease.
+    if (generation !== undefined ? l.generation !== generation : l.status !== "active" || l.expires_at_ms <= nowMs) return null;
     this.recordUsage({ workerRequests: 1, doRequests: 1 }, { emitSync: false });
     return {
       generation: l.generation,

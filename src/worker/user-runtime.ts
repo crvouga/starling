@@ -34,7 +34,7 @@ export interface UserRuntimePorts {
   readonly cloudflareApi: () => CloudflareApi | null;
   readonly config: {
     readonly appOrigin: string;
-    readonly imageRefs: { readonly cloudflared: string; readonly opensandbox: string; readonly runtime: string };
+    readonly imageRefs: { readonly cloudflared: string; readonly opensandbox: string; readonly execd: string; readonly runtime: string };
     readonly accessClientId?: string;
     readonly accessClientSecret?: string;
   };
@@ -191,6 +191,7 @@ export class UserRuntime {
         imageRefs: {
           cloudflared: this.#p.config.imageRefs.cloudflared,
           opensandbox: this.#p.config.imageRefs.opensandbox,
+          execd: this.#p.config.imageRefs.execd,
           runtime: this.#p.config.imageRefs.runtime,
         },
       },
@@ -238,9 +239,9 @@ export class UserRuntime {
     return { ok: true, infraCleanup };
   }
 
-  /** Current compute assignment for a logical sandbox (preview routing). Null when nothing is executing. */
-  resolveSandboxTarget(sandboxId: string) {
-    return this.#store.resolveSandboxTarget(sandboxId);
+  /** Current live assignment for previews, or an exact generation for cleanup without allocation. */
+  resolveSandboxTarget(sandboxId: string, generation?: number) {
+    return this.#store.resolveSandboxTarget(sandboxId, generation);
   }
 
   sandboxIdForThread(threadId: string): string | null {

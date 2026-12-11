@@ -54,7 +54,7 @@ async function send(page: Page, text: string) {
 }
 
 test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 390×844)", () => {
-  test("starts empty (no seeded data), lays out Threads | Thread | Resources, and keeps infrastructure out of the primary UI", async ({
+  test("starts empty (no seeded data), lays out Threads | Workspace | Resources, and keeps infrastructure out of the primary UI", async ({
     page,
     isMobile,
   }) => {
@@ -106,9 +106,9 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
         expect(box.y).toBeGreaterThan(threadsBox2.y + threadsBox2.height - 80);
       }
 
-      // Resources: only a tab strip, whose first tab is the list. No sections.
-      await expect(resourcesAside.getByRole("tab")).toHaveCount(1);
-      await expect(resourcesAside.getByRole("tab", { name: /^Resources/ })).toHaveAttribute("aria-selected", "true");
+      // The sidebar is a compact link list; resource tabs belong to the central workspace.
+      await expect(resourcesAside.getByRole("tab")).toHaveCount(0);
+      await expect(resourcesAside.getByRole("heading", { name: /^Resources/ })).toBeVisible();
       await expect(resourcesAside.getByText(/^(Attention|Working|Snoozed|Settled)$/)).toHaveCount(0);
     } else {
       // Both panes start closed on mobile and open as drawers from their own edge.

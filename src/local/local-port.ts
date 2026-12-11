@@ -130,7 +130,10 @@ export class LocalDirRawPort implements RawExecutionPort {
     if (simulated) return simulated;
     return new Promise((resolve, reject) => {
       // Canonical sandbox paths passed as whole arguments (`mkdir -p /workspace/x`) live in this environment's directories.
-      const [cmd, ...args] = argv.map((a) => this.#map(a));
+      const supervisorCommand = argv[0] === "node" && argv[1] === SUPERVISOR_PATH;
+      const [cmd, ...args] = argv.map((a) => supervisorCommand && a.startsWith("--cwd=")
+        ? `--cwd=${this.#map(a.slice("--cwd=".length))}`
+        : this.#map(a));
       const child = spawn(cmd!, args, {
         cwd: options.cwd ? this.#map(options.cwd) : this.workspaceDir,
         env: { ...process.env, ...options.env },

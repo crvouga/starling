@@ -1,5 +1,8 @@
 import { ComputeUnavailableError, type EnvironmentSpec, type ExecOptions, type ExecResult, type RawExecutionPort } from "./port.ts";
 
+/** Internal routing metadata, overwritten by the caller and removed before reaching the app. */
+export const PREVIEW_PORT_HEADER = "x-starling-preview-port";
+
 /** The RPC surface of the container-host Durable Object (`ComputeHost`). */
 export interface ComputeHostStub {
   start(spec: EnvironmentSpec): Promise<void>;
@@ -8,10 +11,10 @@ export interface ComputeHostStub {
   exec(argv: readonly string[], options?: ExecOptions): Promise<ExecResult>;
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, content: Uint8Array): Promise<void>;
-  fetchPort(port: number, request: Request): Promise<Response>;
+  fetch(request: Request): Promise<Response>;
 }
 
-/** Managed Cloudflare Sandbox backend: every primitive is one RPC to the container-host object. */
+/** Managed Cloudflare Sandbox backend: execution uses RPC; previews use the HTTP transport. */
 export class CloudflareRawPort implements RawExecutionPort {
   readonly backend = "cloudflare" as const;
 
@@ -46,7 +49,10 @@ export class CloudflareRawPort implements RawExecutionPort {
   }
 
   fetchPort(port: number, request: Request): Promise<Response> {
-    return this.#rpc(() => this.#stub.fetchPort(port, request));
+    // A 101 Response contains a WebSocket, which cannot cross a Durable Object RPC boundary.
+    const headers = new Headers(request.headers);
+    headers.set(PREVIEW_PORT_HEADER, String(port));
+    return this.#rpc(() => this.#stub.fetch(new Request(request, { headers })));
   }
 
   /** Error subclasses lose their identity across Durable Object RPC; the name survives. */

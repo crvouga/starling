@@ -1,3 +1,4 @@
+import { readWorkspaceText } from "../compute/workspace-file.ts";
 import { connectCompute } from "../compute/connect.ts";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import {
@@ -153,6 +154,16 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     createAutomatedThread: async (userId, params) =>
       user(userId).createAutomatedThread({ ...params, origin: "automation" }),
 
+    async readThreadFile(userId, threadId, path) {
+      const sandboxId = await user(userId).sandboxIdForThread(threadId);
+      if (!sandboxId) return null;
+      const assignment = await user(userId).resolveSandboxTarget(sandboxId);
+      if (!assignment) return null;
+      const port = connectCompute(
+        env,
+        { backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+      return readWorkspaceText(port, path);
+    },
     getThreadResource: async (userId, threadId, resourceId) => user(userId).getThreadResource(threadId, resourceId),
 
     async handleGitHubWebhook(params) {
@@ -228,9 +239,9 @@ export default {
     const url = new URL(request.url);
     const cp = buildCloudflareControlPlane(env);
 
-    // Isolated preview origin: <logical-sandbox-id>-<port>.<preview-domain>
+    // Keep resource identity and preview namespace in one DNS label for Universal SSL.
     const previewDomain = env.PREVIEW_DOMAIN || "preview.starling.codes";
-    if (url.hostname.toLowerCase().endsWith(`.${previewDomain.toLowerCase()}`)) {
+    if (url.hostname.toLowerCase().endsWith(`-${previewDomain.toLowerCase()}`)) {
       const target = parsePreviewHost(url.hostname, previewDomain);
       if (!target) return new Response("Invalid preview host", { status: 400 });
       return handlePreviewRequest(cp, request, target);

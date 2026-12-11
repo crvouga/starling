@@ -64,6 +64,7 @@ export interface ThreadMenuOptions {
   readonly onWake: () => void;
   readonly onRegenerateTitle: () => void;
   readonly onNewThread?: () => void;
+  readonly onCopyLink?: () => void;
 }
 
 /** Context-menu entries for a thread, used by Threads rows and the Thread timeline background. */
@@ -126,6 +127,7 @@ export function buildThreadMenu(options: ThreadMenuOptions): MenuEntry[] {
     hotkey: "r",
     onSelect: options.onRegenerateTitle,
   });
+  if (options.onCopyLink) entries.push({ id: "copy-link", label: "Copy thread link", icon: <Copy className="size-3.5" />, onSelect: options.onCopyLink });
   entries.push({
     id: "copy-title",
     label: "Copy title",

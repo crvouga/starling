@@ -190,11 +190,11 @@ export const ACTIONS = [
     shortcuts: ["mod+shift+a", "a"],
   },
 
-  // ---- The Resources pane's tabs, with a browser's keys ----
+  // ---- Workspace resource tabs, with a browser's keys ----
   {
     id: "viewer.newTab",
     title: "All resources (new tab)",
-    description: "Go to the first tab of the Resources pane: the list of every resource",
+    description: "Open the searchable resource index in a workspace tab",
     group: "Resources",
     shortcuts: ["mod+t", "alt+t"],
   },
@@ -215,7 +215,7 @@ export const ACTIONS = [
   {
     id: "viewer.nextTab",
     title: "Next tab",
-    description: "Move to the tab on the right in the Resources pane",
+    description: "Move to the tab on the right in the workspace",
     group: "Resources",
     shortcuts: ["mod+shift+]", "mod+alt+arrowright", "ctrl+tab"],
     hiddenFromPalette: true,
@@ -223,7 +223,7 @@ export const ACTIONS = [
   {
     id: "viewer.prevTab",
     title: "Previous tab",
-    description: "Move to the tab on the left in the Resources pane",
+    description: "Move to the tab on the left in the workspace",
     group: "Resources",
     shortcuts: ["mod+shift+[", "mod+alt+arrowleft", "ctrl+shift+tab"],
     hiddenFromPalette: true,

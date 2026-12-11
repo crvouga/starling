@@ -4,7 +4,7 @@ Everything except the one-time external bootstrap below is automated by GitHub A
 
 | Workflow | Trigger | Does |
 | --- | --- | --- |
-| [`pr.yml`](../.github/workflows/pr.yml) | pull request | Parallel `typecheck`, `test` (arch check + vitest), `build`. No secrets. |
+| [`pr.yml`](../.github/workflows/pr.yml) | pull request | Parallel `typecheck`, `test` (arch check + vitest), `build`, and desktop/mobile Playwright checks. |
 | [`main.yml`](../.github/workflows/main.yml) | push to `main`, manual | verify -> multi-arch runtime image to GHCR (cosign keyless-signed, by digest) -> provision -> sync secrets -> `wrangler deploy` -> `/healthz` smoke test -> automatic rollback on smoke failure. |
 | [`rollback.yml`](../.github/workflows/rollback.yml) | manual | `wrangler rollback` (previous deployment, or a given version id) + smoke test. |
 | [`nightly.yml`](../.github/workflows/nightly.yml) | cron, manual | High-iteration property/simulation tests, Playwright e2e, benchmarks (artifact), and an optional real-Cloudflare tunnel/DNS lifecycle check (skipped when credentials are absent). |
@@ -19,8 +19,8 @@ Target budgets: PR checks 1-2 minutes, `main` (verify + image + deploy) 5-10 min
 
 - Workers Paid plan with Workers AI, Durable Objects (SQLite), R2, and Containers enabled.
 - The zone `starling.codes` on Cloudflare.
-- **Advanced Certificate Manager (or equivalent) for the second-level wildcards** `*.preview.starling.codes`, `*.preview-staging.starling.codes`, `*.machines.starling.codes`, `*.machines-staging.starling.codes`. Universal SSL only covers `starling.codes` and `*.starling.codes`.
-- Proxied DNS for the preview wildcards (orange-clouded placeholder `AAAA 100::`). Machine hostnames get their own proxied CNAME per machine at enrollment; no wildcard record is needed for them.
+- **Universal SSL** covering `starling.codes` and `*.starling.codes`. Previews and machines use one subdomain label (`sbx-…-3000-preview.starling.codes`, `mach-…-machines.starling.codes`), so no paid certificate add-on is required.
+- Proxied DNS for `*.starling.codes` (orange-clouded placeholder `AAAA 100::`). Existing proxied wildcard records are preserved; an existing DNS-only wildcard requires review before proxying. Worker routes match only the preview suffixes. Machine hostnames get their own proxied CNAME per machine at enrollment, which takes precedence over the wildcard.
 - An API token. Scope names change over time: use the names shown in the dashboard (My Profile -> API Tokens) at the time. Required capabilities:
   - Account: Workers Scripts (Edit), Workers R2 Storage (Edit), Containers (Edit), Cloudflare Tunnel (Edit), Access: Apps and Policies (Edit), Access: Service Tokens (Edit), Account Settings (Read)
   - Zone `starling.codes`: Workers Routes (Edit), DNS (Edit)
@@ -53,9 +53,10 @@ Create GitHub Environments `production` and `staging` (secrets/vars below may be
 | `VITE_CLERK_PUBLISHABLE_KEY` | var | Public Clerk key (`pk_live_...` / `pk_test_...`); baked into the SPA and passed as `CLERK_PUBLISHABLE_KEY`. |
 | `MACHINES_CF_ZONE_ID` | var, optional | Zone id of `starling.codes` (DNS for machine hostnames). When unset, `main.yml` looks it up with `CLOUDFLARE_API_TOKEN`. |
 | `OPENSANDBOX_IMAGE_REF` | var | `docker.io/opensandbox/server@sha256:<digest>`. **Must be digest-pinned**; the deploy fails otherwise. |
+| `OPENSANDBOX_EXECD_IMAGE_REF` | var | `docker.io/opensandbox/execd@sha256:<digest>`. Required by OpenSandbox; digest-pinned and pre-pulled before the server starts. |
 | `CLOUDFLARED_IMAGE_REF` | var | `docker.io/cloudflare/cloudflared@sha256:<digest>`. Same rule. |
 
-Choose the two digests deliberately (inspect the release, then `docker buildx imagetools inspect <image>:<tag>`). Updating them is a repository-variable change plus a deploy; machines already enrolled keep the digests in their generated file.
+Choose the three upstream digests deliberately (inspect the release, then `docker buildx imagetools inspect <image>:<tag>`). Updating them is a repository-variable change plus a deploy; machines already enrolled keep the digests in their generated file.
 
 The runtime image (`RUNTIME_IMAGE_REF`) is produced by `main.yml` and injected with `--var`; never set it by hand.
 
@@ -76,20 +77,24 @@ Until delegation propagates, the Worker is reachable at its `workers.dev` URL. `
 | | Production | Staging |
 | --- | --- | --- |
 | Worker | `starling` | `starling-staging` |
-| Routes | `starling.codes/*`, `*.preview.starling.codes/*` | `staging.starling.codes/*`, `*.preview-staging.starling.codes/*` |
+| Routes | `starling.codes/*`, `*-preview.starling.codes/*` | `staging.starling.codes/*`, `*-preview-staging.starling.codes/*` |
 | Durable Objects | `USERS`=`User`, `THREADS`=`Thread`, `COMPUTE`=`ComputeHost` (container-backed) | same, isolated namespaces |
 | Migrations | `v1` (`UserDO`, `SandboxDO`), `v2` (+`ThreadDO`, `ComputeHost`; deletes `SandboxDO`), `v3` (renames `UserDO` -> `User`, `ThreadDO` -> `Thread`; data preserved) | same |
 | R2 (`STORAGE`) | `starling-storage` | `starling-storage-staging` |
 | `MACHINES_DOMAIN` | `machines.starling.codes` | `machines-staging.starling.codes` |
 | Cron | `0 3 * * *` (R2 retention sweep) | same |
 
-`scripts/provision-cloudflare.ts` (run by CI as `npm run provision`; needs `TARGET_ENV` + the Cloudflare token) is idempotent and ensures: the R2 bucket; an Access **service token** `starling-worker-<env>`; an Access **application** on `*.<MACHINES_DOMAIN>` with a single Service Auth policy that includes only that token. Cloudflare returns a service token's secret exactly once, so it is written to `.wrangler/provision-secrets.json` (mode 0600, gitignored, masked in logs) and pushed as `MACHINES_ACCESS_CLIENT_ID` / `MACHINES_ACCESS_CLIENT_SECRET`. On later runs the token already exists and nothing is overwritten. To rotate: run with `ROTATE_ACCESS_TOKEN=1` and deploy.
+`scripts/provision-cloudflare.ts` (run by CI as `npm run provision`; needs `TARGET_ENV` + the Cloudflare token) is idempotent and ensures: the R2 bucket; an Access **service token** `starling-worker-<env>`; an Access **application** on `*-<MACHINES_DOMAIN>` with a single Service Auth policy that includes only that token. Cloudflare returns a service token's secret exactly once, so it is written to `.wrangler/provision-secrets.json` (mode 0600, gitignored, masked in logs) and pushed as `MACHINES_ACCESS_CLIENT_ID` / `MACHINES_ACCESS_CLIENT_SECRET`. On later runs the token already exists and nothing is overwritten. To rotate: run with `ROTATE_ACCESS_TOKEN=1` and deploy.
+
+`PREVIEW_DOMAIN` and `MACHINES_DOMAIN` are hostname suffixes, appended to the resource identity with a **hyphen**, not a dot. The asset binding runs the Worker first for every path, so preview roots, assets, and WebSocket requests are authorized and proxied before the IDE's static assets can respond. Production and staging use distinct suffixes and Access applications.
+
+For existing deployments, provision the new suffix-specific Access application before deploying. Legacy `*.machines…` Access applications are retained to protect previously enrolled endpoints; reconnect an existing machine to obtain its new single-level hostname. Reopening a preview resource issues a fresh URL with the new hostname. Old bookmarked preview URLs cannot redirect through a failed TLS handshake and must be replaced.
 
 ### Worker runtime configuration
 
 Secrets: `CLERK_SECRET_KEY`, `CLERK_JWT_KEY`, `GITHUB_WEBHOOK_SECRET`, `PREVIEW_SIGNING_SECRET`, `MACHINES_CF_API_TOKEN`, `MACHINES_ACCESS_CLIENT_ID`, `MACHINES_ACCESS_CLIENT_SECRET`.
 
-Vars: `APP_ORIGIN`, `PREVIEW_DOMAIN`, `MACHINES_DOMAIN`, `MACHINES_CF_ACCOUNT_ID`, `MACHINES_CF_ZONE_ID`, `RUNTIME_IMAGE_REF`, `OPENSANDBOX_IMAGE_REF`, `CLOUDFLARED_IMAGE_REF`, `CLERK_APPLICATION_ID`, `CLERK_PUBLISHABLE_KEY`, `WORKERS_AI_MODEL`, `GITHUB_API_URL`, `DEFAULT_*`, `MAX_AGENT_STEPS`, `MAX_RUN_TOKENS`. The three image refs are empty in `wrangler.jsonc` and overridden by CI; an empty or unpinned ref makes machine enrollment fail closed.
+Vars: `APP_ORIGIN`, `PREVIEW_DOMAIN`, `MACHINES_DOMAIN`, `MACHINES_CF_ACCOUNT_ID`, `MACHINES_CF_ZONE_ID`, `RUNTIME_IMAGE_REF`, `OPENSANDBOX_IMAGE_REF`, `OPENSANDBOX_EXECD_IMAGE_REF`, `CLOUDFLARED_IMAGE_REF`, `CLERK_APPLICATION_ID`, `CLERK_PUBLISHABLE_KEY`, `WORKERS_AI_MODEL`, `GITHUB_API_URL`, `DEFAULT_*`, `MAX_AGENT_STEPS`, `MAX_RUN_TOKENS`. The four image refs are empty in `wrangler.jsonc` and overridden by CI; an empty or unpinned ref makes machine enrollment fail closed.
 
 Local dev login stays disabled unless `ALLOW_LOCAL_DEV_LOGIN` is set (never in deployed environments).
 
@@ -103,7 +108,7 @@ User-facing description: [`MACHINES.md`](./MACHINES.md). Control-plane behavior 
 
 1. Settings -> Compute -> Connect Machine creates a pending machine and a credential `ste_<base64url(userId)>.<32 random bytes>`; only the SHA-256 of the secret is stored. Valid 15 minutes, single use.
 2. The user runs `curl -fsSL https://<origin>/enroll/<token> | docker compose -f - up -d`.
-3. `/enroll/:token` (unauthenticated; invalid, expired and used tokens all return an identical 404) redeems the token inside the owning `User` Durable Object, then creates a Cloudflare Tunnel (remotely managed), ingress `<machine>.<MACHINES_DOMAIN>` -> `http://opensandbox:8080` (plus the mandatory 404 catch-all), a proxied CNAME to `<tunnel-id>.cfargotunnel.com`, and a random per-machine OpenSandbox API key. It stores endpoint, tunnel id and key in the `User` Durable Object private tables and returns the Compose file once (`Cache-Control: no-store`, never logged).
+3. `/enroll/:token` (unauthenticated; invalid, expired and used tokens all return an identical 404) redeems the token inside the owning `User` Durable Object, then creates a Cloudflare Tunnel (remotely managed), ingress `<machine>-<MACHINES_DOMAIN>` -> `http://opensandbox:8080` (plus the mandatory 404 catch-all), a proxied CNAME to `<tunnel-id>.cfargotunnel.com`, and a random per-machine OpenSandbox API key. It stores endpoint, tunnel id and key in the `User` Durable Object private tables and returns the Compose file once (`Cache-Control: no-store`, never logged).
 4. If provisioning fails, created tunnel/DNS are deleted, the pending machine is revoked, and the user generates a new command.
 5. The machine's `cloudflared` connects outbound; the control plane probes `GET /v1/sandboxes?pageSize=1` with the API key and the Access service-token headers, then marks the machine online.
 6. Revocation: disconnect connectors, delete the tunnel, delete the DNS record (404s tolerated), and delete the machine's secrets and fence its leases in the `User` Durable Object.
@@ -125,6 +130,7 @@ npx wrangler deploy --env staging \
   --var CLERK_PUBLISHABLE_KEY:pk_test_... \
   --var RUNTIME_IMAGE_REF:ghcr.io/<owner>/<repo>/runtime@sha256:<digest> \
   --var OPENSANDBOX_IMAGE_REF:docker.io/opensandbox/server@sha256:<digest> \
+  --var OPENSANDBOX_EXECD_IMAGE_REF:docker.io/opensandbox/execd@sha256:<digest> \
   --var CLOUDFLARED_IMAGE_REF:docker.io/cloudflare/cloudflared@sha256:<digest> \
   --var MACHINES_CF_ACCOUNT_ID:$CLOUDFLARE_ACCOUNT_ID --var MACHINES_CF_ZONE_ID:<zone-id>
 ```
@@ -150,6 +156,8 @@ test "$(status "${BASE_URL}/")" = "200"
 - **Manual**: dispatch `rollback.yml` with the environment, an optional version id (`npx wrangler deployments list`), and a reason. Or locally: `npx wrangler rollback [<VERSION_ID>] [--env staging] --yes`.
 - **What rollback does not undo**: Durable Object migrations and SQLite data. The `v2` migration deleted `SandboxDO`; a version that still expects it cannot be rolled back to. Keep `User` / `Thread` schema changes additive, bump `SYNC_SCHEMA_VERSION` for breaking replica layout changes, and note that R2 checkpoints are immutable per id (the User DO keeps the latest 3 per sandbox). Rollback of container image changes is UNVERIFIED; the runtime image digest is a Worker var, so it follows the Worker version.
 
+Durable Object code updates are deferred by default for up to five minutes, so a successful deployment can temporarily serve old runtime behavior in existing threads. For validation against idle staging objects, apply the tested version with `npx wrangler versions deploy <version>@100% --env staging --yes --durable-objects-code-update-mode immediate`. This resets active objects, so finish their runs first. Keep the default deferral for normal deployments. [Cloudflare code-update behavior](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/).
+
 ---
 
 ## 7. Limitations (read before enabling own-machine compute)
@@ -158,10 +166,10 @@ test "$(status "${BASE_URL}/")" = "200"
 2. **Single-tenant machines.** OpenSandbox per-tenant keys are Kubernetes-only; here one server has one API key. A machine runs workloads for its owning user only and the scheduler never places another user's workload on it.
 3. **OpenSandbox umbrella images are not cosign-signed** (verified for 1.1.x to 1.2.0; 1.3.0 unconfirmed). The control is the digest pin you choose in `OPENSANDBOX_IMAGE_REF`. The runtime image *is* cosign keyless-signed (GitHub OIDC) in `main.yml`, but nothing on the machine verifies the signature at pull time.
 4. **OpenSandbox server proxy route deprecation.** Reaching sandbox ports through the server's proxy route is deprecated upstream; the previews/ports path depends on it. Track upstream.
-5. **Access + WebSocket is UNVERIFIED.** Service-token auth in front of WebSocket upgrades has not been verified; the code keeps WebSocket use optional.
+5. **Preview transport validation.** Public signed HTTPS previews and browser WebSockets pass on both managed compute and Worker → Access → Tunnel → OpenSandbox, including after moving a checkpoint between backends. The single-level hostnames use the existing Universal certificate. Missing/incorrect Access credentials return 403; a missing OpenSandbox API key returns 401. Managed preview traffic uses the ComputeHost HTTP handler because WebSocket upgrade responses cannot cross RPC.
 6. **Per-tunnel API token scoping is UNVERIFIED**, so the Worker's Cloudflare token can manage all tunnels in the account.
-7. **Generated config keys are partly UNVERIFIED.** `[docker] publish_host`, `[runtime]`, `[server]` keys and the state volume path in the generated file follow the upstream example as best known; validate against the pinned OpenSandbox release. In particular, how the server (on the internal compose network) reaches sandbox ports published on host loopback is unconfirmed. Access application/policy field names (`decision: non_identity`, `service_token.token_id`) are also UNVERIFIED against the live API.
-8. **Docker Compose >= 2.23.1** is assumed for inline `configs.content` (version threshold UNVERIFIED); Compose reads the file from stdin with `-f -`.
-9. **Second-level wildcard TLS** (`*.machines.starling.codes`) needs Advanced Certificate Manager.
+7. **Pinned-image compatibility.** The generated configuration was exercised against the server/execd digests recorded in [WORKSPACE_AUDIT.md](WORKSPACE_AUDIT.md#live-service-validation). The lifecycle server joins a per-machine sandbox network and proxies to sandbox IPs; host-published ports stay on loopback. Re-run `node scripts/validate-opensandbox.ts` after changing either image. Access service-token/application/policy creation and repeat provisioning were also validated live; service-token rotation remains unverified live.
+8. **Docker Compose >= 2.23.1** is required for inline `configs.content`; live validation used Compose 2.40.3. Compose reads the file from stdin with `-f -`.
+9. **Hostname depth.** Keep the configured hostname suffix one label above the zone (for example, `machines.starling.codes`). Adding another dot would require deeper certificate coverage. Resource labels are validated against DNS length limits before provisioning.
 10. **Enrollment is single fetch.** If the `curl` response is lost after redemption, generate a new command.
 11. **Container sizing.** With `scheduling_policy: durable_object`, wrangler rejects `instance_type` and `max_instances`; `ComputeHost` concurrency is bounded by Starling's own per-user limits instead.

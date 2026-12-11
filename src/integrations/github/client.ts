@@ -809,6 +809,22 @@ export class GitHubClient {
     });
   }
 
+  /** Direct lookup: an issue number must work regardless of its age or the repository's size. */
+  async getIssue(owner: string, repo: string, issueNumber: number): Promise<GitHubIssueSummary> {
+    if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error(`Invalid issue number: ${issueNumber}`);
+    return this.#run(async () => {
+      const { data: item } = await this.#octokit.issues.get({ owner, repo, issue_number: issueNumber });
+      if (item.pull_request) throw new Error(`#${issueNumber} is a pull request; inspect it as a pull request.`);
+      return {
+        number: item.number, title: item.title, body: item.body ?? null,
+        state: item.state === "closed" ? "closed" : "open",
+        stateReason: (item.state_reason as GitHubIssueSummary["stateReason"]) ?? null,
+        htmlUrl: item.html_url, authorLogin: item.user?.login ?? "unknown",
+        labels: item.labels.map((label) => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
+      };
+    });
+  }
+
   async createIssue(params: {
     owner: string;
     repo: string;

@@ -1,3 +1,5 @@
+import { isDnsHostname, resourceHostname } from "../../domain/hostnames.ts";
+
 /**
  * Minimal Cloudflare REST client for machine provisioning (Tunnel, DNS) and the one-time
  * bootstrap script (Access, R2). `fetch` is injectable. Credentials are only ever sent in the
@@ -8,7 +10,7 @@ export interface CloudflareApiConfig {
   readonly accountId: string;
   readonly apiToken: string;
   readonly zoneId: string;
-  /** Base domain under which per-machine hostnames live, e.g. `machines.starling.codes`. */
+  /** Hostname suffix appended with a hyphen, e.g. `machines.starling.codes`. */
   readonly machinesDomain: string;
   readonly fetch?: typeof fetch;
   /** Defaults to https://api.cloudflare.com/client/v4 (overridden in tests). */
@@ -58,16 +60,16 @@ export interface AccessAppResult {
   readonly created: boolean;
 }
 
-/** DNS-safe, per-machine hostname: `<machineId>.<machinesDomain>`. Underscores become hyphens. */
+/** DNS-safe, single-level hostname: `<machineId>-<machinesDomain>`. Underscores become hyphens. */
 export function machineHostname(machineId: string, machinesDomain: string): string {
   const label = machineId.toLowerCase().replace(/_/g, "-");
   if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
     throw new Error("Machine id cannot be used as a DNS label.");
   }
-  if (!/^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(machinesDomain)) {
+  if (!isDnsHostname(machinesDomain)) {
     throw new Error("Invalid machines domain.");
   }
-  return `${label}.${machinesDomain}`;
+  return resourceHostname(label, machinesDomain);
 }
 
 export class CloudflareApi {
@@ -209,7 +211,7 @@ export class CloudflareApi {
   /**
    * Idempotent. An existing token's secret cannot be read back, so `clientSecret` is null unless
    * the token was created now (or `rotate` is set, which issues a new secret).
-   * Endpoint shapes: UNVERIFIED against live API; kept tolerant of missing optional fields.
+   * Creation and lookup are validated against the live API; rotation remains unverified live.
    */
   async ensureAccessServiceToken(name: string, options: { rotate?: boolean } = {}): Promise<AccessServiceTokenResult> {
     const existing = await this.#call<Array<{ id: string; name: string; client_id: string }> | null>(
@@ -239,12 +241,12 @@ export class CloudflareApi {
   }
 
   /**
-   * Access application on `*.<machinesDomain>` with a single Service Auth policy
+   * Access application on `*-<machinesDomain>` with a single Service Auth policy
    * (decision `non_identity`) that includes only the given service token. Idempotent: an existing
-   * app/policy is reconciled in place. Field names: UNVERIFIED against live API.
+   * app/policy is reconciled in place. Creation and reconciliation are validated against the live API.
    */
   async ensureMachinesAccessApp(params: { name: string; serviceTokenId: string }): Promise<AccessAppResult> {
-    const domain = `*.${this.#cfg.machinesDomain}`;
+    const domain = `*-${this.#cfg.machinesDomain}`;
     const apps = await this.#call<Array<{ id: string; domain?: string }> | null>(
       "listAccessApps",
       "GET",

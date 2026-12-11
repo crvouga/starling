@@ -73,6 +73,44 @@ describe("zero unnecessary allocation", () => {
     expect(world.user(ALICE).getUsageReport().counters.sandboxActiveSeconds).toBe(billedBefore);
     expect(world.allocations).toHaveLength(1);
   });
+
+  it("sleeps a clean workspace after a thread restart without acquiring new compute", async () => {
+    world = new World();
+    const { threadId } = await world.startThread(ALICE, exec("echo saved > keep.txt"));
+    await world.settle();
+    const session = world.threadStore(ALICE, threadId).getSandboxSession()!;
+    expect(session.dirty).toBe(false);
+    const original = [...world.environments.values()][0]!;
+    await world.restartThread(ALICE, threadId);
+    const acquisitions = world.opLog.filter(o => o.kind === "acquire_lease").length;
+    expect(await world.thread(ALICE, threadId).sleepSandbox({ userId: ALICE, threadId })).toEqual({ released: true });
+    await world.settle();
+    expect(original.gone).toBe(true);
+    expect(world.userStore(ALICE).getLeaseState(session.sandboxId)?.status).toBe("released");
+    expect(world.user(ALICE).getUsageReport().activeCloudSandboxes).toBe(0);
+    expect(world.allocations).toHaveLength(1);
+    expect(world.opLog.filter(o => o.kind === "acquire_lease")).toHaveLength(acquisitions);
+  });
+
+  it("cleanup resolves an expired generation without exposing it to previews or targeting its replacement", async () => {
+    world = new World();
+    const { threadId } = await world.startThread(ALICE, exec("echo saved > keep.txt"));
+    await world.settle();
+    const session = world.threadStore(ALICE, threadId).getSandboxSession()!;
+    const store = world.userStore(ALICE);
+    world.clock.set?.(session.leaseExpiresAtMs + 1);
+    expect(store.resolveSandboxTarget(session.sandboxId)).toBeNull();
+    expect(store.resolveSandboxTarget(session.sandboxId, session.generation)?.generation).toBe(session.generation);
+    await world.restartThread(ALICE, threadId);
+    expect(await world.thread(ALICE, threadId).sleepSandbox({ userId: ALICE, threadId })).toEqual({ released: true });
+    await world.settle();
+    expect([...world.environments.values()][0]!.gone).toBe(true);
+    expect(world.allocations).toHaveLength(1);
+    await world.send(ALICE, threadId, exec("cat keep.txt"));
+    await world.settle();
+    expect(store.resolveSandboxTarget(session.sandboxId, session.generation)).toBeNull();
+    expect(store.getLeaseState(session.sandboxId)?.status).toBe("active");
+  });
 });
 
 describe("portable checkpoints", () => {

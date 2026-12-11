@@ -30,6 +30,7 @@ import { Swap } from "../ui/motion.tsx";
 
 interface ThreadPaneProps {
   readonly thread: ThreadSnapshot | null;
+  readonly emptyState?: "loading" | "unavailable";
   /** The title is being regenerated: it shows as pending until the new one arrives. */
   readonly retitling: boolean;
   readonly onRegenerateTitle: () => void;
@@ -72,6 +73,7 @@ function normalizeSection(section: string): ThreadSection {
 
 export function ThreadPane(props: ThreadPaneProps) {
   const { thread } = props;
+  const heading = thread?.title ?? (props.emptyState === "loading" ? "Loading thread…" : props.emptyState === "unavailable" ? "Thread unavailable" : "New thread");
   const toggleThreadsShortcut = useActionShortcut("view.toggleThreads");
   const toggleResourcesShortcut = useActionShortcut("view.toggleResources");
   // Opening a thread loads ONLY this conversation (cached rows show instantly) and keeps it live
@@ -89,6 +91,8 @@ export function ThreadPane(props: ThreadPaneProps) {
   const activeRun = thread?.runs.find(
     (r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval",
   );
+  const latestRun = thread?.runs.at(-1);
+  const canContinue = !activeRun && (latestRun?.status === "failed" || latestRun?.status === "cancelled");
   const unresolved = thread?.lifecycle.unresolvedObligations ?? [];
   const threadSection = thread ? normalizeSection(thread.lifecycle.section) : "attention";
 
@@ -144,7 +148,7 @@ export function ThreadPane(props: ThreadPaneProps) {
               props.retitling ? "animate-pulse text-muted" : "text-foreground"
             }`}
           >
-            <Swap value={thread ? thread.title : "New thread"}>{thread ? thread.title : "New thread"}</Swap>
+            <Swap value={heading}>{heading}</Swap>
           </h1>
           {thread && (
             <button
@@ -266,13 +270,14 @@ export function ThreadPane(props: ThreadPaneProps) {
         <ChatConversation.Content className="min-h-full max-w-3xl gap-5">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
-              {loadingConversation ? (
+              {loadingConversation || props.emptyState === "loading" ? (
                 <ChatLoader.Skeleton label="Loading conversation" className="w-full" />
               ) : (
                 <EmptyState className="items-center text-center">
                   <h2 className="text-2xl font-medium tracking-tight text-foreground md:text-xl">
-                    What are we working on?
+                    {props.emptyState === "unavailable" ? "This thread is not available to this account." : "What are we working on?"}
                   </h2>
+                  {props.emptyState === "unavailable" && <p className="mt-2 text-sm text-muted">Open a thread from the sidebar, or start a new one.</p>}
                 </EmptyState>
               )}
             </div>
@@ -331,6 +336,13 @@ export function ThreadPane(props: ThreadPaneProps) {
       </ChatConversation>
 
       <div className="shrink-0 bg-background px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6">
+        {conversation.error && <p role="alert" className="mb-2 text-sm text-danger">The conversation could not sync. <button className="underline" onClick={() => window.location.reload()}>Reconnect</button></p>}
+        {canContinue && (
+          <div className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-default/40 px-3 py-2 text-sm">
+            <span className="text-muted">{latestRun?.status === "cancelled" ? "Work was stopped." : "The last run couldn't finish."}</span>
+            <Button size="sm" variant="secondary" isDisabled={props.sending} onPress={() => props.onSendText("Continue the unfinished work from this thread. First inspect the current workspace and the last run's error. Preserve completed work and verify existing external changes before attempting them again.")}>Continue work</Button>
+          </div>
+        )}
         <ChatComposer
           draft={props.draft}
           onDraftChange={props.onDraftChange}

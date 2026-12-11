@@ -1025,7 +1025,7 @@ export class SyncCoordinator {
     this.#onTables(res.touchedTables);
     this.#noteRev(snapshot.source, res.rev);
     const threadId = threadIdOfSource(snapshot.source);
-    if (threadId) this.#patchThread(threadId, { cached: true });
+    if (threadId) this.#patchThread(threadId, { cached: true, synced: true, error: null });
   }
 
   async #applyPatchNow(patch: SyncPatch): Promise<void> {
@@ -1072,6 +1072,13 @@ export class SyncCoordinator {
         link.attempt = 0;
         this.#setConnected(source, true);
         void this.#serial(source, async () => {
+          const threadId = threadIdOfSource(source);
+          const state = threadId ? this.#status.threads[threadId] : undefined;
+          // An offline first open may have neither a revision nor an initialized replica. A
+          // socket pull from 0 cannot initialize an empty thread, and does not clear sync errors.
+          if ((await this.#port.getRev(source)) === null || (state && (!state.synced || state.error))) {
+            if (!(await this.#syncNow(source))) return;
+          }
           const rev = await this.#port.getRev(source);
           if (link.socket === socket) socket.send(JSON.stringify({ type: "pull", sinceRev: rev ?? 0 }));
         }).catch(() => {});
@@ -1284,6 +1291,9 @@ export class SyncCoordinator {
   resume(): void {
     if (this.#stopped || !this.#started) return;
     for (const link of this.#links.values()) {
+      const threadId = threadIdOfSource(link.source);
+      const state = threadId ? this.#status.threads[threadId] : undefined;
+      if (link.socket && state && (!state.synced || state.error)) void this.syncSource(link.source);
       if (!link.socket && link.timer) {
         clearTimeout(link.timer);
         link.timer = null;

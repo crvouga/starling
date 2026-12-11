@@ -132,7 +132,7 @@ function ResourcePage(props: {
   const run = (action: ResourceQuickAction) => {
     void opener.runAction(resource, props.threadId, action).then((notice) => {
       if (notice) props.onNotice(notice);
-    });
+    }).catch(() => props.onNotice("Could not complete this action. Please try again."));
   };
   const { branch, baseBranch } = resource.metadata;
   const facts = [

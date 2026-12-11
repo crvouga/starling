@@ -36,13 +36,13 @@ function writeStoredTabs(threadId: string, tabs: ViewerTabs): void {
 }
 
 export interface ViewerTabsStore {
-  /** The Resources pane tabs of a thread (just the index for no thread). */
+  /** The resource view tabs of a thread (just the index for no thread). */
   readonly tabsFor: (threadId: string | null) => ViewerTabs;
   /** Applies one of the pure transitions in `domain/viewer-tabs.ts` to a thread's tabs. */
   readonly update: (threadId: string, transition: (tabs: ViewerTabs) => ViewerTabs) => void;
 }
 
-/** Each thread keeps its own Resources pane tabs, like each browser window keeps its own. */
+/** Each thread keeps its own resource view tabs, like each browser window keeps its own. */
 export function useViewerTabs(): ViewerTabsStore {
   const [byThread, setByThread] = useState<Readonly<Record<string, ViewerTabs>>>({});
   // Threads read from storage but not changed yet.
@@ -103,7 +103,9 @@ type Resolved = Pick<ViewerPageLoad, "src" | "status" | "message">;
  * load as they are, and other sites are shown only when they allow being framed (GitHub never does).
  */
 async function resolvePage(resource: ResourceAssociation, threadId: string, href: string): Promise<Resolved> {
-  const absolute = new URL(href, window.location.href).toString();
+  let absolute: string;
+  try { absolute = new URL(href, window.location.href).toString(); }
+  catch { return { src: null, status: "blocked", message: "This resource has an invalid address." }; }
   if (isSignedPreview(resource)) {
     try {
       const { url } = await api.createThreadPreview(threadId, resource.metadata.port!);

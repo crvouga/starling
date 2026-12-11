@@ -19,6 +19,7 @@ const ORIGIN = "https://starling.test";
 const IMAGES = {
   cloudflared: `cloudflare/cloudflared@sha256:${"a".repeat(64)}`,
   opensandbox: `opensandbox/server@sha256:${"b".repeat(64)}`,
+  execd: `opensandbox/execd@sha256:${"d".repeat(64)}`,
   runtime: `ghcr.io/starling/runtime@sha256:${"c".repeat(64)}`,
 };
 
@@ -32,7 +33,7 @@ function recordingApi(options: { failAt?: string } = {}) {
     if (options.failAt === name) throw new Error(`injected failure at ${name}`);
   };
   const api = {
-    hostnameFor: (id: string) => `${id.replaceAll("_", "-")}.machines.test`,
+    hostnameFor: (id: string) => `${id.replaceAll("_", "-")}-machines.test`,
     createTunnel: async () => {
       step("createTunnel");
       const id = `tun_${++n}`;
@@ -209,7 +210,7 @@ describe("machine enrollment (Settings → Compute → Connect Machine)", () => 
     expect(await h.runtime.verifyMachine(machineId)).toEqual({ ok: true });
     expect(machineRow(h, machineId)!.status).toBe("online");
     const probe = seen.find((s) => s.url.includes("/v1/sandboxes"))!;
-    expect(probe.url).toMatch(/^https:\/\/mach-[a-z0-9-]+\.machines\.test\//);
+    expect(probe.url).toMatch(/^https:\/\/mach-[a-z0-9-]+-machines\.test\//);
     expect(probe.headers["open-sandbox-api-key"]).toBeTruthy();
     expect(probe.headers["cf-access-client-id"]).toBe("access-id");
     const grant = acquire(h, "thr_1");

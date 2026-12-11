@@ -61,7 +61,7 @@ export function buildResourceMenu(params: {
   const run = (action: ResourceQuickAction) => () => {
     void opener.runAction(resource, threadId, action).then((notice) => {
       if (notice) params.onNotice?.(notice);
-    });
+    }).catch(() => params.onNotice?.("Could not complete this action. Please try again."));
   };
   const entry = (action: ResourceQuickAction): MenuEntry => {
     const Icon = quickActionIcon(action.id);

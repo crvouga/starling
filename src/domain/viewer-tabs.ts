@@ -1,5 +1,5 @@
 /**
- * The Resources pane is a tab strip, like a browser's. Its first tab is permanent: the index, the list
+ * Resource views form a tab strip in the workspace. Its first resource tab is permanent: the index, the list
  * of everything the thread involves. Every other tab shows one resource, has its own back / forward
  * history, and can be closed and reopened.
  *

@@ -1,3 +1,4 @@
+import { readWorkspaceText } from "../compute/workspace-file.ts";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
 import { isAuthorizedIssueAutomation, parseGitHubWebhookEvent } from "../integrations/github/webhooks.ts";
@@ -169,6 +170,14 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
       return user(userId).createAutomatedThread({ ...params, origin: "automation" });
     },
 
+    async readThreadFile(userId, threadId, path) {
+      const sandboxId = user(userId).sandboxIdForThread(threadId);
+      if (!sandboxId) return null;
+      const assignment = user(userId).resolveSandboxTarget(sandboxId);
+      if (!assignment) return null;
+      const port = world.connect({ backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+      return readWorkspaceText(port, path);
+    },
     async getThreadResource(userId, threadId, resourceId) {
       return user(userId).getThreadResource(threadId, resourceId);
     },

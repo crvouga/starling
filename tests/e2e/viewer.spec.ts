@@ -27,257 +27,140 @@ async function threadWithResources(page: Page, login: string) {
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible({ timeout: 20_000 });
 }
 
-/** The Resources pane: a tab strip whose first tab is the list of the thread's resources. */
-function paneOf(page: Page) {
-  const pane = page.locator('aside[aria-label="Resources"]');
+function views(page: Page) {
+  const sidebar = page.getByRole("complementary", { name: "Resources" });
+  const workspace = page.getByRole("region", { name: "Workspace", exact: true });
   return {
-    pane,
-    tabs: pane.getByRole("tablist", { name: "Resource tabs" }).getByRole("tab"),
-    indexTab: pane.getByRole("tab", { name: /^Resources/ }),
-    link: (name: RegExp) => pane.getByRole("link", { name }).first(),
-    /** The tab in front: a resource's name, or `INDEX` for the list. */
-    showing: (title: string | RegExp) => expect(pane.getByRole("tab", { selected: true })).toHaveAccessibleName(title),
+    sidebar, workspace,
+    tabs: workspace.getByRole("tablist", { name: "Workspace tabs" }).getByRole("tab"),
+    link: (name: RegExp) => sidebar.getByRole("link", { name }).first(),
+    showing: (name: string | RegExp) => expect(workspace.getByRole("tab", { selected: true })).toHaveAccessibleName(name),
+    thread: () => workspace.getByRole("tab", { name: "Thread", exact: true }).click(),
   };
 }
 
-const INDEX = /^Resources/;
-const WORKSPACE = /Workspace/;
-const PULL = /octo\/app#7/;
+test("resource links open full workspace tabs while the sidebar stays simple", async ({ page, context, isMobile }, testInfo) => {
+  await threadWithResources(page, `browser-${Date.now()}`);
+  const { sidebar, workspace, tabs, link, showing, thread } = views(page);
+  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  await expect(sidebar.getByRole("tab")).toHaveCount(0);
+  const width = (await sidebar.boundingBox())!.width;
+  await link(/Workspace/).click();
+  await showing("Workspace");
+  await expect(tabs).toHaveCount(3); // Thread, resource index, Workspace
+  await expect(page.getByRole("main", { name: "Thread" })).toBeHidden();
+  const frame = page.frameLocator('iframe[title="Workspace"]');
+  await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
+  await expect(page.locator('iframe[title="Workspace"]')).toHaveAttribute("sandbox", /allow-same-origin/);
+  if (isMobile) await expect(sidebar).toBeHidden();
+  else expect((await sidebar.boundingBox())!.width).toBeCloseTo(width, 0);
+  await expect(page).toHaveURL(/resource=/);
+  const resourceUrl = page.url();
+  await page.screenshot({ path: testInfo.outputPath("workspace-view.png") });
+  if (isMobile) {
+    await page.getByRole("button", { name: "Toggle resources pane" }).click();
+    await expect(sidebar).toBeVisible();
+    await sidebar.getByRole("button", { name: "Close resources pane" }).click();
+  }
+  await page.reload();
+  await showing("Workspace");
+  await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
+  await thread();
+  await expect(page.getByLabel("Message composer")).toBeVisible();
+  await expect(page).not.toHaveURL(/resource=/);
+  await page.goBack();
+  await expect(page).toHaveURL(resourceUrl);
+  await showing("Workspace");
+  await page.goForward();
+  await showing("Thread");
 
-test.describe("Resources pane (desktop)", () => {
-  test.beforeEach(({}, testInfo) => {
-    test.skip(testInfo.project.name !== "desktop-chromium", "the mobile pane has its own test below");
-  });
-
-  test("the pane is only tabs: the list first, then a tab per resource, driven like a browser", async ({ page, context }, testInfo) => {
-    await threadWithResources(page, `e2e-viewer-tabs-${testInfo.project.name}`);
-    const main = page.locator('main[aria-label="Thread"]');
-    const { pane, tabs, indexTab, link, showing } = paneOf(page);
-
-    // Nothing but a tab strip: the list of resources is its first tab. No sections, no second pane.
-    await showing(INDEX);
-    await expect(tabs).toHaveCount(1);
-    await expect(pane.getByRole("list", { name: "Associated resources" }).getByRole("link")).toHaveCount(2);
-    await expect(pane.getByText(/^(Attention|Settled)$/)).toHaveCount(0);
-    await expect(page.locator('[data-zone="viewer"]')).toHaveCount(0);
-    const listWidth = (await pane.boundingBox())!.width;
-
-    // Click: the resource opens in a tab of its own, and the pane takes the room a page needs.
-    await link(WORKSPACE).click();
-    await showing("Workspace");
-    await expect(tabs).toHaveCount(2);
-    const frame = page.frameLocator('iframe[title="Workspace"]');
-    await expect(frame.getByText("Resource ID:")).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator('iframe[title="Workspace"]')).toHaveAttribute("sandbox", /allow-same-origin/);
-    await expect.poll(async () => (await pane.boundingBox())!.width).toBeGreaterThan(listWidth + 100);
-    await expect(main).toBeVisible();
-
-    // ⌥T (⌘T where the browser allows it): back to the list, keyboard on it; the pane is a sidebar again.
-    await page.keyboard.press("Alt+t");
-    await showing(INDEX);
-    await expect(pane.locator("[data-kb-item]:focus")).toHaveCount(1);
-    await expect.poll(async () => Math.abs((await pane.boundingBox())!.width - listWidth)).toBeLessThan(2);
-
-    // ⌘/Ctrl-click: a background tab. Nothing leaves the app, and the list stays in front.
-    await link(PULL).click({ modifiers: ["ControlOrMeta"] });
-    await expect(tabs).toHaveCount(3);
-    await showing(INDEX);
-    expect(context.pages()).toHaveLength(1);
-
-    // Next / previous tab, and ⌘1…⌘9 (⌘1 is the list).
-    await page.keyboard.press("ControlOrMeta+Shift+BracketRight");
-    await showing("Workspace");
-    await page.keyboard.press("ControlOrMeta+Shift+BracketRight");
-    await showing(PR);
-    await expect(pane.getByRole("heading", { name: PR })).toBeVisible();
-    await page.keyboard.press("ControlOrMeta+Shift+BracketLeft");
-    await showing("Workspace");
-    await page.keyboard.press("ControlOrMeta+9");
-    await showing(PR);
-    await page.keyboard.press("ControlOrMeta+1");
-    await showing(INDEX);
-
-    // A resource that a tab already shows is never opened twice.
-    await link(WORKSPACE).click();
-    await showing("Workspace");
-    await expect(tabs).toHaveCount(3);
-
-    // Close tab (the browser's own ⌘W never reaches a page in a browser tab, so ⌥W does the same),
-    // then reopen the closed tab. The list is the one tab that never closes.
-    await page.keyboard.press("Alt+w");
-    await expect(tabs).toHaveCount(2);
-    await showing(PR);
-    await page.keyboard.press("ControlOrMeta+w");
-    await expect(tabs).toHaveCount(1);
-    await showing(INDEX);
+  await workspace.getByRole("tab", { name: "Resources", exact: true }).click();
+  const index = workspace.getByRole("region", { name: "All resources" });
+  await index.getByRole("searchbox", { name: "Find a resource" }).fill("octo/app");
+  await expect(index.getByRole("link")).toHaveCount(1);
+  await index.getByRole("link", { name: /octo\/app#7/ }).click({ modifiers: ["ControlOrMeta"] });
+  await showing("Resources");
+  await expect(tabs).toHaveCount(4);
+  expect(context.pages()).toHaveLength(1);
+  await workspace.getByRole("tab", { name: PR, exact: true }).click();
+  await showing(PR);
+  await expect(workspace.getByRole("heading", { name: PR })).toBeVisible();
+  await workspace.getByRole("button", { name: `Close ${PR}`, exact: true }).click();
+  await expect(tabs).toHaveCount(3);
+  if (!isMobile) {
     await page.keyboard.press("Alt+Shift+t");
-    await expect(tabs).toHaveCount(2);
     await showing(PR);
-    await pane.getByRole("button", { name: `Close ${PR}` }).click();
-    await expect(tabs).toHaveCount(1);
-    await showing(INDEX);
-
-    // A tab has a history: a resource clicked in the conversation loads in the tab in front, and
-    // Back and Forward move through it.
-    await link(WORKSPACE).click();
-    await showing("Workspace");
-    await send(page, "Have a look at @repo:octo/app please");
-    const chip = main.getByRole("link", { name: /^octo\/app Linked/ }).first();
-    await expect(chip).toBeVisible({ timeout: 20_000 });
-    await chip.click();
-    await showing("octo/app");
-    await expect(tabs).toHaveCount(2);
-    await page.keyboard.press("ControlOrMeta+BracketLeft");
-    await showing("Workspace");
-    await expect(frame.getByText("Resource ID:")).toBeVisible();
-    await page.keyboard.press("ControlOrMeta+BracketRight");
-    await showing("octo/app");
-    // The rest of a browser's toolbar is one menu on the tab.
-    await pane.getByRole("button", { name: "Tab actions for octo/app" }).click();
-    const tabMenu = page.getByRole("menu");
-    for (const name of [/^Back/, /^Forward/, /^Reload/, /^New PR/, /^View on GitHub/, /^Close tab/, /^Reopen closed tab/]) {
-      await expect(tabMenu.getByRole("menuitem", { name }).first()).toBeVisible();
-    }
-    await tabMenu.getByRole("menuitem", { name: /^Back/ }).click();
-    await showing("Workspace");
-
-    // Resizable: drag or arrow keys; double-click returns to an even split.
-    const handle = page.getByRole("separator", { name: "Resize resources sidebar" });
-    const before = (await pane.boundingBox())!.width;
-    const box = (await handle.boundingBox())!;
-    await page.mouse.move(box.x + box.width / 2, box.y + 200);
-    await page.mouse.down();
-    await page.mouse.move(box.x - 120, box.y + 200, { steps: 6 });
-    await page.mouse.up();
-    // Grows until the conversation reaches its minimum width (360px).
-    await expect.poll(async () => (await pane.boundingBox())!.width).toBeGreaterThan(before + 40);
-    expect((await main.boundingBox())!.width).toBeGreaterThanOrEqual(356);
-    await handle.focus();
-    await page.keyboard.press("ArrowRight");
-    await expect.poll(async () => (await handle.getAttribute("aria-valuenow")) !== null).toBe(true);
-    await handle.dblclick();
-    await expect.poll(async () => Math.abs((await pane.boundingBox())!.width - before)).toBeLessThan(4);
-
-    // Closing the pane keeps its tabs.
-    await pane.getByRole("button", { name: "Close resources pane" }).click();
-    await expect(pane).toHaveCount(0);
-    await main.locator("header").getByRole("button", { name: "Toggle resources pane" }).click();
-    await showing("Workspace");
-    await expect(tabs).toHaveCount(2);
-
-    // Tabs survive a reload, like a browser restoring its session.
-    await page.reload();
-    await showing("Workspace");
-    await expect(tabs).toHaveCount(2);
-    await page.keyboard.press("ControlOrMeta+BracketRight");
-    await showing("octo/app");
-
-    // Closing the last resource tab leaves the list.
-    await pane.getByRole("button", { name: "Close octo/app" }).click();
-    await showing(INDEX);
-    await expect(indexTab).toHaveAttribute("aria-selected", "true");
-    await expect(link(PULL)).toBeVisible();
-  });
-
-  test("resources carry quick actions: on their page, in their menu, from the keyboard and the palette", async ({ page }, testInfo) => {
-    await threadWithResources(page, `e2e-viewer-actions-${testInfo.project.name}`);
-    const main = page.locator('main[aria-label="Thread"]');
-    const composer = page.getByLabel("Message composer");
-    const { pane, indexTab, link, showing } = paneOf(page);
-    await page.evaluate(() => {
-      const opened: string[] = [];
-      (window as unknown as { opened: string[] }).opened = opened;
-      window.open = (url) => {
-        opened.push(String(url));
-        return null;
-      };
-    });
-    const opened = () => page.evaluate(() => (window as unknown as { opened: string[] }).opened);
-
-    // GitHub cannot be framed, so the tab shows the pull request itself with what you can do to it.
-    await link(PULL).click();
-    await showing(PR);
-    const quick = pane.getByRole("group", { name: "Quick actions" });
-    for (const name of ["Merge", "Resolve", "Babysit", "Stack PR…", "View on GitHub"]) {
-      await expect(quick.getByRole("button", { name, exact: true })).toBeVisible();
-    }
-
-    // View: the real page, in a real browser tab.
-    await quick.getByRole("button", { name: "View on GitHub", exact: true }).click();
-    expect(await opened()).toEqual(["https://github.com/octo/app/pull/7"]);
-
-    // Babysit: an instruction sent into the thread, where the work happens.
-    await quick.getByRole("button", { name: "Babysit", exact: true }).click();
-    await expect(pane.getByRole("status")).toHaveText("Sent to the thread");
-    await expect(main.getByText(/until it is merged/).first()).toBeVisible();
-    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible({ timeout: 20_000 });
-
-    // Stack PR…: the instruction ends where your own words belong, so it lands in the composer.
-    await quick.getByRole("button", { name: "Stack PR…", exact: true }).click();
-    await expect(composer).toBeFocused();
-    await expect(composer).toHaveValue(/^Stack a new pull request on top of @pr:octo\/app#7 /);
-    await composer.fill("");
-
-    // The same list is the resource's context menu in the list, with a hotkey per action.
-    await indexTab.click();
-    await link(PULL).click({ button: "right" });
-    const menu = page.getByRole("menu");
-    for (const name of [/^Open/, /^Merge/, /^Resolve/, /^Babysit/, /^Stack PR…/, /^View on GitHub/, /^Copy link/, /^Remove from thread/]) {
-      await expect(menu.getByRole("menuitem", { name }).first()).toBeVisible();
-    }
-    await page.keyboard.press("v");
-    await expect(menu).toHaveCount(0);
-    expect(await opened()).toHaveLength(2);
-
-    // …and a Command Palette search away.
-    await page.keyboard.press("ControlOrMeta+k");
-    const paletteInput = page.getByRole("textbox", { name: "Command palette search" });
-    await paletteInput.fill("babysit");
-    const results = page.getByRole("listbox", { name: "Command palette results" });
-    await expect(results.getByRole("option", { name: /Babysit octo\/app#7/ })).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(paletteInput).toBeHidden();
-
-    // A repository has its own: New PR, New issue…, View.
-    await send(page, "Have a look at @repo:octo/app please");
-    const repo = link(/^octo\/app Linked/);
-    await expect(repo).toBeVisible({ timeout: 20_000 });
-    await repo.click();
-    await showing("octo/app");
-    for (const name of ["New PR", "New issue…", "View on GitHub"]) {
-      await expect(quick.getByRole("button", { name, exact: true })).toBeVisible();
-    }
-    await expect(quick.getByRole("button", { name: "Merge", exact: true })).toHaveCount(0);
-  });
+    await expect(tabs).toHaveCount(4);
+    await page.keyboard.press("Alt+w");
+    await expect(tabs).toHaveCount(3);
+  }
+  await thread();
+  await workspace.getByRole("button", { name: "Close Workspace", exact: true }).click();
+  await showing("Thread");
+  await expect(page.getByLabel("Message composer")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test.describe("Resources pane (mobile)", () => {
-  test.beforeEach(({}, testInfo) => {
-    test.skip(testInfo.project.name !== "mobile-iphone", "desktop is covered above");
+test("resource actions send work into the conversation and views have visible navigation", async ({ page, isMobile }) => {
+  await threadWithResources(page, `actions-${Date.now()}`);
+  const { sidebar, workspace, link, showing, thread } = views(page);
+  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  await link(/octo\/app#7/).click();
+  const quick = workspace.getByRole("group", { name: "Quick actions" });
+  for (const name of ["Merge", "Resolve", "Babysit", "Stack PR…", "View on GitHub"]) await expect(quick.getByRole("button", { name, exact: true })).toBeVisible();
+  // A sync acknowledgement can arrive while the user is pressing another tab.
+  let acknowledge!: () => void;
+  const acknowledgement = new Promise<void>((resolve) => { acknowledge = resolve; });
+  await page.route("**/api/sync/mutate", async (route) => {
+    if (route.request().postDataJSON()?.name === "sendMessage") await acknowledgement;
+    await route.continue();
   });
+  await quick.getByRole("button", { name: "Babysit", exact: true }).click();
+  await showing("Thread");
+  await expect(page.getByRole("main", { name: "Thread" }).getByText(/until it is merged/).first()).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "waiting to sync" })).toBeVisible();
+  const prTab = workspace.getByRole("tab", { name: PR, exact: true });
+  await prTab.hover();
+  const beforeAck = (await prTab.boundingBox())!;
+  await page.mouse.down();
+  acknowledge();
+  await expect(page.getByRole("status").filter({ hasText: "waiting to sync" })).toHaveCount(0);
+  expect((await prTab.boundingBox())!.y).toBeCloseTo(beforeAck.y, 0);
+  await page.mouse.up();
+  await showing(PR);
+  await quick.getByRole("button", { name: "Stack PR…", exact: true }).click();
+  await expect(page.getByLabel("Message composer")).toHaveValue(/^Stack a new pull request/);
+  await expect(page.getByLabel("Message composer")).toBeFocused();
+  await page.getByLabel("Message composer").fill("");
+  // Navigating a resource link in the current tab adds a real back/forward history.
+  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  await link(/Workspace/).click();
+  await showing("Workspace");
+  const toolbar = workspace.getByRole("toolbar", { name: "View navigation" });
+  await toolbar.getByRole("button", { name: "Back", exact: true }).click();
+  await showing(PR);
+  await toolbar.getByRole("button", { name: "Forward", exact: true }).click();
+  await showing("Workspace");
+  await expect(toolbar.getByRole("button", { name: "Reload view" })).toBeEnabled();
+  await expect(toolbar.getByRole("button", { name: "Open in browser tab" })).toBeVisible();
+  await thread();
+  if (!isMobile) {
+    await sidebar.getByRole("button", { name: "Actions for octo/app#7", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: /^Resolve/ })).toBeVisible();
+    await page.keyboard.press("Escape");
+  }
+});
 
-  test("the drawer holds the same tabs and hands the conversation back", async ({ page }, testInfo) => {
-    await threadWithResources(page, `e2e-viewer-${testInfo.project.name}`);
-    const toggle = page.locator('main[aria-label="Thread"] header').getByRole("button", { name: "Toggle resources pane" });
-    const { pane, tabs, indexTab, link, showing } = paneOf(page);
 
-    await toggle.click();
-    await showing(INDEX);
-    await link(PULL).click();
-    await showing(PR);
-    await expect(pane.getByRole("group", { name: "Quick actions" }).getByRole("button", { name: "Babysit", exact: true })).toBeVisible();
-
-    // The list is always the first tab.
-    await indexTab.click();
-    await link(WORKSPACE).click();
-    await showing("Workspace");
-    await expect(tabs).toHaveCount(3);
-    await expect(page.frameLocator('iframe[title="Workspace"]').getByText("Resource ID:")).toBeVisible({ timeout: 10_000 });
-
-    // No horizontal scrolling, and the conversation is one tap away.
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-    await pane.getByRole("button", { name: "Close resources pane" }).click();
-    await expect(pane).toBeHidden();
-    await expect(page.getByLabel("Message composer")).toBeVisible();
-  });
+test("an attached file opens its actual text as a safe workspace view", async ({ page, isMobile }) => {
+  await signInAs(page, `file-view-${Date.now()}`);
+  await send(page, "/exec printf '<h1>File body</h1>' > note.txt");
+  await expect(page.getByRole("log", { name: "Conversation" })).toContainText("Command finished");
+  await send(page, "@file:note.txt");
+  await expect(page.getByRole("log", { name: "Conversation" })).toContainText("Simulated reply:");
+  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  await page.getByRole("complementary", { name: "Resources" }).getByRole("link", { name: /note.txt/ }).click();
+  const frame = page.frameLocator('iframe[title="note.txt"]');
+  await expect(frame.getByText("<h1>File body</h1>", { exact: true })).toBeVisible();
+  await expect(frame.getByRole("heading", { name: "File body", exact: true })).toHaveCount(0);
 });

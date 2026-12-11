@@ -122,9 +122,10 @@ jobs:
       - name: Require digest-pinned machine images
         env:
           OPENSANDBOX_IMAGE_REF: ${{ vars.OPENSANDBOX_IMAGE_REF }}
+          OPENSANDBOX_EXECD_IMAGE_REF: ${{ vars.OPENSANDBOX_EXECD_IMAGE_REF }}
           CLOUDFLARED_IMAGE_REF: ${{ vars.CLOUDFLARED_IMAGE_REF }}
         run: |
-          for name in OPENSANDBOX_IMAGE_REF CLOUDFLARED_IMAGE_REF; do
+          for name in OPENSANDBOX_IMAGE_REF OPENSANDBOX_EXECD_IMAGE_REF CLOUDFLARED_IMAGE_REF; do
             value="${!name:-}"
             if ! printf '%s' "$value" | grep -Eq '@sha256:[0-9a-f]{64}$'; then
               echo "::error::repository variable $name must be a digest-pinned image reference (repo@sha256:<64 hex>)."
@@ -171,6 +172,7 @@ jobs:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
           RUNTIME_IMAGE_REF: ${{ needs.runtime-image.outputs.ref }}
           OPENSANDBOX_IMAGE_REF: ${{ vars.OPENSANDBOX_IMAGE_REF }}
+          OPENSANDBOX_EXECD_IMAGE_REF: ${{ vars.OPENSANDBOX_EXECD_IMAGE_REF }}
           CLOUDFLARED_IMAGE_REF: ${{ vars.CLOUDFLARED_IMAGE_REF }}
           MACHINES_CF_ZONE_ID: ${{ vars.MACHINES_CF_ZONE_ID }}
           MACHINES_CF_API_TOKEN_SET: ${{ secrets.MACHINES_CF_API_TOKEN != '' && '1' || '' }}
@@ -181,6 +183,7 @@ jobs:
           ARGS+=($WRANGLER_ENV_FLAG)
           ARGS+=(--var "RUNTIME_IMAGE_REF:${RUNTIME_IMAGE_REF}")
           ARGS+=(--var "OPENSANDBOX_IMAGE_REF:${OPENSANDBOX_IMAGE_REF}")
+          ARGS+=(--var "OPENSANDBOX_EXECD_IMAGE_REF:${OPENSANDBOX_EXECD_IMAGE_REF}")
           ARGS+=(--var "CLOUDFLARED_IMAGE_REF:${CLOUDFLARED_IMAGE_REF}")
           ARGS+=(--var "MACHINES_CF_ACCOUNT_ID:${CLOUDFLARE_ACCOUNT_ID}")
           if [ -z "${MACHINES_CF_ZONE_ID:-}" ]; then
