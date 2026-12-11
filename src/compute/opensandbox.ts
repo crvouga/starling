@@ -68,6 +68,7 @@ export class OpenSandboxRawPort implements RawExecutionPort {
   /** Idempotent: finds the environment's sandbox by metadata, creates it if absent, renews its expiry. */
   async create(spec: EnvironmentSpec): Promise<void> {
     const ttlSeconds = Math.max(MIN_TTL_SECONDS, Math.ceil(spec.ttlMs / 1000));
+    const previousId = this.#sandboxId;
     let record = await this.#lookup();
     if (record) {
       await this.#json("POST", `/v1/sandboxes/${record.id}/renew-expiration`, {
@@ -87,8 +88,10 @@ export class OpenSandboxRawPort implements RawExecutionPort {
       });
       record = { id: created.id, state: created.status?.state ?? "Pending" };
     }
+    if (previousId !== record.id) this.#execdHeaders.clear();
     this.#sandboxId = record.id;
     await this.#waitUntilRunning(record);
+    await this.#waitForExecd();
   }
 
   async destroy(): Promise<void> {
@@ -137,7 +140,8 @@ export class OpenSandboxRawPort implements RawExecutionPort {
     const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
     const upload = () => {
       const form = new FormData(); // execd reads the metadata part first, then the file part
-      form.append("metadata", JSON.stringify({ path }));
+      // execd reads metadata as a multipart *file*, not a regular text field.
+      form.append("metadata", new Blob([JSON.stringify({ path })], { type: "application/json" }), "metadata.json");
       form.append("file", new Blob([bytes as BlobPart], { type: "application/octet-stream" }), "file");
       return this.#execd("POST", "/files/upload", form);
     };
@@ -210,6 +214,26 @@ export class OpenSandboxRawPort implements RawExecutionPort {
     const record = await this.#lookup();
     if (!record) throw this.#gone();
     return record.id;
+  }
+
+  /** Docker reports Running before execd listens. Retry only the read-only readiness probe. */
+  async #waitForExecd(): Promise<void> {
+    const deadline = Date.now() + 60_000;
+    for (let attempt = 0; attempt < READY_ATTEMPTS && Date.now() < deadline; attempt++) {
+      try {
+        const response = await this.#execd("GET", "/ping", undefined, {}, 5_000);
+        if (response.ok) {
+          await response.body?.cancel();
+          return;
+        }
+        if (response.status === 404) throw this.#gone();
+        throw await this.#failure("GET /ping", response);
+      } catch (error) {
+        if (!(error instanceof ComputeUnavailableError) || !["MACHINE_UNREACHABLE", "TIMEOUT"].includes(error.code)) throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.#config.pollIntervalMs ?? 1000));
+    }
+    throw new ComputeUnavailableError("Timed out waiting for the sandbox execution daemon", "TIMEOUT");
   }
 
   // --- HTTP plumbing -------------------------------------------------------------------------

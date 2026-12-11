@@ -1,7 +1,7 @@
 import { Files } from "@cloudflare/sandbox";
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ComputeUnavailableError, type EnvironmentSpec, type ExecOptions, type ExecResult } from "../compute/port.ts";
-import type { ComputeHostStub } from "../compute/cloudflare.ts";
+import { PREVIEW_PORT_HEADER, type ComputeHostStub } from "../compute/cloudflare.ts";
 import { CappedOutput, DEFAULT_MAX_OUTPUT_BYTES, readBounded } from "../compute/output-cap.ts";
 import { CHECKPOINT_LIMITS, CHECKPOINT_WORKSPACE_DIR } from "../domain/checkpoint.ts";
 import { GITHUB_CREDENTIAL_HOSTS, githubAuthorizationHeader, needsGraphqlBody } from "../domain/github-egress.ts";
@@ -127,7 +127,16 @@ export class ComputeHost extends DurableObject implements ComputeHostStub {
     await this.#ensureEgress(container);
     const proc = await container.exec([...argv], {
       cwd: options.cwd ?? CHECKPOINT_WORKSPACE_DIR,
-      env: { ...this.#trustEnv, ...options.env },
+      // Container.exec does not inherit the Dockerfile's ENV. gh refuses to send even a
+      // read request without a token; this public placeholder lets it reach our egress
+      // broker, which replaces Authorization with the user's credential outside the sandbox.
+      env: {
+        GH_TOKEN: "starling-egress-placeholder",
+        GH_PROMPT_DISABLED: "1",
+        GIT_TERMINAL_PROMPT: "0",
+        ...this.#trustEnv,
+        ...options.env,
+      },
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -165,12 +174,15 @@ export class ComputeHost extends DurableObject implements ComputeHostStub {
   }
 
   /** HTTP and WebSocket upgrades pass straight through to the container's TCP port. */
-  async fetchPort(port: number, request: Request): Promise<Response> {
+  override async fetch(request: Request): Promise<Response> {
+    const port = Number(request.headers.get(PREVIEW_PORT_HEADER));
     if (!Number.isInteger(port) || port < 1 || port > 65535) return new Response("Invalid port", { status: 400 });
     if (!this.#container?.running) return new Response("Sandbox preview is sleeping", { status: 503 });
     const url = new URL(request.url);
     url.protocol = "http:";
-    return this.#container.getTcpPort(port).fetch(new Request(url, request));
+    const headers = new Headers(request.headers);
+    headers.delete(PREVIEW_PORT_HEADER);
+    return this.#container.getTcpPort(port).fetch(new Request(url, new Request(request, { headers })));
   }
 
   async #rememberEgressProps(props: OutboundProps): Promise<void> {

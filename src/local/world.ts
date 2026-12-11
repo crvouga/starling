@@ -167,7 +167,7 @@ export class World {
       cloudflareApi: () => this.#fakeCloudflare(),
       config: {
         appOrigin: this.#options.appOrigin ?? "https://starling.test",
-        imageRefs: { cloudflared: "x@sha256:" + "a".repeat(64), opensandbox: "y@sha256:" + "b".repeat(64), runtime: "z@sha256:" + "c".repeat(64) },
+        imageRefs: { cloudflared: "x@sha256:" + "a".repeat(64), opensandbox: "y@sha256:" + "b".repeat(64), execd: "e@sha256:" + "d".repeat(64), runtime: "z@sha256:" + "c".repeat(64) },
       },
       clock: this.clock,
     });
@@ -203,6 +203,7 @@ export class World {
           return this.#userNode(uid).runtime.applyThreadOp(op);
         },
         getThreadMeta: async (id) => this.#userNode(uid).runtime.getThreadMeta(id),
+        resolveSandboxTarget: async (id, generation) => this.#userNode(uid).runtime.resolveSandboxTarget(id, generation),
       }),
       connect: (target, access) => this.connect(target, access),
       ai: this.ai,
@@ -299,7 +300,7 @@ export class World {
   #fakeCloudflare(): CloudflareApi {
     let n = 0;
     return {
-      hostnameFor: (id: string) => `${id.replaceAll("_", "-")}.machines.test`,
+      hostnameFor: (id: string) => `${id.replaceAll("_", "-")}-machines.test`,
       createTunnel: async () => ({ id: `tun_${++n}`, token: "tunnel-token-".padEnd(40, "x") }),
       getTunnelToken: async () => "tunnel-token-".padEnd(40, "x"),
       putTunnelIngress: async () => undefined,
@@ -352,7 +353,7 @@ export class World {
     store.attachMachineAccess({
       machineId: params.machineId,
       tunnelId: `tun_${params.machineId}`,
-      endpoint: `https://${params.machineId}.machines.test`,
+      endpoint: `https://${params.machineId}-machines.test`,
       apiKey: `key_${params.machineId}`,
     });
     store.markMachineVerified({

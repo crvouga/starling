@@ -12,6 +12,8 @@ export interface MachineImageRefs {
   readonly cloudflared: string;
   /** `repo@sha256:<digest>` of the pinned `opensandbox/server` image (umbrella releases are unsigned: the digest is the control). */
   readonly opensandbox: string;
+  /** Pinned OpenSandbox execution daemon, injected into each sandbox by the server. */
+  readonly execd: string;
   /** `repo@sha256:<digest>` of the cosign-signed Starling runtime image used for sandboxes. */
   readonly runtime: string;
 }
@@ -48,7 +50,7 @@ export function isDigestPinnedRef(ref: unknown): ref is string {
 }
 
 export function assertImageRefs(refs: MachineImageRefs): void {
-  for (const key of ["cloudflared", "opensandbox", "runtime"] as const) {
+  for (const key of ["cloudflared", "opensandbox", "execd", "runtime"] as const) {
     if (!isDigestPinnedRef(refs[key])) {
       throw new MachineComposeError(
         `Refusing to generate machine config: ${key} image must be pinned as repo@sha256:<64 hex>.`,
@@ -81,7 +83,8 @@ export function generateMachineCompose(input: MachineComposeInput): string {
   if (!TUNNEL_TOKEN.test(input.tunnelToken)) throw new MachineComposeError("Invalid tunnel token format.");
   if (!API_KEY.test(input.apiKey)) throw new MachineComposeError("Invalid OpenSandbox API key format.");
   if (!HOSTNAME.test(input.endpointHostname)) throw new MachineComposeError("Invalid endpoint hostname.");
-  const { cloudflared, opensandbox, runtime } = input.imageRefs;
+  const { cloudflared, opensandbox, execd, runtime } = input.imageRefs;
+  const sandboxNetwork = `starling-${input.endpointHostname.split(".")[0]}-sandboxes`;
   const cf = limits.cloudflared;
   const os = limits.opensandbox;
 
@@ -115,6 +118,11 @@ services:
   # so it is omitted). Mitigate with rootless Docker and/or a gVisor/Kata runtime; see docs/MACHINES.md.
   opensandbox:
     image: ${q(opensandbox)}
+    depends_on:
+      execd-image:
+        condition: service_completed_successfully
+      runtime-image:
+        condition: service_completed_successfully
     environment:
       SANDBOX_CONFIG_PATH: "/etc/opensandbox/config.toml"
     configs:
@@ -129,7 +137,7 @@ services:
     mem_limit: ${q(os.memory)}
     pids_limit: ${os.pids}
     restart: unless-stopped
-    networks: [backend]
+    networks: [backend, sandboxes]
 
   # One-shot: makes \`docker compose up\` pull the digest-pinned, cosign-signed runtime image so
   # the first sandbox does not wait on a download. Exits immediately.
@@ -140,12 +148,32 @@ services:
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
+    cpus: 1
+    mem_limit: "64m"
+    pids_limit: 32
+    restart: "no"
+
+  # OpenSandbox requires this separate image to inject its execution daemon into each sandbox.
+  execd-image:
+    image: ${q(execd)}
+    entrypoint: ["/bin/true"]
+    network_mode: none
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1
+    mem_limit: "64m"
+    pids_limit: 32
     restart: "no"
 
 networks:
   edge: {}
   backend:
     internal: true
+  # The lifecycle server proxies directly to sibling sandbox IPs on this network.
+  # A per-machine name avoids collisions between multiple Compose projects on one host.
+  sandboxes:
+    name: ${q(sandboxNetwork)}
 
 volumes:
   opensandbox-state: {}
@@ -161,16 +189,20 @@ configs:
 
       [runtime]
       type = "docker"
+      execd_image = ${q(execd)}
 
       # Sandbox containers are siblings on the host Docker daemon. Defaults enforced here;
       # per-sandbox cpu/memory/disk come from Starling's environment spec on each create.
       [docker]
-      network_mode = "bridge"
+      network_mode = ${q(sandboxNetwork)}
       drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
       no_new_privileges = true
       pids_limit = 512
       # Published sandbox ports must stay on loopback; they are never exposed through the tunnel.
       publish_host = "127.0.0.1"
+
+      [proxy]
+      resolve_internal = true
 
       [ingress]
       mode = "direct"

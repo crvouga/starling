@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
 import { z } from "zod";
+import { isDnsHostname, resourceHostname } from "../domain/hostnames.ts";
 import { allowsFraming, isKnownUnframeableUrl, resolveResourceDestinationUrl } from "../domain/resources.ts";
 import {
   AuthorizationError,
@@ -346,9 +347,12 @@ export function createStarlingApp(cp: StarlingControlPlane) {
       { userId: auth.userId, sandboxId, port: parsed.data.port, expMs },
       cp.previewSigningSecret,
     );
-    const host = new URL(cp.previewOrigin).host;
+    const preview = new URL(cp.previewOrigin);
+    preview.hostname = resourceHostname(`${sandboxId}-${parsed.data.port}`, preview.hostname);
+    preview.pathname = "/";
+    preview.search = new URLSearchParams({ ticket }).toString();
     return c.json({
-      url: `${new URL(cp.previewOrigin).protocol}//${sandboxId}-${parsed.data.port}.${host}/?ticket=${ticket}`,
+      url: preview.toString(),
       expiresAtMs: expMs,
     });
   });
@@ -405,30 +409,39 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     const auth = await cp.authenticateRequest(c.req.raw);
     if (!auth.authenticated) return c.text("Sign in required to open this resource", 401);
     const threadId = c.req.param("threadId");
-    const resourceId = decodeURIComponent(c.req.param("resourceId"));
+    const resourceId = c.req.param("resourceId");
     try {
       const resource = await cp.getThreadResource(auth.userId, threadId, resourceId);
       if (!resource) return c.text("Resource not found", 404);
       const dest = resolveResourceDestinationUrl(resource, threadId, "");
       if (!dest.startsWith("/resources/")) return c.redirect(dest, 302);
-      const details = [
-        `Resource ID: ${resource.id}`,
-        `Type: ${resource.type}`,
-        `State: ${resource.state} (${resource.resolution})`,
-        `Role: ${resource.role}`,
-        `Synced: ${new Date(resource.lastSyncedAtMs).toISOString()}`,
-        "",
-        "Metadata:",
-        JSON.stringify(resource.metadata, null, 2),
-      ].join("\n");
+      let content = `State: ${resource.state}`;
+      if (resource.type === "artifact" && resource.metadata.artifactKey) {
+        try {
+          const file = await cp.readThreadFile(auth.userId, threadId, resource.metadata.artifactKey);
+          content = file ? file.content + (file.truncated ? "\n\n[Showing the first 256 KiB]" : "")
+            : "The workspace is asleep or has not started. Ask the agent to resume work, then reload this view.";
+        } catch (err) {
+          content = err instanceof Error ? err.message : "This file could not be read.";
+        }
+      } else if (resource.type === "sandbox") {
+        // Read durable command output; opening a view must never acquire compute.
+        const snapshot = await cp.getThreadSnapshot(auth.userId, threadId);
+        const commands = (snapshot.tables.timeline_items ?? [])
+          .filter((item) => ["exec_command", "process_start", "process_stop", "process_logs"].includes(String(item.title)))
+          .sort((a, b) => Number(a.seq) - Number(b.seq)).slice(-20);
+        content = "Recent commands\n\n" + (commands.length ? commands.map((item) =>
+          [item.summary || "Command", commandOutput(item.output)].filter(Boolean).join("\n"),
+        ).join("\n\n────────────────────\n\n") : "Command output will appear here when the agent uses this workspace.");
+      }
       return c.html(
         renderStandaloneResourceHtml({
           title: resource.displayName,
           subtitle: resource.subtitle,
-          content: details,
+          content,
         }),
         200,
-        { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'" },
+        { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'", "Cache-Control": "no-store" },
       );
     } catch (err) {
       return mapDomainError(c, err);
@@ -547,12 +560,12 @@ export function createStarlingApp(cp: StarlingControlPlane) {
 const PREVIEW_TICKET_TTL_MS = 60 * 60 * 1_000;
 const PREVIEW_COOKIE = "starling_preview";
 
-/** `sbx-abc123-3000.preview.example.com` → sandbox `sbx-abc123`, port 3000. Null for anything else. */
+/** `sbx-abc123-3000-preview.example.com` → sandbox `sbx-abc123`, port 3000. */
 export function parsePreviewHost(hostname: string, previewDomain: string): { sandboxId: string; port: number } | null {
   const host = hostname.toLowerCase();
-  const suffix = `.${previewDomain.toLowerCase()}`;
-  if (!host.endsWith(suffix)) return null;
-  const m = /^([a-z0-9][a-z0-9-]*)-(\d{4,5})$/.exec(host.slice(0, -suffix.length));
+  const suffix = `-${previewDomain.toLowerCase()}`;
+  if (!isDnsHostname(host) || !host.endsWith(suffix)) return null;
+  const m = /^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)-(\d{4,5})$/.exec(host.slice(0, -suffix.length));
   if (!m) return null;
   const port = Number(m[2]);
   return port >= 1024 && port <= 65_535 ? { sandboxId: m[1]!, port } : null;
@@ -845,6 +858,20 @@ function escapeHtml(raw: string): string {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+/** Tool output is already redacted at persistence; render terminal output as text, never HTML. */
+function commandOutput(output: unknown): string {
+  if (typeof output !== "string") return "";
+  try {
+    const value = JSON.parse(output);
+    if (value && typeof value === "object") {
+      const text = [value.stdout, value.stderr, value.logs].filter((part) => typeof part === "string").join("\n");
+      if (text) return text;
+      if (typeof value.exitCode === "number") return `Exit code: ${value.exitCode}`;
+    }
+  } catch {}
+  return output;
 }
 
 function renderStandaloneResourceHtml(params: {

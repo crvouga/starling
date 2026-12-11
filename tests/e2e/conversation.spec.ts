@@ -74,6 +74,9 @@ test.describe("Conversation flow (desktop)", () => {
     await expect(error).toBeVisible({ timeout: 20_000 });
     await expect(error).toContainText("Simulated model failure");
 
+    await main.getByRole("button", { name: "Continue work", exact: true }).click();
+    await expect(main.getByRole("button", { name: "Continue work", exact: true })).toHaveCount(0);
+    await expect(main.getByText(/Simulated reply: Continue the unfinished work/)).toBeVisible();
     await send(page, "after the failure");
     await expect(main.getByText("Simulated reply: after the failure")).toBeVisible({ timeout: 20_000 });
     // Chronological: the error sits between the failed turn and the next one.

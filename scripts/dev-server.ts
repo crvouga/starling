@@ -77,7 +77,7 @@ async function main() {
 
   console.log(`\n  Starling local (${built ? "built assets" : "Vite HMR"})`);
   console.log(`  App:      ${server.appOrigin}`);
-  console.log(`  Previews: ${server.previewOrigin}  (<sandbox>-<port>.preview.localhost)`);
+  console.log(`  Previews: ${server.previewOrigin}  (<sandbox>-<port>-preview.localhost)`);
   console.log("  Auth:     Localhost Dev Mode · AI: simulated (send `/exec <command>` to run a command in a sandbox)");
   console.log("  State:    in memory (resets on restart)\n");
 

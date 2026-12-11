@@ -29,6 +29,7 @@ export class Thread extends DurableObject<StarlingWorkerEnv> {
         return {
           applyThreadOp: async (op) => (await stub.applyThreadOp(op)) as never,
           getThreadMeta: (threadId) => stub.getThreadMeta(threadId),
+          resolveSandboxTarget: (sandboxId, generation) => stub.resolveSandboxTarget(sandboxId, generation),
         };
       },
       connect: (target, access) => connectCompute(env, target, access),

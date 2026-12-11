@@ -67,6 +67,27 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     version: d.now(),
   });
 
+  const associatePreview = async (name: string, port: number | null | undefined, running: boolean): Promise<void> => {
+    const sandboxId = d.session.sandboxId;
+    if (!sandboxId || port == null) return;
+    await associate({
+      id: canonicalResourceId({ type: "preview", sandboxId, port }),
+      type: "preview",
+      displayName: name,
+      subtitle: `Port ${port}`,
+      state: running ? "running" : "stopped",
+      resolution: "resolved",
+      role: "informational",
+      source: "agent_tool",
+      availableActions: [{ kind: "open_preview", label: "Open preview" }],
+      // The viewer obtains a fresh signed URL on every open; never persist a ticket.
+      metadata: { sandboxId, port },
+      lastSyncedAtMs: d.now(),
+      staleAfterMs: null,
+      version: d.now(),
+    });
+  };
+
   let sandboxAssociated = false;
   const withSandbox = async <T>(
     fn: (port: Parameters<Parameters<SandboxSession["use"]>[0]>[0]) => Promise<T>,
@@ -96,10 +117,17 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     exec_command: (input) =>
       withSandbox((p) => p.exec(input.argv, { cwd: input.cwd, timeoutMs: input.timeoutMs })),
     process_start: (input) =>
-      withSandbox((p) =>
-        p.startProcess({ name: input.name, command: input.command, cwd: input.cwd, port: input.port }),
-      ),
-    process_stop: (input) => withSandbox((p) => p.stopProcess(input.name).then(() => ({ stopped: input.name }))),
+      withSandbox(async (p) => {
+        const result = await p.startProcess({ name: input.name, command: input.command, cwd: input.cwd, port: input.port });
+        await associatePreview(input.name, input.port, result.running);
+        return result;
+      }),
+    process_stop: (input) => withSandbox(async (p) => {
+      const process = (await p.listProcesses()).find((entry) => entry.name === input.name);
+      await p.stopProcess(input.name);
+      await associatePreview(input.name, process?.port, false);
+      return { stopped: input.name };
+    }),
     process_logs: (input) =>
       withSandbox((p) => p.processLogs(input.name, input.tailLines).then((logs) => ({ logs })), { mutates: false }),
     fs_read: (input) =>
@@ -259,8 +287,7 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
         return { checks: await client.listCheckRuns(input.owner, input.repo, ref) };
       }
       if (!number) throw new Error(`"${input.numberOrRef}" is not an issue number.`);
-      const issues = await client.listIssues(input.owner, input.repo, "all");
-      return issues.find((i) => i.number === number) ?? null;
+      return client.getIssue(input.owner, input.repo, number);
     },
     github_pr_create: async (input) => {
       const pr = await (await gh()).createPullRequest(input);

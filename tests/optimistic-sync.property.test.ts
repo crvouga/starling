@@ -151,10 +151,8 @@ describe("optimistic sync (property-based)", () => {
             continue;
           }
           expect(dumpSource(rig.sql, source), `rows of ${source}`).toEqual(dumpSource(rig.server.threads.get(t)!.sql, source));
-          // A thread that never had a revision legitimately has none on the client either (see the todo below).
-          const clientRev = rig.engine.getRev(source);
-          const serverRev = rig.server.thread(t).getCurrentRev();
-          if (clientRev !== null || serverRev !== 0) expect(clientRev).toBe(serverRev);
+          expect(rig.engine.getRev(source)).toBe(rig.server.thread(t).getCurrentRev());
+          expect(rig.coordinator.getStatus().threads[t]).toMatchObject({ synced: true, error: null });
         }
         rig.coordinator.stop();
       }),
@@ -162,10 +160,25 @@ describe("optimistic sync (property-based)", () => {
     );
   }, propertyTimeout(CONVERGE_RUNS, 600));
 
-  // Found by the property above: a thread opened while offline is filled in by the socket's pull after
-  // reconnect, but `getStatus().threads[id]` keeps `{ synced: false, error: "offline" }` (and an empty
-  // thread keeps rev=null) because only the HTTP `syncSource` path marks a thread synced.
-  it.todo("marks a thread opened offline as synced once the reconnect catch-up has applied");
+  it.each([false, true])("recovers an offline first open, including empty threads (messages=%s)", async (hasMessages) => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "Offline thread");
+    if (hasMessages) server.say("thr_a", "From another device");
+    const rig = makeRig(server);
+    try {
+      await rig.coordinator.start();
+      server.online = false;
+      rig.coordinator.subscribeThread("thr_a");
+      await settle(8);
+      expect(rig.coordinator.getStatus().threads.thr_a).toMatchObject({ synced: false, error: "offline" });
+      server.online = true;
+      rig.coordinator.resume();
+      await settle(20);
+      expect(rig.coordinator.getStatus().threads.thr_a).toMatchObject({ synced: true, cached: true, error: null });
+      expect(rig.engine.getRev(threadSource("thr_a"))).toBe(server.thread("thr_a").getCurrentRev());
+      expect(dumpSource(rig.sql, threadSource("thr_a"))).toEqual(dumpSource(server.threads.get("thr_a")!.sql, threadSource("thr_a")));
+    } finally { rig.coordinator.stop(); }
+  });
 
   it("never downloads an unopened thread, however much optimistic work targets it", async () => {
     await fc.assert(

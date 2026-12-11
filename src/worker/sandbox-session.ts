@@ -43,6 +43,8 @@ export interface SandboxSessionDeps {
   /** Durable, idempotent call to the User DO (enqueue → deliver → ack). */
   readonly callUser: (op: ThreadToUserOp) => Promise<ThreadToUserResult>;
   readonly connect: (target: ExecutionTarget, access: MachineAccess | null) => ExecutionPort;
+  /** Resolve only this existing generation for cleanup; never acquire or renew a lease. */
+  readonly resolveTarget: (sandboxId: string, generation: number) => Promise<Pick<LeaseGrant, "target" | "access"> | null>;
   readonly newId: (prefix: string) => string;
   readonly clock?: Clock;
   /** Surfaces recovery events (restore, relocation) in the thread's timeline. */
@@ -408,17 +410,22 @@ export class SandboxSession {
       if (!session) return true;
       try {
         if ((await this.#checkpoint()) === "fenced") return true;
-        const g = this.#grant;
-        if (this.#port) await this.#port.destroy();
-        if (g) {
-          await this.#d.callUser({
-            kind: "release_lease",
-            opId: `release:${g.sandboxId}:${g.generation}`,
-            sandboxId: g.sandboxId,
-            generation: g.generation,
-            reason,
-          });
+        const g = this.#grant ?? session;
+        if (this.#port) {
+          await this.#port.destroy();
+        } else {
+          // A clean checkpoint survives hibernation; the in-memory port/grant do not.
+          // Reconnect for destruction without #ensure(), which could allocate fresh compute.
+          const existing = await this.#d.resolveTarget(g.sandboxId, g.generation);
+          if (existing) await this.#d.connect(existing.target, existing.access).destroy();
         }
+        await this.#d.callUser({
+          kind: "release_lease",
+          opId: `release:${g.sandboxId}:${g.generation}`,
+          sandboxId: g.sandboxId,
+          generation: g.generation,
+          reason,
+        });
         this.forget();
         this.#d.onEvent?.({ kind: "released", detail: "Compute released after checkpoint." });
         return true;

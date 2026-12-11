@@ -658,6 +658,7 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
       objects: objects as never,
       callUser: async (callOp) => world.user(USER).applyThreadOp(callOp),
       connect: () => fakePort,
+      resolveTarget: async () => null,
       newId: (p) => `${p}_${opSeq++}`,
       clock: world.clock,
     });

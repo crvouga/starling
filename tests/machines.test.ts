@@ -39,6 +39,7 @@ const D3 = `sha256:${"c".repeat(64)}`;
 const IMAGES: MachineImageRefs = {
   cloudflared: `docker.io/cloudflare/cloudflared@${D1}`,
   opensandbox: `docker.io/opensandbox/server@${D2}`,
+  execd: `docker.io/opensandbox/execd@${D2}`,
   runtime: `ghcr.io/crvouga/starling-runtime@${D3}`,
 };
 const TUNNEL_TOKEN = "eyJhIjoiYWNjdCIsInQiOiJ0dW5uZWwtaWQiLCJzIjoic2VjcmV0LXNlY3JldC1zZWNyZXQifQ==";
@@ -232,6 +233,7 @@ describe("missingMachineSettings", () => {
     MACHINES_ACCESS_CLIENT_SECRET: "secret",
     CLOUDFLARED_IMAGE_REF: pinned("cloudflare/cloudflared"),
     OPENSANDBOX_IMAGE_REF: pinned("opensandbox/server"),
+    OPENSANDBOX_EXECD_IMAGE_REF: pinned("opensandbox/execd"),
     RUNTIME_IMAGE_REF: pinned("starling/runtime"),
   };
 
@@ -324,7 +326,7 @@ describe("CloudflareApi (in-test HTTP server)", () => {
   it("creates tunnel, ingress with mandatory catch-all, and proxied CNAME DNS", async () => {
     const api = makeApi(cf);
     const hostname = api.hostnameFor("mach_000001");
-    expect(hostname).toBe("mach-000001.machines.example.test");
+    expect(hostname).toBe("mach-000001-machines.example.test");
     const tunnel = await api.createTunnel("t");
     expect(tunnel.token).toContain(tunnel.id);
     await api.putTunnelIngress(tunnel.id, hostname, "http://opensandbox:8080");
@@ -362,7 +364,7 @@ describe("CloudflareApi (in-test HTTP server)", () => {
   it("rejects machine ids and domains that are not DNS-safe", () => {
     expect(() => machineHostname("a.b", "m.example.test")).toThrow();
     expect(() => machineHostname("ok", "bad domain")).toThrow();
-    expect(machineHostname("Mach_1", "m.example.test")).toBe("mach-1.m.example.test");
+    expect(machineHostname("Mach_1", "m.example.test")).toBe("mach-1-m.example.test");
   });
 
   it("revocation disconnects, deletes tunnel then DNS, and tolerates already-deleted resources", async () => {
@@ -414,7 +416,7 @@ describe("provisioning", () => {
     expect(compose).toContain("name: starling-machine");
     const rec = store.getMachineAccess("mach_000001")!;
     expect(rec.tunnelId).toMatch(/^tun-/);
-    expect(rec.access?.endpoint).toBe("https://mach-000001.machines.example.test");
+    expect(rec.access?.endpoint).toBe("https://mach-000001-machines.example.test");
     expect(rec.access?.apiKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
     // The generated compose embeds exactly the stored API key and that tunnel's token.
     expect(compose).toContain(rec.access!.apiKey);
@@ -480,7 +482,7 @@ describe("provisioning", () => {
       imageRefs: IMAGES,
     });
     expect(attached).toHaveLength(1);
-    expect(yaml).toContain("mach-9.machines.example.test");
+    expect(yaml).toContain("mach-9-machines.example.test");
   });
 });
 
@@ -495,7 +497,7 @@ describe("generated machine compose", () => {
   const doc = parseYaml(yaml) as any;
 
   it("parses and has exactly the intended services, internal network and state volume", () => {
-    expect(Object.keys(doc.services).sort()).toEqual(["cloudflared", "opensandbox", "runtime-image"]);
+    expect(Object.keys(doc.services).sort()).toEqual(["cloudflared", "execd-image", "opensandbox", "runtime-image"]);
     expect(doc.networks.backend.internal).toBe(true);
     expect(doc.volumes["opensandbox-state"]).toBeDefined();
     expect(doc.services.cloudflared.command).toEqual(["tunnel", "--no-autoupdate", "run"]);
@@ -509,7 +511,7 @@ describe("generated machine compose", () => {
 
   it("fails closed on unpinned or malformed image refs", () => {
     for (const bad of ["repo/img:latest", "repo/img", `repo/img@sha256:${"a".repeat(63)}`, `repo/img@sha256:${"A".repeat(64)}`, "", `x y@${D1}`]) {
-      for (const key of ["cloudflared", "opensandbox", "runtime"] as const) {
+      for (const key of ["cloudflared", "opensandbox", "execd", "runtime"] as const) {
         expect(() => generateMachineCompose({ ...input, imageRefs: { ...IMAGES, [key]: bad } })).toThrow(MachineComposeError);
       }
     }
@@ -528,7 +530,10 @@ describe("generated machine compose", () => {
       expect(svc.network_mode === undefined || svc.network_mode === "none").toBe(true);
     }
     expect(yaml).not.toMatch(/0\.0\.0\.0:\d|^\s*ports:/m);
-    expect(doc.services.opensandbox.networks).toEqual(["backend"]);
+    expect(doc.services.opensandbox.networks).toEqual(["backend", "sandboxes"]);
+    expect(doc.networks.sandboxes.name).toBe("starling-mach-1-sandboxes");
+    expect(doc.configs.opensandbox_config.content).toContain('network_mode = "starling-mach-1-sandboxes"');
+    expect(doc.configs.opensandbox_config.content).toContain(`execd_image = "${IMAGES.execd}"`);
   });
 
   it("contains exactly two secrets, each in exactly one place", () => {
@@ -699,14 +704,14 @@ describe("scripts/provision-cloudflare (in-test Cloudflare)", () => {
   it("creates bucket, service token and Access app; writes secrets 0600; logs no secrets", async () => {
     const { report, lines, secretsOut } = await run();
     expect(report.bucket).toEqual({ name: "starling-storage-staging", created: true });
-    expect(report.accessApp.domain).toBe("*.machines-staging.starling.codes");
+    expect(report.accessApp.domain).toBe("*-machines-staging.starling.codes");
     expect(report.secretNames).toEqual(["MACHINES_ACCESS_CLIENT_ID", "MACHINES_ACCESS_CLIENT_SECRET"]);
     expect(JSON.parse(readFileSync(secretsOut, "utf8"))).toMatchObject({ MACHINES_ACCESS_CLIENT_SECRET: "SECRET-VALUE-ISSUED-ONCE" });
     expect(statSync(secretsOut).mode & 0o777).toBe(0o600);
     expect(lines.join("\n")).not.toMatch(/SECRET-VALUE|cid-|CF_API/);
     const policy = [...cf.policies.values()][0]![0]!.body as any;
     expect(policy).toMatchObject({ decision: "non_identity", include: [{ service_token: { token_id: cf.serviceTokens[0]!.id } }] });
-    expect(cf.apps[0]!.domain).toBe("*.machines-staging.starling.codes");
+    expect(cf.apps[0]!.domain).toBe("*-machines-staging.starling.codes");
   });
 
   it("is idempotent: a second run creates nothing and issues no secret; rotate issues a new one", async () => {
@@ -716,13 +721,27 @@ describe("scripts/provision-cloudflare (in-test Cloudflare)", () => {
     expect(second.report.bucket.created).toBe(false);
     expect(second.report.accessToken).toMatchObject({ created: false, secretIssued: false });
     expect(second.report.accessApp.created).toBe(false);
-    expect(second.report.secretNames).toEqual([]);
-    expect(JSON.parse(readFileSync(second.secretsOut, "utf8"))).toEqual({});
+    expect(second.report.secretNames).toEqual(["MACHINES_ACCESS_CLIENT_ID", "MACHINES_ACCESS_CLIENT_SECRET"]);
+    expect(JSON.parse(readFileSync(second.secretsOut, "utf8"))).toMatchObject({ MACHINES_ACCESS_CLIENT_SECRET: "SECRET-VALUE-ISSUED-ONCE" });
     expect(cf.calls.slice(before).filter((c) => c.method === "POST")).toHaveLength(0);
     expect(cf.apps).toHaveLength(1);
     expect([...cf.policies.values()][0]).toHaveLength(1);
 
     const rotated = await run({ rotateAccessToken: true });
     expect(JSON.parse(readFileSync(rotated.secretsOut, "utf8")).MACHINES_ACCESS_CLIENT_SECRET).toBe("ROTATED-SECRET");
+  });
+
+  it("retains the issued secret when Access setup fails, and reuses it on retry", async () => {
+    cf.failures.set("POST /accounts/acct/access/apps", 503);
+    await expect(run()).rejects.toThrow(/createAccessApp/);
+    const file = join(dir, "out", "secrets.json");
+    const issued = JSON.parse(readFileSync(file, "utf8"));
+    expect(issued.MACHINES_ACCESS_CLIENT_SECRET).toBe("SECRET-VALUE-ISSUED-ONCE");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    cf.failures.clear();
+    const retry = await run();
+    expect(retry.report.accessToken.secretIssued).toBe(false);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(issued);
+    expect(cf.serviceTokens).toHaveLength(1);
   });
 });

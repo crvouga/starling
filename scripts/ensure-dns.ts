@@ -4,9 +4,9 @@
  * Worker routes declared in `wrangler.jsonc` actually receive traffic.
  *
  *  1. Finds (or creates) the `starling.codes` zone in the Cloudflare account.
- *  2. Ensures proxied placeholder records (`AAAA 100::`) exist for the control-plane host
- *     and the isolated preview wildcard, replacing stale A/AAAA/CNAME records on those names
- *     (e.g. registrar parking pages).
+ *  2. Ensures proxied records for the control-plane host and the zone wildcard used by previews.
+ *     Replaces stale control-plane records with `AAAA 100::`; preserves an existing proxied
+ *     wildcard because unrelated hosts may use it, and creates a placeholder if absent.
  *  3. For production, creates the DNS-only CNAME records Clerk requires for its production
  *     domain (frontend API, accounts portal, email, DKIM), read from Clerk's Backend API.
  *     Non-fatal: a failure only warns, since the Clerk dashboard shows the same records.
@@ -72,8 +72,8 @@ async function cf<T>(method: string, path: string, body?: unknown): Promise<T> {
 
 const hostnames =
   targetEnv === "staging"
-    ? [`staging.${ZONE_NAME}`, `*.preview-staging.${ZONE_NAME}`]
-    : [ZONE_NAME, `*.preview.${ZONE_NAME}`];
+    ? [`staging.${ZONE_NAME}`, `*.${ZONE_NAME}`]
+    : [ZONE_NAME, `*.${ZONE_NAME}`];
 
 async function findOrCreateZone(): Promise<Zone> {
   const zones = await cf<Zone[]>("GET", `/zones?name=${ZONE_NAME}&account.id=${accountId}`);
@@ -90,6 +90,15 @@ async function findOrCreateZone(): Promise<Zone> {
 async function ensureRecord(zone: Zone, name: string): Promise<void> {
   const existing = await cf<DnsRecord[]>("GET", `/zones/${zone.id}/dns_records?name=${encodeURIComponent(name)}&per_page=100`);
   const routable = existing.filter((r) => r.type === "A" || r.type === "AAAA" || r.type === "CNAME");
+  // The root wildcard is shared with unrelated subdomains. A proxied record already routes
+  // our suffix-specific Worker hosts; never replace the origin of someone else's wildcard.
+  if (name === `*.${ZONE_NAME}` && routable.length > 0) {
+    if (routable.every((r) => r.proxied)) {
+      console.log(`ok: ${name} existing proxied wildcard preserved`);
+      return;
+    }
+    throw new Error(`Existing DNS-only wildcard ${name} cannot route previews; enable proxying after reviewing its other uses.`);
+  }
   const keep = routable.find((r) => r.type === "AAAA" && r.content === PLACEHOLDER_IPV6 && r.proxied === true);
   for (const record of routable) {
     if (record === keep) continue;

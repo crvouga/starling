@@ -162,7 +162,7 @@ export async function startLocalServer(options: LocalServerOptions): Promise<Loc
     }
   });
 
-  /** Isolated preview origin: `<logical-sandbox>-<port>.preview.localhost`, ticket → cookie, same rules as production. */
+  /** Isolated preview origin: `<logical-sandbox>-<port>-preview.localhost`, ticket → cookie, same rules as production. */
   const preview = createServer(async (req, res) => {
     try {
       const hostname = (req.headers.host ?? "").split(":")[0] ?? "";

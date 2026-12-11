@@ -54,6 +54,7 @@ export class User extends DurableObject<StarlingWorkerEnv> {
         imageRefs: {
           cloudflared: env.CLOUDFLARED_IMAGE_REF ?? "",
           opensandbox: env.OPENSANDBOX_IMAGE_REF ?? "",
+          execd: env.OPENSANDBOX_EXECD_IMAGE_REF ?? "",
           runtime: env.RUNTIME_IMAGE_REF ?? "",
         },
         accessClientId: env.MACHINES_ACCESS_CLIENT_ID,
@@ -83,7 +84,7 @@ export class User extends DurableObject<StarlingWorkerEnv> {
   enroll(tokenHash: string) { return this.#rt.enroll(tokenHash); }
   verifyMachine(machineId: string) { return this.#rt.verifyMachine(machineId); }
   revokeMachine(machineId: string) { return this.#rt.revokeMachine(machineId); }
-  resolveSandboxTarget(sandboxId: string) { return this.#rt.resolveSandboxTarget(sandboxId); }
+  resolveSandboxTarget(sandboxId: string, generation?: number) { return this.#rt.resolveSandboxTarget(sandboxId, generation); }
   sandboxIdForThread(threadId: string) { return this.#rt.sandboxIdForThread(threadId); }
   createAutomationCredential(p: { label: string }) { return this.#rt.createAutomationCredential(p); }
   verifyAutomationSecret(secret: string) { return this.#rt.verifyAutomationSecret(secret); }

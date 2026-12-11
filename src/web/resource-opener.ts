@@ -6,7 +6,7 @@ import type { OpenMode } from "../domain/viewer-tabs.ts";
 /**
  * How resources open and what can be done with them, from anywhere in the UI.
  *
- * A resource opens in a tab of the Resources pane, which works like a browser: a plain click (or
+ * A resource opens in a workspace tab, which works like a browser: a plain click (or
  * Enter) loads it in the tab in front (from the pane's list: in a tab of its own), ⌘/Ctrl-click or a
  * middle-click opens a background tab, adding Shift (or ⌘Enter) brings the new tab to the front. Leaving the app for the resource's own page is always an
  * explicit choice ("View on GitHub", "Open in browser").

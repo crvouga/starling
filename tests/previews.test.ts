@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { signPreviewTicket } from "../src/domain/security.ts";
 import { World } from "../src/local/world.ts";
+import { createScriptedAi } from "../src/local/scripted-ai.ts";
 import { handlePreviewRequest, parseAutomationSecretUserId, parsePreviewHost } from "../src/worker/app.ts";
 
 let world: World;
@@ -46,16 +47,38 @@ const ticketFor = (sandboxId: string, port = PORT, expMs = Date.now() + 60_000, 
   signPreviewTicket({ userId, sandboxId, port, expMs }, SECRET);
 
 async function open(sandboxId: string, ticket: string | null, cookie?: string, path = "/") {
-  const url = `https://${sandboxId}-${PORT}.${DOMAIN}${path}${ticket ? `?ticket=${ticket}` : ""}`;
+  const url = `https://${sandboxId}-${PORT}-${DOMAIN}${path}${ticket ? `?ticket=${ticket}` : ""}`;
   return handlePreviewRequest(cp(), new Request(url, { headers: cookie ? { cookie } : {} }), { sandboxId, port: PORT });
 }
 
 describe("preview routing", () => {
+  it("agent-started servers create a persistent preview link without a ticket and update when stopped", async () => {
+    const ai = createScriptedAi((input) => {
+      if (input.messages.at(-1)?.role === "tool") return { text: "Done" };
+      const prompt = String(input.messages.filter((m) => m.role === "user").at(-1)?.content ?? "");
+      return { toolCalls: prompt.includes("Stop")
+        ? [{ name: "process_stop", args: { name: "web-preview" } }]
+        : [{ name: "process_start", args: { name: "web-preview", command: `node -e '${SERVER}'`, port: PORT } }] };
+    });
+    world = new World({ ai });
+    const { threadId } = await world.startThread(ALICE, "Start the web server");
+    await world.settle();
+    const preview = () => world.userSnapshot(ALICE).tables.resources!.find((r) => r.type === "preview")!;
+    expect(preview()).toMatchObject({ thread_id: threadId, display_name: "web-preview", state: "running", url: null });
+    const metadata = JSON.parse(String(preview().metadata_json));
+    expect(metadata).toMatchObject({ port: PORT, sandboxId: expect.stringMatching(/^sbx-/) });
+    expect(preview().id).toBe(`preview:${metadata.sandboxId}:${PORT}`);
+    expect(JSON.stringify(preview())).not.toContain("ticket=");
+    await world.send(ALICE, threadId, "Stop the web server");
+    await world.settle();
+    expect(preview().state).toBe("stopped");
+  });
+
   it("parses logical-sandbox hostnames and rejects anything else", () => {
-    expect(parsePreviewHost("sbx-abc123-3000.preview.test", DOMAIN)).toEqual({ sandboxId: "sbx-abc123", port: 3000 });
-    expect(parsePreviewHost("sbx-abc123-80.preview.test", DOMAIN)).toBeNull();
+    expect(parsePreviewHost("sbx-abc123-3000-preview.test", DOMAIN)).toEqual({ sandboxId: "sbx-abc123", port: 3000 });
+    expect(parsePreviewHost("sbx-abc123-80-preview.test", DOMAIN)).toBeNull();
     expect(parsePreviewHost("evil.com", DOMAIN)).toBeNull();
-    expect(parsePreviewHost("sbx-1-3000.preview.test.evil.com", DOMAIN)).toBeNull();
+    expect(parsePreviewHost("sbx-1-3000-preview.test.evil.com", DOMAIN)).toBeNull();
   });
 
   it("serves a running sandbox over an isolated origin, stays stable across compute changes, and never wakes a sleeping sandbox", async () => {
@@ -113,7 +136,7 @@ describe("preview routing", () => {
     expect((await open(sandboxId, await ticketFor(sandboxId, PORT, Date.now() + 60_000, "user_mallory"))).status).toBe(302);
     const mallory = await handlePreviewRequest(
       cp(),
-      new Request(`https://${sandboxId}-${PORT}.${DOMAIN}/`, { headers: { cookie: `starling_preview=${await ticketFor(sandboxId, PORT, Date.now() + 60_000, "user_mallory")}` } }),
+      new Request(`https://${sandboxId}-${PORT}-${DOMAIN}/`, { headers: { cookie: `starling_preview=${await ticketFor(sandboxId, PORT, Date.now() + 60_000, "user_mallory")}` } }),
       { sandboxId, port: PORT },
     );
     expect(mallory.status).toBe(503);

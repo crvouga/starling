@@ -41,6 +41,7 @@ const WATCHDOG_MS = 60_000;
 
 export interface UserApi {
   applyThreadOp(op: ThreadToUserOp): Promise<ThreadToUserResult>;
+  resolveSandboxTarget(sandboxId: string, generation?: number): Promise<(ExecutionTarget & { generation: number; access: MachineAccess | null }) | null>;
   getThreadMeta(threadId: string): Promise<{
     id: string;
     userId: string;
@@ -383,6 +384,12 @@ export class ThreadRuntime {
       objects: this.#p.objects,
       callUser: (op) => this.#callUser(op),
       connect: this.#p.connect,
+      resolveTarget: async (sandboxId, generation) => {
+        const resolved = await this.#p.user(meta.ownerUserId).resolveSandboxTarget(sandboxId, generation);
+        if (!resolved || resolved.generation !== generation) return null;
+        const { access, generation: _generation, ...target } = resolved;
+        return { target, access };
+      },
       newId: (prefix) => this.#ids.next(prefix),
       clock: this.#clock,
       onEvent: (event) => {
