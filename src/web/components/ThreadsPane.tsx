@@ -28,6 +28,8 @@ interface ThreadsPaneProps {
   readonly onOpenThread: (threadId: string) => void;
   /** Context-menu entries for a thread row (right-click, Menu key, or `M`). */
   readonly getThreadMenu: (thread: ThreadSummary) => MenuEntry[];
+  /** Threads whose title is being regenerated (shown as pending). */
+  readonly retitlingIds?: ReadonlySet<string>;
   /** Escape inside the list hands focus back to the composer. */
   readonly onExit?: () => void;
   /** Bumped when the selection changed via keyboard/palette so the selected row is revealed and scrolled into view. */
@@ -314,6 +316,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                   colored
                   onSelect={props.onSelectThread}
                   onContextMenu={rowMenu}
+                  retitlingIds={props.retitlingIds}
                 />
               </div>
             </section>
@@ -362,6 +365,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
                       colored={false}
                       onSelect={props.onSelectThread}
                       onContextMenu={rowMenu}
+                      retitlingIds={props.retitlingIds}
                     />
                   </div>
                 </section>
@@ -392,6 +396,7 @@ function SectionRows(props: {
   readonly colored: boolean;
   readonly onSelect: (threadId: string) => void;
   readonly onContextMenu: (thread: ThreadSummary) => (e: React.MouseEvent<HTMLButtonElement>) => void;
+  readonly retitlingIds?: ReadonlySet<string>;
 }) {
   // Rows that leave (moved to another section, deleted) fold closed in place; arriving rows unfold.
   const { entries, animateEnter } = usePresence(props.items, threadKey);
@@ -420,6 +425,7 @@ function SectionRows(props: {
                 colored={props.colored}
                 onSelect={() => props.onSelect(thread.id)}
                 onContextMenu={props.onContextMenu(thread)}
+                retitling={props.retitlingIds?.has(thread.id) ?? false}
               />
             </div>
           </Collapse>
@@ -442,6 +448,8 @@ function ThreadRow(props: {
   colored: boolean;
   onSelect: () => void;
   onContextMenu: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  /** Its title is being regenerated. */
+  retitling: boolean;
 }) {
   const { thread, selected, colored } = props;
   const secondaryText =
@@ -475,7 +483,12 @@ function ThreadRow(props: {
           {thread.parentThreadId && (
             <CornerDownRight aria-label="Sub-agent" className="size-3.5 shrink-0 text-muted" />
           )}
-          <span className="truncate">{thread.title}</span>
+          <Swap
+            value={thread.title}
+            className={`min-w-0 line-clamp-2 ${props.retitling ? "animate-pulse text-muted" : ""}`}
+          >
+            <span title={thread.title}>{thread.title}</span>
+          </Swap>
         </span>
         <span className="shrink-0 tabular-nums text-sm text-muted md:text-xs">
           {formatRelativeTime(thread.updatedAtMs)}

@@ -12,6 +12,7 @@ import {
 import { createRandomIdGenerator, systemClock, type Clock, type ReasoningEffort } from "../domain/types.ts";
 import type { GitHubClient } from "../integrations/github/client.ts";
 import { runWorkersAiAgentTurn, type WorkersAiBinding } from "../integrations/workers-ai/agent.ts";
+import { generateThreadTitle } from "../integrations/workers-ai/thread-title.ts";
 import { MUTATION_REGISTRY } from "../sync/mutations.ts";
 import type { SyncPatch, SyncServerMessage, SyncSnapshot } from "../sync/schema.ts";
 import { createThreadToolRegistry } from "./agent-runtime.ts";
@@ -107,6 +108,8 @@ export class ThreadRuntime {
   #held: SyncPatch[] = [];
   #flushing: Promise<void> | null = null;
   #crashed = false;
+  /** Only the latest title request may rename the thread: an older answer arriving later is dropped. */
+  #titleSeq = 0;
 
   constructor(ports: ThreadRuntimePorts) {
     this.#p = ports;
@@ -174,6 +177,23 @@ export class ThreadRuntime {
     input: unknown;
   }): Promise<{ deduplicated: boolean; patch: SyncPatch | null; result: Record<string, unknown> }> {
     const meta = await this.#ensureInit(params.actorUserId, params.threadId);
+    // Wait for explicit regeneration so the UI knows when it finishes, even if the title is
+    // unchanged. Do not hold transcript broadcasts while the model is answering.
+    if (params.name === "regenerateThreadTitle") {
+      const input = MUTATION_REGISTRY.regenerateThreadTitle.inputSchema.parse(params.input);
+      this.#assertThread(meta, input.threadId);
+      const key = `regen:${params.mutationId}`;
+      if (this.#store.commandSeen(key)) return { deduplicated: true, patch: null, result: {} };
+      try {
+        await this.#generateTitle(key);
+      } catch (err) {
+        console.warn("thread title: regeneration failed", err instanceof Error ? err.message : String(err));
+        // This is a completed title attempt, not a transport failure to replay indefinitely.
+        return { deduplicated: false, patch: null, result: { error: "Couldn't regenerate the title. Please try again." } };
+      }
+      if (!this.#crashed) this.#store.markCommandProcessed(key);
+      return { deduplicated: false, patch: null, result: {} };
+    }
     return this.#held$(async () => {
       switch (params.name) {
         case "sendMessage": {
@@ -193,6 +213,7 @@ export class ThreadRuntime {
             this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort, model: out.plan.model });
           }
           await this.#flushOutbox();
+          if (out.enqueuedOps.some((op) => op.kind === "set_title")) this.#titleInBackground(`auto:${params.mutationId}`);
           return { deduplicated: out.deduplicated, patch: out.patch, result: { plan: out.plan } };
         }
         case "interruptRun": {
@@ -235,6 +256,7 @@ export class ThreadRuntime {
           if (!out.deduplicated && out.plan?.action === "started_run") {
             this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort, model: out.plan.model });
           }
+          if (out.enqueuedOps.some((op) => op.kind === "set_title")) this.#titleInBackground(`auto:${command.opId}`);
           break;
         }
         case "interrupt": {
@@ -744,6 +766,36 @@ export class ThreadRuntime {
   // ---------------------------------------------------------------------------
   // Patch hold + alarm
   // ---------------------------------------------------------------------------
+
+  /**
+   * Has the model title the thread from its conversation so far, without holding up the caller.
+   * The first message's opening line stays the title until then, and stays if the model fails.
+   */
+  #titleInBackground(key: string): void {
+    this.#p.keepAlive(this.#generateTitle(key).catch((err) => {
+      console.warn("thread title: generation failed", err instanceof Error ? err.message : String(err));
+    }));
+  }
+
+  async #generateTitle(key: string): Promise<void> {
+    const seq = ++this.#titleSeq;
+    const meta = this.#store.getMeta();
+    if (!meta) return;
+    const title = await generateThreadTitle({
+      ai: this.#p.ai,
+      model: this.#p.config.defaultModel,
+      conversation: this.#store.history(20),
+      threadId: meta.threadId,
+    });
+    if (this.#crashed || seq !== this.#titleSeq) return;
+    if (!title) throw new Error("The model returned an empty title. Please try again.");
+    if (title === this.#store.getMeta()?.title) return;
+    await this.#held$(async () => {
+      this.#store.setTitle(title, `title:${meta.threadId}:${key}`);
+      await this.#flushOutbox();
+      await this.#armAlarm();
+    });
+  }
 
   /** Holds patch broadcast while the User DO is told, so clients see both sources move together. */
   async #held$<T>(fn: () => Promise<T>): Promise<T> {

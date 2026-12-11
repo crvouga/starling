@@ -129,6 +129,13 @@ export const ACTIONS = [
     shortcuts: ["mod+shift+h", "s"],
   },
   {
+    id: "thread.regenerateTitle",
+    title: "Regenerate title",
+    description: "Ask the model for a new title from the conversation so far",
+    group: "Thread",
+    shortcuts: ["r"],
+  },
+  {
     id: "run.stop",
     title: "Stop active run",
     description: "Interrupt the agent run that is in progress",

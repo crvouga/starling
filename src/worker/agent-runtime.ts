@@ -1,3 +1,4 @@
+import { parseIssueNumber } from "../domain/mentions.ts";
 import { canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
 import type { ThreadToUserOp, ThreadToUserResult } from "../domain/ops.ts";
 import { AgentToolRegistry } from "../integrations/agent/tools.ts";
@@ -239,16 +240,27 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     github_branch_create: async (input) => (await gh()).createBranch(input),
     github_inspect: async (input) => {
       const client = await gh();
+      const number = parseIssueNumber(input.numberOrRef);
       if (input.kind === "pull_request") {
-        const pr = await client.getPullRequest(input.owner, input.repo, Number(input.numberOrRef));
+        // Not a number: a branch, so the pull request whose head it is.
+        const ref = String(input.numberOrRef).trim().replace(/^[^:\s]+:/, "");
+        const pullNumber =
+          number ?? (await client.listPullRequests(input.owner, input.repo, "all")).find((p) => p.headRef === ref)?.number;
+        if (!pullNumber) {
+          throw new Error(`No pull request in ${input.owner}/${input.repo} matches "${input.numberOrRef}". Pass its number.`);
+        }
+        const pr = await client.getPullRequest(input.owner, input.repo, pullNumber);
         await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
         return pr;
       }
       if (input.kind === "checks") {
-        return { checks: await client.listCheckRuns(input.owner, input.repo, String(input.numberOrRef)) };
+        // A pull request number means that pull request's head commit.
+        const ref = number ? (await client.getPullRequest(input.owner, input.repo, number)).headSha : String(input.numberOrRef);
+        return { checks: await client.listCheckRuns(input.owner, input.repo, ref) };
       }
+      if (!number) throw new Error(`"${input.numberOrRef}" is not an issue number.`);
       const issues = await client.listIssues(input.owner, input.repo, "all");
-      return issues.find((i) => i.number === Number(input.numberOrRef)) ?? null;
+      return issues.find((i) => i.number === number) ?? null;
     },
     github_pr_create: async (input) => {
       const pr = await (await gh()).createPullRequest(input);

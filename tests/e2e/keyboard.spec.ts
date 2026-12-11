@@ -7,7 +7,8 @@ import { expect, test, type Page } from "@playwright/test";
 async function signIn(page: Page) {
   // The dev server keeps all state in memory and is shared by every test, and a fresh user has no
   // threads, so each test signs in as its own user and creates a few threads to navigate between.
-  const login = `kb-${test.info().title.replace(/[^a-z0-9]+/gi, "-").toLowerCase().slice(0, 40)}-${Date.now()}`;
+  // Local login truncates at 40 characters; keep the unique part inside that limit.
+  const login = `kb-${Date.now()}-${test.info().title.replace(/[^a-z0-9]+/gi, "-").toLowerCase().slice(0, 20)}`;
   const res = await page.request.post("/auth/local", { data: { login } });
   expect(res.ok()).toBe(true);
   const userSocket = page.waitForEvent("websocket", (ws) => ws.url().includes("/api/sync/user/ws"));
@@ -27,9 +28,12 @@ async function signIn(page: Page) {
     await composer.fill(name);
     await sendButton.click();
     await expect(title).toHaveText(name);
-    // Wait for the simulated run to finish so the Send button is back.
+    // The Send button can still be visible before the run's first patch. Wait for the
+    // reply as well, so background completions cannot reorder rows during keyboard checks.
+    await expect(page.getByRole("log", { name: "Conversation" })).toContainText(`Simulated reply: ${name}`);
     await expect(sendButton).toBeVisible({ timeout: 20_000 });
   }
+  await expect(page.getByRole("region", { name: "Attention" }).locator("[data-thread-id]")).toHaveCount(3);
 }
 
 test.describe("Keyboard-first workspace (desktop)", () => {
@@ -113,9 +117,29 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await signIn(page);
     const composer = page.getByLabel("Message composer");
     await composer.click();
-    await composer.pressSequentially("g t c ? [ ]");
-    await expect(composer).toHaveValue("g t c ? [ ]");
+    await composer.pressSequentially("g t c r ? [ ]");
+    await expect(composer).toHaveValue("g t c r ? [ ]");
     await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
+  test("R and the command palette regenerate the current thread title", async ({ page }) => {
+    await signIn(page);
+    const regenerate = page.getByRole("button", { name: "Regenerate title", exact: true });
+    const nextRegeneration = () => page.waitForResponse((res) =>
+      res.url().endsWith("/api/sync/mutate") && res.request().postDataJSON().name === "regenerateThreadTitle",
+    );
+    await page.getByLabel("Message composer").press("Escape");
+    const keyboardResponse = nextRegeneration();
+    await page.keyboard.press("r");
+    expect((await keyboardResponse).ok()).toBe(true);
+    await expect(regenerate).toBeEnabled();
+
+    await page.keyboard.press("Control+k");
+    await page.getByRole("textbox", { name: "Command palette search" }).fill("is:action regenerate");
+    const paletteResponse = nextRegeneration();
+    await page.getByRole("option", { name: /Regenerate title/ }).click();
+    expect((await paletteResponse).ok()).toBe(true);
+    await expect(regenerate).toBeEnabled();
   });
 
   test("⌘⇧E / ⌘L / ⌘⇧R and g-sequences move focus between panes", async ({ page }) => {
@@ -218,7 +242,8 @@ test.describe("Keyboard-first workspace (desktop)", () => {
   test("right-click and keyboard open the thread context menu with hotkeys", async ({ page }) => {
     await signIn(page);
     const threadsAside = page.locator('aside[aria-label="Threads"]');
-    const row = threadsAside.locator("[data-thread-id]").first();
+    const rowId = await threadsAside.locator("[data-thread-id]").first().getAttribute("data-thread-id");
+    const row = threadsAside.locator(`[data-thread-id="${rowId}"]`);
     await row.click({ button: "right" });
 
     const menu = page.getByRole("menu", { name: "Thread actions" });

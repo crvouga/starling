@@ -13,6 +13,7 @@ import {
   PanelLeft,
   Quote,
   RotateCcw,
+  Sparkles,
 } from "lucide-react";
 import { formatCompactTokens, formatDurationSeconds, formatUsd } from "../../domain/cost.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
@@ -25,9 +26,13 @@ import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
 import { snoozeEntries } from "./thread-menu.tsx";
 import { useActionShortcut } from "../keyboard/keyboard-context.ts";
 import { ICON_BUTTON_CLASS, IconButton, SectionIcon } from "../ui/icons.tsx";
+import { Swap } from "../ui/motion.tsx";
 
 interface ThreadPaneProps {
   readonly thread: ThreadSnapshot | null;
+  /** The title is being regenerated: it shows as pending until the new one arrives. */
+  readonly retitling: boolean;
+  readonly onRegenerateTitle: () => void;
   readonly draft: string;
   readonly onDraftChange: (value: string) => void;
   readonly availableRepos: readonly GitHubRepoSummary[];
@@ -133,9 +138,27 @@ export function ThreadPane(props: ThreadPaneProps) {
             </button>
           )}
           {thread && <SectionIcon section={threadSection} tone="muted" className="size-5 md:size-4" />}
-          <h1 className="truncate text-base font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
-            {thread ? thread.title : "New thread"}
+          <h1
+            title={thread?.title}
+            className={`min-w-0 line-clamp-2 text-base font-semibold leading-tight tracking-tight md:text-[0.9375rem] ${
+              props.retitling ? "animate-pulse text-muted" : "text-foreground"
+            }`}
+          >
+            <Swap value={thread ? thread.title : "New thread"}>{thread ? thread.title : "New thread"}</Swap>
           </h1>
+          {thread && (
+            <button
+              type="button"
+              aria-label="Regenerate title"
+              title={props.retitling ? "Writing a new title…" : "Regenerate title (R)"}
+              data-shortcut="thread.regenerateTitle"
+              disabled={props.retitling}
+              onClick={props.onRegenerateTitle}
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-default/60 hover:text-foreground disabled:cursor-default disabled:hover:bg-transparent"
+            >
+              <Sparkles aria-hidden="true" className={`size-3.5 ${props.retitling ? "animate-pulse text-accent" : ""}`} />
+            </button>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center">

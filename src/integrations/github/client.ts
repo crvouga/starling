@@ -891,6 +891,7 @@ export class GitHubClient {
   }
 
   async getPullRequest(owner: string, repo: string, pullNumber: number): Promise<GitHubPullRequestSummary> {
+    if (!Number.isSafeInteger(pullNumber) || pullNumber <= 0) throw new Error(`Invalid pull request number: ${pullNumber}`);
     return this.#run(async () => {
       const [{ data: pr }, { data: reviews }] = await Promise.all([
         this.#octokit.pulls.get({ owner, repo, pull_number: pullNumber }),

@@ -40,6 +40,7 @@ import {
   resolveApprovalMutation,
   sendMessageMutation,
   setResourceRoleMutation,
+  regenerateThreadTitleMutation,
   settleThreadMutation,
   snoozeThreadMutation,
   unsnoozeThreadMutation,
@@ -825,6 +826,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   const unsnoozeMut = useMutation(unsnoozeThreadMutation);
   const settleMut = useMutation(settleThreadMutation);
   const reactivateMut = useMutation(reactivateThreadMutation);
+  const regenerateTitleMut = useMutation(regenerateThreadTitleMutation);
   const setRoleMut = useMutation(setResourceRoleMutation);
   const removeResourceMut = useMutation(removeResourceMutation);
   const updatePrefsMut = useMutation(updatePreferencesMutation);
@@ -1028,6 +1030,28 @@ function WorkspaceShell(props: WorkspaceProps) {
     [orderedThreads],
   );
 
+  const [retitling, setRetitling] = useState<ReadonlySet<string>>(new Set());
+  const retitlingRef = useRef(new Set<string>());
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const regenerateTitle = useCallback(
+    (threadId: string) => {
+      if (retitlingRef.current.has(threadId)) return;
+      retitlingRef.current.add(threadId);
+      setRetitling(new Set(retitlingRef.current));
+      setTitleError(null);
+      void regenerateTitleMut.mutate({ threadId })
+        .then(({ result }) => {
+          if (result?.error) throw new Error(String(result.error));
+        })
+        .catch(() => setTitleError("Couldn't regenerate the title. Please try again."))
+        .finally(() => {
+          retitlingRef.current.delete(threadId);
+          setRetitling(new Set(retitlingRef.current));
+        });
+    },
+    [regenerateTitleMut.mutate],
+  );
+
   const handleSelectThread = useCallback((threadId: string) => {
     userClearedSelectionRef.current = false;
     setSelectedThreadId(threadId);
@@ -1180,8 +1204,9 @@ function WorkspaceShell(props: WorkspaceProps) {
         onReopen: () => void reactivateMut.mutate({ threadId: thread.id }),
         onSnooze: (rule) => snoozeThread(thread.id, rule),
         onWake: () => void unsnoozeMut.mutate({ threadId: thread.id }),
+        onRegenerateTitle: () => regenerateTitle(thread.id),
       }),
-    [openThreadAndCompose, requestSettleFor, reactivateMut, snoozeThread, unsnoozeMut],
+    [openThreadAndCompose, requestSettleFor, reactivateMut, snoozeThread, unsnoozeMut, regenerateTitle],
   );
 
   const viewMenuEntries = useCallback(
@@ -1224,12 +1249,13 @@ function WorkspaceShell(props: WorkspaceProps) {
         onReopen: () => void reactivateMut.mutate({ threadId: activeThread.id }),
         onSnooze: (rule) => snoozeThread(activeThread.id, rule),
         onWake: () => void unsnoozeMut.mutate({ threadId: activeThread.id }),
+        onRegenerateTitle: () => regenerateTitle(activeThread.id),
         onNewThread: handleNewThread,
       }),
       { id: "sep-view", type: "separator" },
       ...viewMenuEntries(),
     ];
-  }, [activeThread, activeSection, viewMenuEntries, reactivateMut, snoozeThread, unsnoozeMut, handleNewThread]);
+  }, [activeThread, activeSection, viewMenuEntries, reactivateMut, snoozeThread, unsnoozeMut, handleNewThread, regenerateTitle]);
 
   // The Resources pane's tabs answer to a browser's keys while the pane is open on a thread.
   const tabsShown = selectedThreadId !== null && (isDesktopSidebars ? rightSidebarOpen : mobileResourcesOpen);
@@ -1282,6 +1308,12 @@ function WorkspaceShell(props: WorkspaceProps) {
         if (selectedThreadId) void unsnoozeMut.mutate({ threadId: selectedThreadId });
       },
       enabled: Boolean(selectedThreadId) && activeSection === "snoozed",
+    },
+    "thread.regenerateTitle": {
+      run: () => {
+        if (selectedThreadId) regenerateTitle(selectedThreadId);
+      },
+      enabled: Boolean(selectedThreadId) && !retitling.has(selectedThreadId ?? ""),
     },
     "run.stop": {
       run: () => {
@@ -1589,6 +1621,13 @@ function WorkspaceShell(props: WorkspaceProps) {
           </div>
         )}
 
+        {titleError && (
+          <div role="alert" className="flex items-center justify-between gap-3 border-b border-danger/30 bg-danger-soft/30 py-1.5 pr-2 pl-4 text-sm text-foreground md:text-xs">
+            <span>{titleError}</span>
+            <Button size="sm" variant="secondary" onPress={() => setTitleError(null)}>Dismiss</Button>
+          </div>
+        )}
+
         {/* Monthly budget threshold alert — warning (>=80%) or exceeded (>=100%) */}
         {usageSummary && (usageSummary.budgetStatus === "warning" || usageSummary.budgetStatus === "exceeded") && (
           <div
@@ -1645,6 +1684,7 @@ function WorkspaceShell(props: WorkspaceProps) {
                   onClose={() => setLeftSidebarOpen(false)}
                   onOpenThread={openThreadAndCompose}
                   getThreadMenu={getThreadMenu}
+                  retitlingIds={retitling}
                   onExit={focusComposer}
                   revealSeq={revealSeq}
                   footer={workspaceControls}
@@ -1680,6 +1720,7 @@ function WorkspaceShell(props: WorkspaceProps) {
                       onClose={() => setMobileThreadsOpen(false)}
                       onOpenThread={openThreadAndCompose}
                       getThreadMenu={getThreadMenu}
+                      retitlingIds={retitling}
                       onExit={focusComposer}
                       revealSeq={revealSeq}
                       footer={workspaceControls}
@@ -1693,6 +1734,10 @@ function WorkspaceShell(props: WorkspaceProps) {
           {/* Pane 2: Selected Thread */}
           <ThreadPane
             thread={activeThread}
+            retitling={activeThread ? retitling.has(activeThread.id) : false}
+            onRegenerateTitle={() => {
+              if (activeThread) regenerateTitle(activeThread.id);
+            }}
             draft={draft}
             onDraftChange={(val) => setDrafts((prev) => ({ ...prev, [activeDraftKey]: val }))}
             availableRepos={repos}
