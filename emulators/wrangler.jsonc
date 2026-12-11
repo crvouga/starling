@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Its own Worker, so anonymous traffic never shares bindings, secrets or a budget with the app.
+  "name": "starling-emulators",
+  "main": "dist/worker.js",
+  "base_dir": "dist",
+  "compatibility_date": "2026-11-23",
+  "workers_dev": false,
+  "preview_urls": false,
+  // build.ts splits one lazily imported module per emulator; wrangler would bundle them into one.
+  "build": { "command": "node build.ts", "watch_dir": "src" },
+  "no_bundle": true,
+  "find_additional_modules": true,
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js"] }],
+  "limits": { "cpu_ms": 15000 },
+  "routes": [{ "pattern": "emulators.starling.codes/*", "zone_name": "starling.codes" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "EMULATORS", "class_name": "Emulator" },
+      { "name": "BUDGET", "class_name": "Budget" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Emulator", "Budget"] }],
+  "ratelimits": [
+    { "name": "RATE_LIMIT", "namespace_id": "7101", "simple": { "limit": 1800, "period": 60 } }
+  ],
+  "vars": {
+    // One lease is ten minutes of one running emulator: at most 76.8 GB-s, about $0.001.
+    "LEASES_PER_DAY": "5000",
+    "LEASES_PER_DAY_PER_IP": "2500",
+    // An emulator nobody has used for this long is deleted.
+    "IDLE_DAYS": "7"
+  },
+  // Invocation logs record request headers, and the key is in one.
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } }
+}

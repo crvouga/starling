@@ -1,0 +1,63 @@
+name: Emulators
+
+# emulators.starling.codes: a Worker of its own, deployed separately from the app.
+on:
+  pull_request:
+    branches: [main]
+    paths: ["emulators/**", ".github/workflows/emulators.yml"]
+  push:
+    branches: [main]
+    paths: ["emulators/**", ".github/workflows/emulators.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: emulators-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: emulators
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: emulators/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: emulators/package-lock.json
+      - run: npm ci
+      - run: npx wrangler deploy --message "main ${GITHUB_SHA}"
+      - name: Smoke test
+        run: |
+          key="smoke-$(openssl rand -hex 16)"
+          call() { curl -fsS --retry 5 --retry-all-errors --max-time 20 https://emulators.starling.codes/v1/customers \
+            -H "x-emulator: stripe" -H "x-emulator-key: $key" -H "authorization: Bearer sk_test_smoke" "$@"; }
+          call -d email=smoke@example.com > /dev/null
+          call | grep -q smoke@example.com
