@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { LeaseGrant } from "../src/domain/ops.ts";
 import { createScriptedAi } from "../src/local/scripted-ai.ts";
 import { World } from "../src/local/world.ts";
+import { START_FAILURE_COOLDOWN_MS } from "../src/worker/sandbox-session.ts";
 
 let world: World;
 afterEach(async () => {
@@ -72,6 +73,44 @@ describe("zero unnecessary allocation", () => {
     expect(world.user(ALICE).getUsageReport().counters.sandboxActiveSeconds).toBe(billedBefore);
     expect(world.allocations).toHaveLength(1);
   });
+
+  it("sleeps a clean workspace after a thread restart without acquiring new compute", async () => {
+    world = new World();
+    const { threadId } = await world.startThread(ALICE, exec("echo saved > keep.txt"));
+    await world.settle();
+    const session = world.threadStore(ALICE, threadId).getSandboxSession()!;
+    expect(session.dirty).toBe(false);
+    const original = [...world.environments.values()][0]!;
+    await world.restartThread(ALICE, threadId);
+    const acquisitions = world.opLog.filter(o => o.kind === "acquire_lease").length;
+    expect(await world.thread(ALICE, threadId).sleepSandbox({ userId: ALICE, threadId })).toEqual({ released: true });
+    await world.settle();
+    expect(original.gone).toBe(true);
+    expect(world.userStore(ALICE).getLeaseState(session.sandboxId)?.status).toBe("released");
+    expect(world.user(ALICE).getUsageReport().activeCloudSandboxes).toBe(0);
+    expect(world.allocations).toHaveLength(1);
+    expect(world.opLog.filter(o => o.kind === "acquire_lease")).toHaveLength(acquisitions);
+  });
+
+  it("cleanup resolves an expired generation without exposing it to previews or targeting its replacement", async () => {
+    world = new World();
+    const { threadId } = await world.startThread(ALICE, exec("echo saved > keep.txt"));
+    await world.settle();
+    const session = world.threadStore(ALICE, threadId).getSandboxSession()!;
+    const store = world.userStore(ALICE);
+    world.clock.set?.(session.leaseExpiresAtMs + 1);
+    expect(store.resolveSandboxTarget(session.sandboxId)).toBeNull();
+    expect(store.resolveSandboxTarget(session.sandboxId, session.generation)?.generation).toBe(session.generation);
+    await world.restartThread(ALICE, threadId);
+    expect(await world.thread(ALICE, threadId).sleepSandbox({ userId: ALICE, threadId })).toEqual({ released: true });
+    await world.settle();
+    expect([...world.environments.values()][0]!.gone).toBe(true);
+    expect(world.allocations).toHaveLength(1);
+    await world.send(ALICE, threadId, exec("cat keep.txt"));
+    await world.settle();
+    expect(store.resolveSandboxTarget(session.sandboxId, session.generation)).toBeNull();
+    expect(store.getLeaseState(session.sandboxId)?.status).toBe("active");
+  });
 });
 
 describe("portable checkpoints", () => {
@@ -135,6 +174,34 @@ describe("machine loss and compute failure", () => {
     const tl = rows(await world.threadSnapshot(ALICE, threadId) as never, "timeline_items");
     expect(String(tl.filter((t) => t.title === "exec_command").at(-1)!.output)).toContain("precious");
     expect(tl.some((t) => t.kind === "recovery")).toBe(true);
+  });
+
+  it("a sandbox that cannot start fails once with its reason, then fails fast instead of starting more", async () => {
+    world = new World();
+    world.startFailure = "Container failed to start";
+    const { threadId } = await world.startThread(ALICE, exec("echo one"));
+    await world.settle();
+    expect(world.allocations).toHaveLength(1); // not relocated to a second environment
+
+    await world.send(ALICE, threadId, exec("echo two"));
+    await world.settle();
+    expect(world.allocations).toHaveLength(1); // within the cooldown: no new start attempt
+
+    const tl = rows(await world.threadSnapshot(ALICE, threadId) as never, "timeline_items");
+    const failed = tl.filter((t) => t.title === "exec_command" && t.status === "failed").map((t) => String(t.output));
+    expect(failed).toHaveLength(2);
+    expect(failed[0]).toContain("The sandbox could not start: Container failed to start");
+    expect(failed[1]).toContain("is not retried for another");
+    expect(tl.some((t) => t.kind === "recovery")).toBe(false);
+    expect(rows(world.userSnapshot(ALICE) as never, "sandboxes").every((s) => s.status !== "running")).toBe(true);
+
+    world.startFailure = null;
+    await world.advance(START_FAILURE_COOLDOWN_MS);
+    await world.send(ALICE, threadId, exec("echo three"));
+    await world.settle();
+    const last = rows(await world.threadSnapshot(ALICE, threadId) as never, "timeline_items").filter((t) => t.title === "exec_command").at(-1)!;
+    expect(last.status).toBe("completed");
+    expect(String(last.output)).toContain("three");
   });
 
   it("an unreachable own machine is marked offline and work falls back to cloud under 'automatic'", async () => {

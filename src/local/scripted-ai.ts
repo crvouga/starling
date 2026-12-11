@@ -1,4 +1,5 @@
 import type { WorkersAiBinding, WorkersAiRunInput } from "../integrations/workers-ai/agent.ts";
+import { THREAD_TITLE_SCHEMA_NAME } from "../integrations/workers-ai/thread-title.ts";
 
 export interface AiToolCall {
   readonly name: string;
@@ -14,15 +15,40 @@ export interface AiTurn {
 export type AiHandler = (input: WorkersAiRunInput, callIndex: number) => AiTurn | Promise<AiTurn>;
 
 export interface ScriptedAi extends WorkersAiBinding {
+  /** Agent turns only: thread-title requests are answered separately and recorded in `titleCalls`. */
   readonly calls: WorkersAiRunInput[];
+  readonly titleCalls: WorkersAiRunInput[];
+}
+
+/**
+ * The simulation's thread title: the first request's opening line, as the model would shorten it.
+ * Deterministic, so tests can name a thread by what they sent.
+ */
+function simulatedTitle(input: WorkersAiRunInput): string {
+  const prompt = String(input.messages.at(-1)?.content ?? "");
+  const firstRequest = /^User: (.*)$/m.exec(prompt)?.[1] ?? "";
+  return firstRequest.trim().slice(0, 60) || "Untitled thread";
 }
 
 /** A deterministic Workers AI binding that answers with whatever the handler returns (buffered chat-completions JSON). */
-export function createScriptedAi(handler: AiHandler): ScriptedAi {
+export function createScriptedAi(
+  handler: AiHandler,
+  options: { readonly title?: (input: WorkersAiRunInput, callIndex: number) => string | Promise<string> } = {},
+): ScriptedAi {
   const calls: WorkersAiRunInput[] = [];
+  const titleCalls: WorkersAiRunInput[] = [];
   return {
     calls,
+    titleCalls,
     async run(_model, input) {
+      if (input.response_format?.type === "json_schema" && input.response_format.json_schema.name === THREAD_TITLE_SCHEMA_NAME) {
+        titleCalls.push(input);
+        const title = await (options.title ?? simulatedTitle)(input, titleCalls.length - 1);
+        return {
+          choices: [{ message: { role: "assistant", content: JSON.stringify({ title }) }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 50, completion_tokens: 8 },
+        };
+      }
       const turn = await handler(input, calls.length);
       calls.push(input);
       return {

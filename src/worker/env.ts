@@ -19,6 +19,7 @@ export interface StarlingWorkerEnv {
   APP_ORIGIN: string;
   /** Comma-separated extra trusted browser origins (e.g. the workers.dev URL). */
   ADDITIONAL_APP_ORIGINS?: string;
+  /** Hostname suffix: `preview.starling.codes` produces `<sandbox>-<port>-preview.starling.codes`. */
   PREVIEW_DOMAIN: string;
   /** Full preview origin when it is not `https://<PREVIEW_DOMAIN>` (local dev: `http://preview.localhost:8787`). */
   PREVIEW_ORIGIN?: string;
@@ -43,6 +44,7 @@ export interface StarlingWorkerEnv {
   MAX_RUN_TOKENS?: string;
 
   // User-owned machines (optional: managed Cloudflare compute works without any of these).
+  /** Hostname suffix: `machines.starling.codes` produces `<machine>-machines.starling.codes`. */
   MACHINES_DOMAIN?: string;
   MACHINES_CF_ACCOUNT_ID?: string;
   MACHINES_CF_ZONE_ID?: string;
@@ -51,6 +53,7 @@ export interface StarlingWorkerEnv {
   MACHINES_ACCESS_CLIENT_SECRET?: string;
   RUNTIME_IMAGE_REF?: string;
   OPENSANDBOX_IMAGE_REF?: string;
+  OPENSANDBOX_EXECD_IMAGE_REF?: string;
   CLOUDFLARED_IMAGE_REF?: string;
 }
 

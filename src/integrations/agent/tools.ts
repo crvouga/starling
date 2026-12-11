@@ -66,7 +66,7 @@ export const AGENT_TOOL_DEFINITIONS = {
   process_start: {
     name: "process_start",
     category: "execution",
-    description: "Start a supervised background process inside a sandbox.",
+    description: "Start a supervised background process inside a sandbox. Declaring a port attaches a preview resource that opens with a fresh signed URL. Use letters, digits, dots, underscores, or hyphens in the process name.",
     inputSchema: z.object({
       sandboxId: z.string().min(1).optional(),
       name: z.string().min(1).max(64),
@@ -244,6 +244,20 @@ export const AGENT_TOOL_DEFINITIONS = {
       head: z.string().min(1),
       base: z.string().default("main"),
       draft: z.boolean().default(false),
+    }),
+  },
+  github_pr_merge: {
+    name: "github_pr_merge",
+    category: "github",
+    description:
+      "Merge a pull request. GitHub applies the repository's branch protection: when it will not merge yet, the reason is returned and nothing is bypassed. With `auto`, GitHub merges it on its own once its checks and reviews pass.",
+    requiresApproval: true,
+    inputSchema: z.object({
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      pullNumber: z.number().int().positive(),
+      method: z.enum(["squash", "merge", "rebase"]).default("squash"),
+      auto: z.boolean().default(false),
     }),
   },
   github_repo_create: {

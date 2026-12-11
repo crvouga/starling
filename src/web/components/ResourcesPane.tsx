@@ -1,131 +1,51 @@
-import { useMemo, useRef, useState } from "react";
-import { ScrollShadow, Separator, Surface } from "@heroui/react";
-import {
-  ChevronLeft,
-  ChevronRight,
-  ChevronUp,
-  CircleAlert,
-  CircleCheck,
-  Copy,
-  ExternalLink,
-  PanelRight,
-  GitMerge,
-  Moon,
-  MoreHorizontal,
-  Plus,
-  ShieldCheck,
-  Terminal,
-  Trash2,
-} from "lucide-react";
-import { formatBytes, formatDurationSeconds, formatUsd } from "../../domain/cost.ts";
-import { composeIntentInstruction, type IntentShortcutId } from "../../domain/intents.ts";
-import {
-  groupResourcesBySection,
-  resolveResourceDestinationUrl,
-  type ResourceAssociation,
-  type ResourceRole,
-  type ResourceSection,
-} from "../../domain/resources.ts";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ScrollShadow } from "@heroui/react";
+import { ChevronRight, CircleAlert, CircleCheck, GitMerge, MoreHorizontal, Plus, Terminal } from "lucide-react";
+import { composeIntentInstruction } from "../../domain/intents.ts";
+import { groupResourcesBySection, resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
-import { getThreadSandbox } from "../../sync/queries.ts";
-import { useQuery } from "../../sync/react.tsx";
 import { api, type SimulateWebhookParams } from "../api.ts";
-import { resourceLinkClick, useResourceOpener } from "../resource-opener.ts";
-import {
-  humanizeState,
-  ICON_BUTTON_CLASS,
-  IconButton,
-  ResourceStateGlyph,
-  ResourceTypeIcon,
-  SectionIcon,
-} from "../ui/icons.tsx";
 import { usePaneKeyHandler, useRovingTabindex } from "../keyboard/list-navigation.ts";
-import { AnimatedCount, Collapse, DisclosureChevron, FlipLayer } from "../ui/motion.tsx";
+import { resourceLinkHandlers, useResourceOpener } from "../resource-opener.ts";
+import { ICON_BUTTON_CLASS, IconButton, ResourceStateGlyph, ResourceTypeIcon } from "../ui/icons.tsx";
+import { FlipLayer } from "../ui/motion.tsx";
 import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
+import { buildResourceMenu } from "./resource-menu.tsx";
 
-interface ResourcesPaneProps {
+export interface ResourcesPaneProps {
   readonly thread: ThreadSnapshot | null;
   readonly onClose: () => void;
-  readonly onToggleRole: (resourceId: string, role: ResourceRole) => void;
-  readonly onRemoveResource: (resourceId: string) => void;
   readonly onSendIntent: (text: string) => void;
   readonly onAddMentionPrefix: (prefix: string) => void;
   readonly emulatorMode?: boolean;
-  /** Escape inside the list hands focus back to the composer. */
   readonly onExit?: () => void;
+  readonly embedded?: boolean;
 }
 
-const RESOURCE_SECTIONS: readonly {
-  readonly key: ResourceSection;
-  readonly label: string;
-  readonly emptyText: string;
-  readonly placement: "primary" | "dock";
-}[] = [
-  {
-    key: "attention",
-    label: "Attention",
-    emptyText: "No resources need attention",
-    placement: "primary",
-  },
-  {
-    key: "settled",
-    label: "Settled",
-    emptyText: "No settled resources",
-    placement: "dock",
-  },
-];
+const NO_RESOURCES: readonly ResourceAssociation[] = [];
 
-const ATTENTION_SECTION = RESOURCE_SECTIONS[0]!;
-const NEUTRAL_DOCK_SECTIONS = RESOURCE_SECTIONS.slice(1);
-
-/**
- * Compact stateful Resources sidebar — right-hand mirror of ThreadsPane, two sections only:
- * - `Attention`: everything live (running sandbox, open PR/issue, preview, repo…), expanded
- * - `Settled`: terminal resources (merged, closed, passed), collapsed at the bottom
- * - Clicking any resource opens its destination directly in a new browser tab.
- */
+/** A quiet list of links and their actions. Views open in the workspace's browser tabs. */
 export function ResourcesPane(props: ResourcesPaneProps) {
-  const { thread } = props;
-  const resources = thread?.resources ?? [];
-  const threadSandbox = useQuery(getThreadSandbox, { threadId: thread?.id ?? null }, null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const threadId = props.thread?.id ?? null;
+  const resources = props.thread?.resources ?? NO_RESOURCES;
   const [busy, setBusy] = useState(false);
-
-  // Mirror ThreadsPane: Attention is expanded by default; Settled is collapsed at the bottom.
-  const [collapsed, setCollapsed] = useState<Record<ResourceSection, boolean>>({
-    attention: false,
-    settled: true,
-  });
-
-  const grouped = useMemo(() => groupResourcesBySection(resources), [resources]);
-
+  const [notice, setNotice] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const asideRef = useRef<HTMLElement | null>(null);
   const menu = useMenu();
   const opener = useResourceOpener();
   useRovingTabindex(asideRef);
-
-  const toggleSection = (key: ResourceSection) => {
-    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
-
-  const runSandboxSleep = async () => {
-    if (!thread) return;
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = await api.sleepThreadSandbox(thread.id);
-      setNotice(
-        res.released
-          ? "Workspace saved & sleeping ($0/hr)"
-          : "Workspace is busy — try again when the agent is idle",
-      );
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
+  const byId = useMemo(() => new Map(resources.map((r) => [r.id, r] as const)), [resources]);
+  const { ordered, settled } = useMemo(() => {
+    const grouped = groupResourcesBySection(resources);
+    return { ordered: [...grouped.attention, ...grouped.settled], settled: new Set(grouped.settled) };
+  }, [resources]);
+  const visibleResources = ordered.filter((r) => `${r.displayName} ${r.subtitle ?? ""} ${r.type}`.toLowerCase().includes(query.toLowerCase()));
   const runSimulateWebhook = async (params: SimulateWebhookParams, fallback: string) => {
     setBusy(true);
     setNotice(null);
@@ -139,85 +59,16 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     }
   };
 
-  const absoluteUrl = (href: string) => {
-    try {
-      return new URL(href, window.location.origin).toString();
-    } catch {
-      return href;
-    }
-  };
-
   const simulate = (resource: ResourceAssociation, kind: SimulateWebhookParams["kind"], label: string) => {
     const { owner, repo, number, sha } = resource.metadata;
     if (!owner || !repo || !number) return;
     void runSimulateWebhook({ kind, owner, repo, number, sha }, label);
   };
 
+  /** Open, quick actions, manage: the menu of a resource in the list. */
   const resourceMenu = (resource: ResourceAssociation): MenuEntry[] => {
-    const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
-    const entries: MenuEntry[] = [
-      {
-        id: "open",
-        label: "Open",
-        icon: <PanelRight />,
-        shortcut: "enter",
-        hotkey: "o",
-        onSelect: () => {
-          if (thread) opener.open(resource, thread.id);
-        },
-      },
-      {
-        id: "open_tab",
-        label: "Open in new tab",
-        icon: <ExternalLink />,
-        shortcut: "mod+enter",
-        hotkey: "t",
-        onSelect: () => {
-          if (thread) opener.open(resource, thread.id, { newTab: true });
-        },
-      },
-      {
-        id: "copy_link",
-        label: "Copy link",
-        icon: <Copy />,
-        hotkey: "c",
-        onSelect: () => {
-          void navigator.clipboard?.writeText(absoluteUrl(href)).then(
-            () => setNotice("Link copied"),
-            () => setNotice("Could not copy link"),
-          );
-        },
-      },
-      {
-        id: "toggle_role",
-        label: resource.role === "blocking" ? "Make informational" : "Require for settlement",
-        icon: <ShieldCheck />,
-        hotkey: "r",
-        onSelect: () =>
-          props.onToggleRole(resource.id, resource.role === "blocking" ? "informational" : "blocking"),
-      },
-    ];
-    if (resource.resolution === "failed") {
-      entries.push({
-        id: "fix_ci",
-        label: "Ask agent to fix",
-        icon: <Terminal />,
-        hotkey: "f",
-        onSelect: () =>
-          props.onSendIntent(composeIntentInstruction({ intentId: "fix_ci", resource }).text),
-      });
-    }
-    if (
-      resource.type === "sandbox" ||
-      resource.availableActions.some((a) => a.kind === "sleep_sandbox")
-    ) {
-      entries.push({
-        id: "sleep_sandbox",
-        label: "Checkpoint & sleep",
-        icon: <Moon />,
-        onSelect: () => void runSandboxSleep(),
-      });
-    }
+    if (!threadId) return [];
+    const entries = buildResourceMenu({ resource, threadId, opener, onNotice: setNotice });
     if (
       props.emulatorMode &&
       resource.type === "github_pr" &&
@@ -225,7 +76,11 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       resource.metadata.repo &&
       resource.metadata.number
     ) {
-      entries.push(
+      // Local development only: stand in for the GitHub webhooks that would follow.
+      const removeAt = entries.findIndex((entry) => entry.id === "sep_remove");
+      entries.splice(
+        removeAt < 0 ? entries.length : removeAt,
+        0,
         { id: "sep_sim", type: "separator" },
         {
           id: "sim_ci_fail",
@@ -247,16 +102,6 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         },
       );
     }
-    entries.push(
-      { id: "sep_remove", type: "separator" },
-      {
-        id: "remove",
-        label: "Remove from thread",
-        icon: <Trash2 />,
-        danger: true,
-        onSelect: () => props.onRemoveResource(resource.id),
-      },
-    );
     return entries;
   };
 
@@ -333,28 +178,9 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     },
   ];
 
-  const sectionMenu = (key: ResourceSection): MenuEntry[] => [
-    {
-      id: "toggle",
-      label: collapsed[key] ? "Expand section" : "Collapse section",
-      onSelect: () => toggleSection(key),
-    },
-    { id: "sep", type: "separator" },
-    {
-      id: "expand-all",
-      label: "Expand all sections",
-      onSelect: () => setCollapsed({ attention: false, settled: false }),
-    },
-    {
-      id: "collapse-all",
-      label: "Collapse all sections",
-      onSelect: () => setCollapsed({ attention: true, settled: true }),
-    },
-  ];
-
   const openAddMenu = (anchor?: HTMLElement | null) => {
     const el = anchor ?? asideRef.current?.querySelector<HTMLElement>('[data-shortcut="resources.add"]');
-    if (el) menu.openAtElement(el, addMenu(), "Add resource options", "end");
+    if (el) menu.openAtElement(el, addMenu(), "Add resource options");
   };
 
   const onPaneKeyDown = usePaneKeyHandler(asideRef, (e, item) => {
@@ -368,29 +194,8 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       openAddMenu();
       return;
     }
-    if (!item) return;
-    const sectionKey = item.dataset.section as ResourceSection | undefined;
-    if (sectionKey) {
-      if (e.key === "ArrowRight") {
-        e.preventDefault();
-        setCollapsed((prev) => ({ ...prev, [sectionKey]: false }));
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        setCollapsed((prev) => ({ ...prev, [sectionKey]: true }));
-      } else if (e.key.toLowerCase() === "m") {
-        e.preventDefault();
-        menu.openAtElement(item, sectionMenu(sectionKey), "Section actions");
-      }
-      return;
-    }
-    const resource = resources.find((r) => r.id === item.dataset.resourceId);
-    if (!resource) return;
-    if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      const section = grouped.attention.includes(resource) ? "attention" : "settled";
-      asideRef.current?.querySelector<HTMLElement>(`[data-section="${section}"]`)?.focus();
-      return;
-    }
+    const resource = item ? byId.get(item.dataset.resourceId ?? "") : undefined;
+    if (!item || !resource) return;
     const items = resourceMenu(resource);
     if (e.key.toLowerCase() === "m") {
       e.preventDefault();
@@ -404,227 +209,101 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     }
   });
 
-  const renderResourceList = (items: readonly ResourceAssociation[], colored: boolean, group: string) => (
-    <ul aria-label="Associated resources" className="space-y-0.5">
-      {items.map((resource) => {
-        const href = resolveResourceDestinationUrl(resource, thread?.id ?? "");
-        const sandboxDetails: string[] = [];
-        if (resource.type === "sandbox" && threadSandbox) {
-          if (threadSandbox.computeKind === "own_machine") {
-            sandboxDetails.push("Own machine ($0)");
-            if (threadSandbox.machineActiveSeconds > 0) {
-              sandboxDetails.push(formatDurationSeconds(threadSandbox.machineActiveSeconds));
-            }
-          } else {
-            sandboxDetails.push(formatUsd(threadSandbox.estimatedUsd, { compact: true }));
-            if (threadSandbox.cloudActiveSeconds > 0) {
-              sandboxDetails.push(formatDurationSeconds(threadSandbox.cloudActiveSeconds));
-            }
-            if (threadSandbox.checkpointBytes > 0) {
-              sandboxDetails.push(formatBytes(threadSandbox.checkpointBytes));
-            }
-          }
-        }
-        const subtitle = [
-          humanizeState(resource.state),
-          ...sandboxDetails,
-          colored && resource.role === "blocking" ? "Required" : null,
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        return (
-          <li
-            key={resource.id}
-            data-flip-id={resource.id}
-            data-flip-group={group}
-            onContextMenu={(e) =>
-              menu.openFromEvent(e, resourceMenu(resource), `Context menu for ${resource.displayName}`)
-            }
-            className="group flex items-center gap-1 rounded-xl pr-1 pl-3 transition-colors hover:bg-default/60 focus-within:bg-default/60"
-          >
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-kb-item=""
-              data-resource-id={resource.id}
-              // Click / Enter: open in the viewer. ⌘/Ctrl/Shift-click, middle-click, ⌘Enter: new tab.
-              onClick={thread ? resourceLinkClick(opener, resource, thread.id) : undefined}
-              className="flex min-h-14 min-w-0 flex-1 items-center gap-3 py-2 text-left md:min-h-12"
-            >
-              <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
-              <span className="min-w-0 flex-1">
-                <span
-                  className={`block truncate text-base leading-snug md:text-sm ${
-                    colored ? "font-semibold text-foreground" : "font-medium text-foreground/85"
-                  }`}
+  const index = (
+    <FlipLayer containerRef={asideRef}>
+      <ScrollShadow
+        onContextMenu={(e) => menu.openFromEvent(e, addMenu(), "Add resource options")}
+        className="safe-bottom absolute inset-0 overflow-y-auto px-2 py-2"
+      >
+        <ul aria-label="Associated resources" className="space-y-0.5">
+          {visibleResources.map((resource) => {
+            const live = !settled.has(resource);
+            return (
+              <li
+                key={resource.id}
+                data-flip-id={resource.id}
+                data-flip-group="resources"
+                onContextMenu={(e) =>
+                  menu.openFromEvent(e, resourceMenu(resource), `Context menu for ${resource.displayName}`)
+                }
+                className="group flex items-center gap-1 rounded-xl pr-1 pl-3 transition-colors hover:bg-default/60 focus-within:bg-default/60"
+              >
+                <a
+                  href={resolveResourceDestinationUrl(resource, threadId ?? "")}
+                  title={resource.subtitle ?? resource.displayName}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-kb-item=""
+                  data-resource-id={resource.id}
+                  // Click / Enter: a tab for the resource. ⌘/Ctrl-click or middle-click: in the background.
+                  {...(threadId ? resourceLinkHandlers(opener, resource, threadId) : {})}
+                  className="flex min-h-11 min-w-0 flex-1 items-center gap-2 py-2 text-left"
                 >
-                  {resource.displayName}
-                </span>
-                <span className="block truncate text-sm text-muted md:text-xs">{subtitle}</span>
-              </span>
-              <ResourceStateGlyph resource={resource} />
-            </a>
+                  <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />
+                  <span className="min-w-0 flex-1">
+                    <span
+                      className={`block truncate text-base leading-snug md:text-sm ${
+                        live ? "font-semibold text-foreground" : "font-medium text-foreground/85"
+                      }`}
+                    >
+                      {resource.displayName}
+                    </span>
+                  </span>
+                  <ResourceStateGlyph resource={resource} />
+                </a>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              aria-label={`Actions for ${resource.displayName}`}
-              aria-haspopup="menu"
-              disabled={busy}
-              onClick={(e) =>
-                menu.openAtElement(
-                  e.currentTarget,
-                  resourceMenu(resource),
-                  `Context menu for ${resource.displayName}`,
-                  "end",
-                )
-              }
-              className={ICON_BUTTON_CLASS}
-            >
-              <MoreHorizontal />
-            </button>
-          </li>
-        );
-      })}
-    </ul>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={`Actions for ${resource.displayName}`}
+                  aria-haspopup="menu"
+                  disabled={busy}
+                  onClick={(e) =>
+                    menu.openAtElement(
+                      e.currentTarget,
+                      resourceMenu(resource),
+                      `Context menu for ${resource.displayName}`,
+                      "end",
+                    )
+                  }
+                  className={ICON_BUTTON_CLASS}
+                >
+                  <MoreHorizontal />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        {visibleResources.length === 0 && (
+          <p className="px-3 py-4 text-sm text-muted">{query ? "No matching resources." : "Links and files appear here as you and the agent work."}</p>
+        )}
+
+        <button
+          type="button"
+          data-kb-item=""
+          data-shortcut="resources.add"
+          aria-haspopup="menu"
+          onClick={(e) => openAddMenu(e.currentTarget)}
+          className="flex min-h-14 w-full items-center gap-3 rounded-xl px-3 text-left text-base text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-12 md:text-sm"
+        >
+          <Plus aria-hidden="true" className="size-5 shrink-0 md:size-4" />
+          Add resource
+        </button>
+      </ScrollShadow>
+    </FlipLayer>
   );
 
-  const attentionItems = grouped.attention;
-  const attentionCollapsed = collapsed.attention;
-
+  const Root = props.embedded ? "section" : "aside";
   return (
-    <aside
-      ref={asideRef}
-      aria-label="Resources"
-      data-zone="resources"
-      onKeyDown={onPaneKeyDown}
-      className="safe-top flex h-full w-full flex-col bg-surface text-foreground select-none"
-    >
-      <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 pr-2 pl-4 md:h-12">
-        <div className="flex min-w-0 items-baseline gap-2">
-          <span
-            data-shortcut="pane.focusResources"
-            className="truncate text-lg font-semibold tracking-tight text-foreground md:text-[0.9375rem]"
-          >
-            Resources
-          </span>
-          <span className="text-sm tabular-nums text-muted md:text-xs">{resources.length}</span>
-        </div>
-
-        <div className="flex shrink-0 items-center">
-          <button
-            type="button"
-            aria-label="Add resource"
-            aria-haspopup="menu"
-            data-shortcut="resources.add"
-            onClick={(e) => openAddMenu(e.currentTarget)}
-            className={ICON_BUTTON_CLASS}
-          >
-            <Plus />
-          </button>
-
-          <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />
-        </div>
-      </div>
-
-      {notice && (
-        <Surface
-          variant="secondary"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 py-1 pr-1 pl-4 text-sm text-muted md:text-xs"
-        >
-          <span className="truncate">{notice}</span>
-          <IconButton label="Dismiss notice" icon={ChevronUp} onPress={() => setNotice(null)} />
-        </Surface>
-      )}
-
-      {/* Attention (top) | Settled (bottom dock) */}
-      <FlipLayer containerRef={asideRef}>
-        <nav
-          aria-label="Resource sections"
-          onContextMenu={(e) => menu.openFromEvent(e, addMenu(), "Add resource options")}
-          className="flex min-h-0 flex-1 flex-col"
-        >
-          <ScrollShadow className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-            <section aria-label={ATTENTION_SECTION.label} className="space-y-1">
-              <button
-                type="button"
-                data-kb-item=""
-                data-section="attention"
-                onClick={() => toggleSection("attention")}
-                onContextMenu={(e) => menu.openFromEvent(e, sectionMenu("attention"), "Section actions")}
-                aria-expanded={!attentionCollapsed}
-                className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left transition-colors hover:bg-default/60 md:min-h-9"
-              >
-                <span className="inline-flex min-w-0 items-center gap-2.5">
-                  <SectionIcon section="attention" tone="muted" className="size-5 md:size-4" />
-                  <span className="truncate text-base font-semibold text-foreground md:text-sm">
-                    {ATTENTION_SECTION.label}
-                  </span>
-                </span>
-                <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
-                  <AnimatedCount value={attentionItems.length} className="text-sm text-muted md:text-xs" />
-                  <DisclosureChevron open={!attentionCollapsed} className="size-4 text-muted" />
-                </span>
-              </button>
-
-              <Collapse open={!attentionCollapsed}>
-                <div className="space-y-0.5">
-                  {attentionItems.length === 0 ? (
-                    <p className="px-3 py-2 text-sm text-muted md:text-xs">
-                      {ATTENTION_SECTION.emptyText}
-                    </p>
-                  ) : (
-                    renderResourceList(attentionItems, true, "attention")
-                  )}
-                </div>
-              </Collapse>
-            </section>
-          </ScrollShadow>
-
-          {/* Bottom-anchored dock: Settled (collapsed by default) */}
-          <Separator />
-          <div className="safe-bottom shrink-0 space-y-0.5 px-2 py-2">
-            {NEUTRAL_DOCK_SECTIONS.map((section) => {
-              const items = grouped[section.key];
-              const isCollapsed = collapsed[section.key];
-
-              return (
-                <section key={section.key} aria-label={section.label}>
-                  <button
-                    type="button"
-                    data-kb-item=""
-                    data-section={section.key}
-                    onClick={() => toggleSection(section.key)}
-                    onContextMenu={(e) => menu.openFromEvent(e, sectionMenu(section.key), "Section actions")}
-                    aria-expanded={!isCollapsed}
-                    className="flex min-h-11 w-full items-center justify-between rounded-xl px-3 text-base font-medium text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9 md:text-sm"
-                  >
-                    <span className="inline-flex min-w-0 items-center gap-2.5">
-                      <SectionIcon section={section.key} className="size-5 md:size-4" />
-                      <span className="truncate">{section.label}</span>
-                    </span>
-                    <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
-                      <AnimatedCount value={items.length} className="text-sm md:text-xs" />
-                      <DisclosureChevron open={!isCollapsed} className="size-4 opacity-70" />
-                    </span>
-                  </button>
-
-                  <Collapse open={!isCollapsed}>
-                    <div className="mt-0.5 max-h-64 overflow-y-auto pb-1">
-                      {items.length === 0 ? (
-                        <p className="px-3 py-2 text-sm text-muted md:text-xs">{section.emptyText}</p>
-                      ) : (
-                        renderResourceList(items, false, section.key)
-                      )}
-                    </div>
-                  </Collapse>
-                </section>
-              );
-            })}
-          </div>
-        </nav>
-      </FlipLayer>
-    </aside>
+    <Root ref={asideRef} aria-label={props.embedded ? "All resources" : "Resources"} data-zone="resources" onKeyDown={onPaneKeyDown}
+      className="safe-top flex h-full w-full flex-col bg-surface text-foreground">
+      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/60 px-3 md:h-12">
+        <h2 data-shortcut="pane.focusResources" className="flex-1 text-sm font-semibold">Resources <span className="ml-1 text-xs font-normal text-muted">{resources.length}</span></h2>
+        {!props.embedded && <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />}
+      </header>
+      {props.embedded && <input aria-label="Find a resource" type="search" placeholder="Find a resource…" value={query} onChange={(e) => setQuery(e.target.value)} className="m-3 rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-accent" />}
+      {notice && <p role="status" className="border-b border-border/60 px-3 py-2 text-sm text-muted">{notice}</p>}
+      <div className="relative min-h-0 flex-1">{index}</div>
+    </Root>
   );
 }

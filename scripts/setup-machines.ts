@@ -10,7 +10,7 @@
  *
  *   1. Signs in to `gh` if needed; reads what the live site reports (`/healthz` → machines).
  *   2. Checks the deploy prerequisites in the GitHub environment.
- *   3. Machine images: pins OPENSANDBOX_IMAGE_REF / CLOUDFLARED_IMAGE_REF to a digest if unset.
+ *   3. Machine images: pins the OpenSandbox server, execd, and cloudflared images to digests if unset.
  *   4. Cloudflare token: opens the Create Token page prefilled, reads the token without echo, and
  *      proves it by doing exactly what enrollment does (create a tunnel + ingress + DNS record),
  *      then deletes those test resources. Stores it as MACHINES_CF_API_TOKEN and the zone id as
@@ -120,6 +120,7 @@ const DIGEST_REF = /@sha256:[0-9a-f]{64}$/;
 const IMAGES = [
   { variable: "CLOUDFLARED_IMAGE_REF", repo: "cloudflare/cloudflared" },
   { variable: "OPENSANDBOX_IMAGE_REF", repo: "opensandbox/server" },
+  { variable: "OPENSANDBOX_EXECD_IMAGE_REF", repo: "opensandbox/execd" },
 ] as const;
 
 async function dockerHubDigest(repo: string, tag: string): Promise<string | null> {

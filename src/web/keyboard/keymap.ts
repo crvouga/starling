@@ -99,8 +99,19 @@ export function eventKeyToken(event: KeyEventLike): string {
     if (code === "Comma") return ",";
     if (code === "Backslash") return "\\";
   }
+  // Brackets are browser keys (⌘[ back, ⌘⇧] next tab) by physical position: with Shift they report
+  // "{" / "}", and on many layouts they are not "[" / "]" at all.
+  if ((event.metaKey || event.ctrlKey) && event.code) {
+    if (event.code === "BracketLeft") return "[";
+    if (event.code === "BracketRight") return "]";
+  }
   const key = event.key.toLowerCase();
   return KEY_ALIASES[key] ?? key;
+}
+
+/** With a command modifier a bracket is matched by its physical key, so Shift tells ⌘[ from ⌘⇧[. */
+function isPhysicalBracketChord(chord: ParsedChord): boolean {
+  return (chord.key === "[" || chord.key === "]") && (chord.mod || chord.ctrl);
 }
 
 export function chordMatches(chord: ParsedChord, event: KeyEventLike, platform: Platform): boolean {
@@ -110,7 +121,8 @@ export function chordMatches(chord: ParsedChord, event: KeyEventLike, platform: 
   if (event.ctrlKey !== wantsCtrl) return false;
   if (event.altKey !== chord.alt) return false;
   // Symbols such as "?" or "[" are produced with/without Shift depending on the keyboard layout.
-  if (!isSymbolKey(chord.key) && event.shiftKey !== chord.shift) return false;
+  const shiftMatters = !isSymbolKey(chord.key) || isPhysicalBracketChord(chord);
+  if (shiftMatters && event.shiftKey !== chord.shift) return false;
   return eventKeyToken(event) === chord.key;
 }
 

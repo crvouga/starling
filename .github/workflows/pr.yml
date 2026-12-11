@@ -13,7 +13,7 @@ concurrency:
   group: pr-verify-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Three independent jobs run in parallel; `verify` is the single required status check that gates them.
+# Four independent jobs run in parallel; `verify` is the single required status check that gates them.
 # No deploy secrets are used; HEROUI_AUTH_TOKEN installs the licensed HeroUI Pro chat components.
 jobs:
   typecheck:
@@ -59,14 +59,35 @@ jobs:
           HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npm run build
 
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+        env:
+          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-test-results
+          path: test-results/
+          retention-days: 7
+
   # The branch ruleset requires a check named "verify". It passes only when every job above passed.
   verify:
-    needs: [typecheck, test, build]
+    needs: [typecheck, test, build, browser]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - name: Require typecheck, test and build
+      - name: Require typecheck, test, build and browser tests
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |

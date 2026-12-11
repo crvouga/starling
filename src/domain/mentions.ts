@@ -280,3 +280,15 @@ export function findActiveMentionAtCursor(
     query: token.slice(1).toLowerCase(),
   };
 }
+
+/**
+ * The issue or pull request number in what an agent passes as one: `12`, `"12"`, `"#12"`,
+ * `"owner/repo#12"`, or a GitHub URL ending in `/pull/12` or `/issues/12`. Null for anything else
+ * (a branch name, say), so the caller never sends GitHub a request for `pulls/NaN`.
+ */
+export function parseIssueNumber(value: number | string): number | null {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? value : null;
+  const match = /^(?:[^/#\s]+\/[^/#\s]+)?#?(\d+)$/.exec(value.trim()) ?? /\/(?:pull|pulls|issues)\/(\d+)(?:[/?#].*)?$/.exec(value.trim());
+  const n = match ? Number(match[1]) : NaN;
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}

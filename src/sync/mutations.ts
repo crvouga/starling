@@ -247,13 +247,14 @@ export function interpretUserMessage(params: {
   const safeText = redactSecrets(params.text.trim());
   const directives = parseMessageMentions(safeText);
   const mentionResources = buildResourcesFromMentions({ parsed: directives, nowMs: params.nowMs });
-  const titleSource = stripMessageMentions(safeText) || safeText;
+  const firstLine = safeText.split("\n").find((line) => line.trim().length > 0) ?? "";
+  const titleSource = stripMessageMentions(firstLine) || firstLine.trim();
   return {
     safeText,
     effort: directives.effort ?? params.effort,
     model: directives.model ?? params.model,
     mentionResources,
-    titleCandidate: titleSource.split("\n")[0]!.slice(0, 72),
+    titleCandidate: titleSource.slice(0, 72),
   };
 }
 
@@ -445,6 +446,19 @@ export function findQueuedMessageId(
       .toArray()[0]?.id ?? null
   );
 }
+
+/**
+ * Asks the model for a fresh title from the conversation so far. The new title arrives as an
+ * ordinary update to the thread's row once the model answers; nothing changes optimistically.
+ */
+export const regenerateThreadTitleMutation = defineMutation({
+  name: "regenerateThreadTitle",
+  source: "thread",
+  tables: [],
+  inputSchema: z.object({
+    threadId: z.string().min(1).max(128),
+  }),
+});
 
 /** Removes a follow-up (and its transcript message) before the agent picks it up. */
 export const cancelQueuedCommandMutation = defineMutation({
@@ -715,6 +729,7 @@ export const MUTATION_REGISTRY = {
   sendMessage: sendMessageMutation,
   interruptRun: interruptRunMutation,
   cancelQueuedCommand: cancelQueuedCommandMutation,
+  regenerateThreadTitle: regenerateThreadTitleMutation,
   resolveApproval: resolveApprovalMutation,
   snoozeThread: snoozeThreadMutation,
   unsnoozeThread: unsnoozeThreadMutation,

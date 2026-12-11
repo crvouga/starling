@@ -1,3 +1,4 @@
+import { parseIssueNumber } from "../domain/mentions.ts";
 import { canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
 import type { ThreadToUserOp, ThreadToUserResult } from "../domain/ops.ts";
 import { AgentToolRegistry } from "../integrations/agent/tools.ts";
@@ -66,6 +67,27 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     version: d.now(),
   });
 
+  const associatePreview = async (name: string, port: number | null | undefined, running: boolean): Promise<void> => {
+    const sandboxId = d.session.sandboxId;
+    if (!sandboxId || port == null) return;
+    await associate({
+      id: canonicalResourceId({ type: "preview", sandboxId, port }),
+      type: "preview",
+      displayName: name,
+      subtitle: `Port ${port}`,
+      state: running ? "running" : "stopped",
+      resolution: "resolved",
+      role: "informational",
+      source: "agent_tool",
+      availableActions: [{ kind: "open_preview", label: "Open preview" }],
+      // The viewer obtains a fresh signed URL on every open; never persist a ticket.
+      metadata: { sandboxId, port },
+      lastSyncedAtMs: d.now(),
+      staleAfterMs: null,
+      version: d.now(),
+    });
+  };
+
   let sandboxAssociated = false;
   const withSandbox = async <T>(
     fn: (port: Parameters<Parameters<SandboxSession["use"]>[0]>[0]) => Promise<T>,
@@ -95,10 +117,17 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     exec_command: (input) =>
       withSandbox((p) => p.exec(input.argv, { cwd: input.cwd, timeoutMs: input.timeoutMs })),
     process_start: (input) =>
-      withSandbox((p) =>
-        p.startProcess({ name: input.name, command: input.command, cwd: input.cwd, port: input.port }),
-      ),
-    process_stop: (input) => withSandbox((p) => p.stopProcess(input.name).then(() => ({ stopped: input.name }))),
+      withSandbox(async (p) => {
+        const result = await p.startProcess({ name: input.name, command: input.command, cwd: input.cwd, port: input.port });
+        await associatePreview(input.name, input.port, result.running);
+        return result;
+      }),
+    process_stop: (input) => withSandbox(async (p) => {
+      const process = (await p.listProcesses()).find((entry) => entry.name === input.name);
+      await p.stopProcess(input.name);
+      await associatePreview(input.name, process?.port, false);
+      return { stopped: input.name };
+    }),
     process_logs: (input) =>
       withSandbox((p) => p.processLogs(input.name, input.tailLines).then((logs) => ({ logs })), { mutates: false }),
     fs_read: (input) =>
@@ -239,21 +268,45 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     github_branch_create: async (input) => (await gh()).createBranch(input),
     github_inspect: async (input) => {
       const client = await gh();
+      const number = parseIssueNumber(input.numberOrRef);
       if (input.kind === "pull_request") {
-        const pr = await client.getPullRequest(input.owner, input.repo, Number(input.numberOrRef));
+        // Not a number: a branch, so the pull request whose head it is.
+        const ref = String(input.numberOrRef).trim().replace(/^[^:\s]+:/, "");
+        const pullNumber =
+          number ?? (await client.listPullRequests(input.owner, input.repo, "all")).find((p) => p.headRef === ref)?.number;
+        if (!pullNumber) {
+          throw new Error(`No pull request in ${input.owner}/${input.repo} matches "${input.numberOrRef}". Pass its number.`);
+        }
+        const pr = await client.getPullRequest(input.owner, input.repo, pullNumber);
         await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
         return pr;
       }
       if (input.kind === "checks") {
-        return { checks: await client.listCheckRuns(input.owner, input.repo, String(input.numberOrRef)) };
+        // A pull request number means that pull request's head commit.
+        const ref = number ? (await client.getPullRequest(input.owner, input.repo, number)).headSha : String(input.numberOrRef);
+        return { checks: await client.listCheckRuns(input.owner, input.repo, ref) };
       }
-      const issues = await client.listIssues(input.owner, input.repo, "all");
-      return issues.find((i) => i.number === Number(input.numberOrRef)) ?? null;
+      if (!number) throw new Error(`"${input.numberOrRef}" is not an issue number.`);
+      return client.getIssue(input.owner, input.repo, number);
     },
     github_pr_create: async (input) => {
       const pr = await (await gh()).createPullRequest(input);
       await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
       return pr;
+    },
+    github_pr_merge: async (input) => {
+      const client = await gh();
+      const target = { owner: input.owner, repo: input.repo, pullNumber: input.pullNumber };
+      const result = input.auto
+        ? await client.enableAutoMerge({
+            ...target,
+            mergeMethod: input.method.toUpperCase() as "SQUASH" | "MERGE" | "REBASE",
+          })
+        : await client.mergePullRequest({ ...target, method: input.method });
+      // Show the pull request's new state on the thread now; the webhook confirms it later.
+      const pr = await client.getPullRequest(input.owner, input.repo, input.pullNumber);
+      await associate(repoResource("pr", input.owner, input.repo, pr as never, "blocking"));
+      return result;
     },
     github_issue_manage: async (input) => {
       const client = await gh();

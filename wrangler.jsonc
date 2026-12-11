@@ -11,13 +11,13 @@
   },
   "routes": [
     { "pattern": "starling.codes/*", "zone_name": "starling.codes" },
-    { "pattern": "*.preview.starling.codes/*", "zone_name": "starling.codes" }
+    { "pattern": "*-preview.starling.codes/*", "zone_name": "starling.codes" }
   ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/webhooks/*", "/preview/*", "/resources/*", "/enroll/*", "/healthz"]
+    "run_worker_first": true
   },
   "ai": {
     "binding": "AI"
@@ -76,6 +76,7 @@
     "MACHINES_CF_ZONE_ID": "",
     "RUNTIME_IMAGE_REF": "",
     "OPENSANDBOX_IMAGE_REF": "",
+    "OPENSANDBOX_EXECD_IMAGE_REF": "",
     "CLOUDFLARED_IMAGE_REF": "",
     "ADDITIONAL_APP_ORIGINS": "https://starling.crvouga.workers.dev",
     "CLERK_APPLICATION_ID": "app_3NDv5ePG46m06SIFWzAEdUqx9oY",
@@ -101,7 +102,7 @@
       "name": "starling-staging",
       "routes": [
         { "pattern": "staging.starling.codes/*", "zone_name": "starling.codes" },
-        { "pattern": "*.preview-staging.starling.codes/*", "zone_name": "starling.codes" }
+        { "pattern": "*-preview-staging.starling.codes/*", "zone_name": "starling.codes" }
       ],
       "ai": {
         "binding": "AI"
@@ -151,7 +152,9 @@
         "MACHINES_CF_ZONE_ID": "",
         "RUNTIME_IMAGE_REF": "",
         "OPENSANDBOX_IMAGE_REF": "",
+        "OPENSANDBOX_EXECD_IMAGE_REF": "",
         "CLOUDFLARED_IMAGE_REF": "",
+        "ADDITIONAL_APP_ORIGINS": "https://starling-staging.crvouga.workers.dev",
         "CLERK_APPLICATION_ID": "app_3NDv5ePG46m06SIFWzAEdUqx9oY",
         "WORKERS_AI_MODEL": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
         "GITHUB_API_URL": "https://api.github.com",

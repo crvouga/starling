@@ -30,6 +30,8 @@ class FakeOpenSandbox {
   readonly seenHeaders: Array<Record<string, string | string[] | undefined>> = [];
   readonly appRequests: Array<{ url: string; headers: IncomingMessage["headers"] }> = [];
   pendingPollsForNew = 0;
+  execdUnavailablePings = 0;
+  execdPings = 0;
   url = "";
 
   async start(): Promise<void> {
@@ -120,6 +122,12 @@ class FakeOpenSandbox {
     }
     if (req.headers["x-execd-access-token"] !== EXECD_TOKEN) return json(401, { message: "execd token" });
 
+    if (path === "/ping") {
+      this.execdPings++;
+      if (this.execdUnavailablePings-- > 0) return json(502, { message: "execd is starting" });
+      return json(200, { ok: true });
+    }
+
     if (path === "/command" && req.method === "POST") {
       const body = JSON.parse((await this.#body(req)).toString()) as { argv: string[]; cwd: string; timeout: number; envs?: Record<string, string> };
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -159,7 +167,9 @@ class FakeOpenSandbox {
     if (path === "/files/upload" && req.method === "POST") {
       const raw = await this.#body(req);
       const form = await new Response(new Uint8Array(raw), { headers: { "content-type": req.headers["content-type"] ?? "" } }).formData();
-      const metadata = JSON.parse(String(form.get("metadata"))) as { path: string };
+      const part = form.get("metadata");
+      if (!(part instanceof File)) return json(400, { code: "INVALID_FILE_METADATA", message: "metadata file is missing" });
+      const metadata = JSON.parse(await part.text()) as { path: string };
       const dir = metadata.path.slice(0, metadata.path.lastIndexOf("/")) || "/";
       if (!sandbox.dirs.has(dir)) return json(500, { message: "no such directory" });
       sandbox.files.set(metadata.path, Buffer.from(await (form.get("file") as File).arrayBuffer()));
@@ -245,6 +255,20 @@ describe("lifecycle", () => {
     const error = await rejection(new OpenSandboxRawPort(config()).create({ ttlMs: 60_000 }));
     expect(error).toBeInstanceOf(ComputeUnavailableError);
     expect((error as ComputeUnavailableError).code).toBe("TIMEOUT");
+  });
+
+  it("waits for execd after Docker reports Running before allowing the first command", async () => {
+    fake.execdUnavailablePings = 3;
+    const port = await ready();
+    expect(fake.execdPings).toBe(4);
+    expect((await port.exec(["fake", "stdout:ready"])).stdout).toBe("ready");
+  });
+
+  it("bounds retries when execd never becomes ready", async () => {
+    fake.execdUnavailablePings = 10_000;
+    const error = await rejection(new OpenSandboxRawPort(config()).create({ ttlMs: 60_000 }));
+    expect((error as ComputeUnavailableError).code).toBe("TIMEOUT");
+    expect(fake.execdPings).toBe(60);
   });
 
   it("destroys idempotently and reports not running afterwards", async () => {

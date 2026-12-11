@@ -150,6 +150,7 @@ function createTestControlPlane(options?: {
       return w.user(userId).createAutomatedThread({ ...params, origin: "automation" });
     },
 
+    async readThreadFile() { return null; },
     async getThreadResource(userId, threadId, resourceId) {
       return w.user(userId).getThreadResource(threadId, resourceId);
     },
@@ -669,7 +670,7 @@ describe("Security: Isolated preview ticket signing & scope enforcement", () => 
     const lease = w.user("local:alice").applyThreadOp(op({ kind: "acquire_lease", threadId: "thr_p" })) as { sandboxId: string };
     const target = { sandboxId: lease.sandboxId, port: 3000 };
     const req = (headers: Record<string, string>, query = "") =>
-      new Request(`https://${target.sandboxId}-3000.preview.starling.codes/index.html${query}`, { headers });
+      new Request(`https://${target.sandboxId}-3000-preview.starling.codes/index.html${query}`, { headers });
 
     // The IDE session cookie alone must never authorize a preview origin.
     expect((await handlePreviewRequest(cp, req({ cookie: ideCookie }), target)).status).toBe(401);

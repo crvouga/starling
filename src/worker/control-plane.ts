@@ -1,3 +1,4 @@
+import type { WorkspaceTextFile } from "../compute/workspace-file.ts";
 import type { ResourceAssociation } from "../domain/resources.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
@@ -145,6 +146,8 @@ export interface StarlingControlPlane {
   ): Promise<{ threadId: string }>;
 
   // ---- Resources, GitHub ----
+  /** Read an attached file from an existing assignment; null when the workspace is asleep. */
+  readThreadFile(userId: string, threadId: string, path: string): Promise<WorkspaceTextFile | null>;
   getThreadResource(userId: string, threadId: string, resourceId: string): Promise<ResourceAssociation | null>;
 
   handleGitHubWebhook(params: {

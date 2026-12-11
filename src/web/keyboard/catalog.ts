@@ -129,6 +129,13 @@ export const ACTIONS = [
     shortcuts: ["mod+shift+h", "s"],
   },
   {
+    id: "thread.regenerateTitle",
+    title: "Regenerate title",
+    description: "Ask the model for a new title from the conversation so far",
+    group: "Thread",
+    shortcuts: ["r"],
+  },
+  {
     id: "run.stop",
     title: "Stop active run",
     description: "Interrupt the agent run that is in progress",
@@ -181,6 +188,77 @@ export const ACTIONS = [
     description: "Attach a repository, file, pull request, issue, emulator, or URL",
     group: "Resources",
     shortcuts: ["mod+shift+a", "a"],
+  },
+
+  // ---- Workspace resource tabs, with a browser's keys ----
+  {
+    id: "viewer.newTab",
+    title: "All resources (new tab)",
+    description: "Open the searchable resource index in a workspace tab",
+    group: "Resources",
+    shortcuts: ["mod+t", "alt+t"],
+  },
+  {
+    id: "viewer.closeTab",
+    title: "Close tab",
+    description: "Close the resource tab in front",
+    group: "Resources",
+    shortcuts: ["mod+w", "alt+w"],
+  },
+  {
+    id: "viewer.reopenTab",
+    title: "Reopen closed tab",
+    description: "Bring back the resource tab you closed last",
+    group: "Resources",
+    shortcuts: ["mod+shift+t", "alt+shift+t"],
+  },
+  {
+    id: "viewer.nextTab",
+    title: "Next tab",
+    description: "Move to the tab on the right in the workspace",
+    group: "Resources",
+    shortcuts: ["mod+shift+]", "mod+alt+arrowright", "ctrl+tab"],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.prevTab",
+    title: "Previous tab",
+    description: "Move to the tab on the left in the workspace",
+    group: "Resources",
+    shortcuts: ["mod+shift+[", "mod+alt+arrowleft", "ctrl+shift+tab"],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.selectTab",
+    title: "Go to tab 1–8, or the last tab",
+    description: "Jump to a tab of the Resources pane by its position (1 is the list of all resources)",
+    group: "Resources",
+    shortcuts: ["mod+1", "mod+2", "mod+3", "mod+4", "mod+5", "mod+6", "mod+7", "mod+8", "mod+9"],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.back",
+    title: "Back",
+    description: "Go back in the resource tab in front",
+    group: "Resources",
+    shortcuts: ["mod+["],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.forward",
+    title: "Forward",
+    description: "Go forward in the resource tab in front",
+    group: "Resources",
+    shortcuts: ["mod+]"],
+    hiddenFromPalette: true,
+  },
+  {
+    id: "viewer.reload",
+    title: "Reload tab",
+    description: "Reload the page of the resource tab in front",
+    group: "Resources",
+    shortcuts: ["mod+r"],
+    hiddenFromPalette: true,
   },
 
   // ---- View ---------------------------------------------------------------
@@ -252,10 +330,19 @@ export function getAction(id: string): ActionDef | undefined {
   return ACTION_INDEX.get(id);
 }
 
-/** True when running as an ordinary browser tab, where a few keys (⌘N, ⌘T, ⌘W …) never reach the page. */
+/**
+ * True when running as an ordinary browser tab, where a few keys (⌘N, ⌘T, ⌘W …) never reach the page.
+ * A desktop shell (Electron, Tauri) or Starling installed as an app (its own window, no tab strip)
+ * hands those keys to the page, so there they do what they do in a browser.
+ */
 export function runsInBrowserTab(): boolean {
   if (typeof window === "undefined" || typeof navigator === "undefined") return true;
-  return !/\bElectron\//.test(navigator.userAgent) && !("__TAURI__" in window);
+  if (/\bElectron\//.test(navigator.userAgent) || "__TAURI__" in window) return false;
+  const installed =
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(display-mode: standalone), (display-mode: window-controls-overlay), (display-mode: minimal-ui)")
+      .matches;
+  return !installed;
 }
 
 /**
@@ -285,12 +372,13 @@ export const ACTION_GROUP_ORDER: readonly ActionGroup[] = [
 export const LIST_SHORTCUTS: readonly { readonly keys: string; readonly label: string }[] = [
   { keys: "↑ ↓ / J K", label: "Move through rows" },
   { keys: "Home / End", label: "First / last row" },
-  { keys: "Enter", label: "Open (Threads: open + focus composer, Resources: open in the viewer; ⌘Enter opens a new tab)" },
+  { keys: "Enter", label: "Open (Threads: open + focus composer, Resources: open in a tab; ⌘Enter opens a new tab)" },
   { keys: "Space", label: "Peek thread without leaving the list" },
   { keys: "← →", label: "Collapse / expand a section" },
   { keys: "E", label: "Settle or reopen the focused thread" },
   { keys: "S", label: "Snooze or wake the focused thread" },
   { keys: "R", label: "Toggle required / informational on the focused resource" },
+  { keys: "V / F / B / S / P / I", label: "Quick actions on the focused resource (view, fix or resolve, babysit, stack PR, new PR, new issue)" },
   { keys: "A", label: "Add a resource" },
   { keys: "M / Menu / Shift+F10", label: "Open the context menu (also right-click)" },
 ];

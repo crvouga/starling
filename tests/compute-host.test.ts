@@ -29,7 +29,7 @@ vi.mock("@cloudflare/sandbox", () => ({
   },
 }));
 
-import { CloudflareRawPort, type ComputeHostStub } from "../src/compute/cloudflare.ts";
+import { CloudflareRawPort, PREVIEW_PORT_HEADER, type ComputeHostStub } from "../src/compute/cloudflare.ts";
 import { connectCompute, type ComputeEnv } from "../src/compute/connect.ts";
 import { ComputeUnavailableError } from "../src/compute/port.ts";
 import { ComputeHost, Outbound } from "../src/worker/compute-host.ts";
@@ -68,9 +68,20 @@ class FakeContainer {
     kill: () => {},
   });
 
+  /** Set to make the next start fail the way the platform reports it: through monitor(). */
+  startFailure: Error | null = null;
+  #monitor: Promise<void> = new Promise(() => {});
+
   start(options: Record<string, unknown>) {
     this.startCalls.push(options);
+    if (this.startFailure) {
+      this.#monitor = Promise.reject(this.startFailure);
+      return;
+    }
     this.running = true;
+  }
+  monitor() {
+    return this.#monitor;
   }
   async setInactivityTimeout(ms: number) {
     this.inactivityMs = ms;
@@ -130,6 +141,13 @@ describe("ComputeHost lifecycle", () => {
     expect(container.startCalls).toEqual([{ image: "registry/sandbox:1", instance: "basic", enableInternet: true }]);
     expect(container.inactivityMs).toBe(123_000);
     expect(await h.isRunning()).toBe(true);
+  });
+
+  it("ends the readiness wait with the platform's reason when the container fails to start", async () => {
+    const { container, host: h } = host();
+    container.startFailure = new Error("Container failed to start");
+    await expect(h.start({ ttlMs: 1_000 })).rejects.toThrow("Sandbox container failed to start: Container failed to start");
+    expect(container.execCalls).toEqual([]);
   });
 
   it("routes all container egress through the policy entrypoint when it is exported", async () => {
@@ -246,6 +264,9 @@ describe("ComputeHost exec and files", () => {
     expect(call.options.cwd).toBe("/workspace");
     expect(call.options.env).toMatchObject({
       FOO: "bar",
+      GH_TOKEN: "starling-egress-placeholder",
+      GH_PROMPT_DISABLED: "1",
+      GIT_TERMINAL_PROMPT: "0",
       SSL_CERT_FILE: "/etc/ssl/certs/starling-ca-bundle.crt",
       GIT_SSL_CAINFO: "/etc/ssl/certs/starling-ca-bundle.crt",
       CURL_CA_BUNDLE: "/etc/ssl/certs/starling-ca-bundle.crt",
@@ -296,22 +317,29 @@ describe("ComputeHost exec and files", () => {
 describe("ComputeHost port forwarding", () => {
   it("returns 503 while sleeping and 400 for invalid ports", async () => {
     const { host: h } = host();
-    expect((await h.fetchPort(3000, new Request("https://p.example/"))).status).toBe(503);
-    expect((await h.fetchPort(0, new Request("https://p.example/"))).status).toBe(400);
+    const p = new CloudflareRawPort(h);
+    expect((await p.fetchPort(3000, new Request("https://p.example/"))).status).toBe(503);
+    expect((await p.fetchPort(0, new Request("https://p.example/"))).status).toBe(400);
+    expect((await h.fetch(new Request("https://p.example/"))).status).toBe(400);
   });
 
   it("forwards HTTP and WebSocket upgrades to the container TCP port over http", async () => {
     const { container, host: h } = host();
     await h.start({ ttlMs: 60_000 });
-    const response = await h.fetchPort(5173, new Request("https://p.example/app?x=1", { headers: { cookie: "a=b" } }));
+    const p = new CloudflareRawPort(h);
+    const response = await p.fetchPort(5173, new Request("https://p.example/app?x=1", { method: "POST", body: "hello", headers: { cookie: "a=b", [PREVIEW_PORT_HEADER]: "9999" } }));
     expect(await response.text()).toBe("tcp:5173:/app");
     const ws = new Request("https://p.example/socket", { headers: { upgrade: "websocket", connection: "Upgrade" } });
-    await h.fetchPort(8080, ws);
+    await p.fetchPort(8080, ws);
     const forwarded = container.tcpRequests.at(-1)!;
     expect(forwarded.port).toBe(8080);
     expect(new URL(forwarded.request.url).protocol).toBe("http:");
     expect(forwarded.request.headers.get("upgrade")).toBe("websocket");
-    expect(container.tcpRequests[0]!.request.headers.get("cookie")).toBe("a=b");
+    const http = container.tcpRequests[0]!.request;
+    expect(http.headers.get("cookie")).toBe("a=b");
+    expect(http.headers.has(PREVIEW_PORT_HEADER)).toBe(false);
+    expect(http.url).toBe("http://p.example/app?x=1");
+    expect(await http.text()).toBe("hello");
   });
 });
 
@@ -512,7 +540,7 @@ describe("CloudflareRawPort", () => {
     const unused = async () => {
       throw new Error("unused");
     };
-    return { start: unused, destroy: unused, isRunning: unused, exec: unused, readFile: unused, writeFile: unused, fetchPort: unused, ...overrides };
+    return { start: unused, destroy: unused, isRunning: unused, exec: unused, readFile: unused, writeFile: unused, fetch: unused, ...overrides };
   }
 
   it("delegates primitives, encoding strings for writes", async () => {

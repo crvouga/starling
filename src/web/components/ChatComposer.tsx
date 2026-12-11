@@ -144,7 +144,7 @@ export function ChatComposer(props: ChatComposerProps) {
     }
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       take();
-      if (props.draft.trim()) props.onSend(props.running ? "steer" : "send");
+      if (props.draft.trim() && !props.sending) props.onSend(props.running ? "steer" : "send");
       return;
     }
     if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -199,7 +199,7 @@ export function ChatComposer(props: ChatComposerProps) {
           setMentionDismissed(false);
         }}
         onSubmit={() => {
-          if (props.draft.trim()) props.onSend(props.running ? "queue" : "send");
+          if (props.draft.trim() && !props.sending) props.onSend(props.running ? "queue" : "send");
         }}
         onStop={props.onInterrupt}
         status={props.running ? "streaming" : "ready"}
@@ -271,6 +271,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 </PromptInput.Action>
               )}
               <PromptInput.Send
+                isDisabled={props.sending || (!props.running && !props.draft.trim())}
                 aria-label={props.running ? (props.draft.trim() ? "Queue" : "Stop active run") : "Send"}
                 data-shortcut={props.running && !props.draft.trim() ? "run.stop" : undefined}
               />

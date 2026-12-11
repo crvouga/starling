@@ -1,4 +1,4 @@
-import { CheckCheck, Clock, Copy, MessageSquareText, RotateCcw, SquarePen } from "lucide-react";
+import { CheckCheck, Clock, Copy, MessageSquareText, RotateCcw, Sparkles, SquarePen } from "lucide-react";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
 import type { MenuEntry } from "./ContextMenu.tsx";
 import { primaryShortcut } from "../keyboard/catalog.ts";
@@ -62,7 +62,9 @@ export interface ThreadMenuOptions {
   readonly onReopen: () => void;
   readonly onSnooze: (rule: SnoozeRuleInput) => void;
   readonly onWake: () => void;
+  readonly onRegenerateTitle: () => void;
   readonly onNewThread?: () => void;
+  readonly onCopyLink?: () => void;
 }
 
 /** Context-menu entries for a thread, used by Threads rows and the Thread timeline background. */
@@ -117,6 +119,15 @@ export function buildThreadMenu(options: ThreadMenuOptions): MenuEntry[] {
     }
   }
 
+  entries.push({
+    id: "regenerate-title",
+    label: "Regenerate title",
+    icon: <Sparkles className="size-3.5" />,
+    shortcut: "r",
+    hotkey: "r",
+    onSelect: options.onRegenerateTitle,
+  });
+  if (options.onCopyLink) entries.push({ id: "copy-link", label: "Copy thread link", icon: <Copy className="size-3.5" />, onSelect: options.onCopyLink });
   entries.push({
     id: "copy-title",
     label: "Copy title",

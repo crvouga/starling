@@ -111,7 +111,7 @@ describe("local server", () => {
         });
         req.on("error", reject).end();
       });
-    expect(await status(`sbx-abc-3000.preview.localhost:${PORT + 1}`)).toBe(401);
+    expect(await status(`sbx-abc-3000-preview.localhost:${PORT + 1}`)).toBe(401);
     expect(await status("evil.example")).toBe(400);
   });
 });

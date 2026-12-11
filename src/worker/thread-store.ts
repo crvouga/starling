@@ -461,6 +461,12 @@ export class ThreadStore {
     return { deduplicated: false, patch, plan, enqueuedOps: ops };
   }
 
+  /** Renames the thread (a generated title). The User DO owns the title everyone sees; this tells it. */
+  setTitle(title: string, opId: string): void {
+    this.#sql.exec("UPDATE thread_meta SET title = ? WHERE id = 1", title);
+    this.enqueueOp({ kind: "set_title", opId, threadId: this.getMeta()!.threadId, title });
+  }
+
   #patchAtRev(rev: number): SyncPatch | null {
     const r = this.#sql
       .exec<{ rev: number; mutation_id: string | null; ops_json: string; created_at_ms: number }>(

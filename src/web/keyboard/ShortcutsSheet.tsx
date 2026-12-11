@@ -4,6 +4,19 @@ import { useKeyboard } from "./keyboard-context.ts";
 import { ShortcutKeycaps } from "./Keycaps.tsx";
 import { formatShortcut, isBrowserUnreachable } from "./keymap.ts";
 
+const RANGE = "…";
+
+/** A run of numbered keys (⌘1 … ⌘9) is one shortcut with a range, not nine alternatives. */
+function isRange(shortcuts: readonly string[]): boolean {
+  return shortcuts.length > 4;
+}
+
+/** What the sheet lists for an action: in a browser tab, not the keys the page can never receive (⌘N, ⌘W …). */
+function sheetShortcuts(shortcuts: readonly string[], inBrowserTab: boolean): readonly string[] {
+  const usable = shortcuts.filter((shortcut) => !(inBrowserTab && isBrowserUnreachable(shortcut)));
+  return isRange(usable) ? [usable[0]!, RANGE, usable[usable.length - 1]!] : usable;
+}
+
 /** Full keyboard cheat sheet (`?`). Generated from the action catalog so it can never drift. */
 export function ShortcutsSheet() {
   const { sheetOpen, setSheetOpen, platform } = useKeyboard();
@@ -45,19 +58,24 @@ export function ShortcutsSheet() {
                         >
                           <span className="min-w-0 truncate text-foreground/90">{action.title}</span>
                           <span className="flex shrink-0 items-center gap-1.5">
-                            {/* In a browser tab, leave out keys the page can never receive (⌘N, ⌘W …). */}
-                            {action.shortcuts
-                              .filter((shortcut) => !(inBrowserTab && isBrowserUnreachable(shortcut)))
-                              .map((shortcut, index) => (
+                            {sheetShortcuts(action.shortcuts, inBrowserTab).map((shortcut, index) =>
+                              shortcut === RANGE ? (
+                                <span key={shortcut} className="text-[10px] text-muted">
+                                  …
+                                </span>
+                              ) : (
                                 <span
                                   key={shortcut}
                                   className="inline-flex items-center gap-1.5"
                                   title={formatShortcut(shortcut, platform)}
                                 >
-                                  {index > 0 && <span className="text-[10px] text-muted">or</span>}
+                                  {index > 0 && !isRange(action.shortcuts) && (
+                                    <span className="text-[10px] text-muted">or</span>
+                                  )}
                                   <ShortcutKeycaps shortcut={shortcut} />
                                 </span>
-                              ))}
+                              ),
+                            )}
                           </span>
                         </li>
                       ))}

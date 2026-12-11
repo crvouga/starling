@@ -25,6 +25,14 @@
  *      dev credentials cannot grant repo access). If it has none, opens GitHub's prefilled "New OAuth App"
  *      page and saves the Client ID / secret you paste into Clerk (`clerk config patch --instance dev`).
  *
+ * Starting Localhost takes its port: whatever still listens there (nearly always an earlier Localhost,
+ * often from another checkout) is named and stopped first, together with its frontend watcher.
+ *
+ * Sandboxes: while Localhost runs, the images Wrangler built are pinned so a Docker image prune cannot
+ * delete them, and network sidecars that failed starts left behind are removed at startup. On hosts with
+ * Tailscale or WireGuard (`net.ipv4.conf.all.src_valid_mark=1`), Wrangler reaches Docker through
+ * `scripts/lib/docker-compat.ts`, without which no sandbox can start.
+ *
  * Flags: --port <n> (default 8787), --fresh (wipe local state first).
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -32,9 +40,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { createInterface } from "node:readline";
-import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dockerSocketPath, needsDockerCompat, startDockerCompat } from "./lib/docker-compat.ts";
+import { freePort } from "./lib/ports.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 process.chdir(ROOT);
@@ -83,14 +92,6 @@ function parseDotenv(path: string): Record<string, string> {
     out[key] = value;
   }
   return out;
-}
-
-function portFree(p: number): Promise<boolean> {
-  const s = createServer();
-  return new Promise((r) => {
-    s.once("error", () => r(false));
-    s.listen(p, "127.0.0.1", () => s.close(() => r(true)));
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +158,61 @@ async function ensureDocker(): Promise<void> {
       "Then run this again.",
     ]);
   }
+}
+
+/**
+ * Removes egress sidecars that failed sandbox starts left behind. workerd names a sandbox's sidecar
+ * `<container>-proxy`; one whose container does not exist is leftover. Live sandboxes keep theirs.
+ */
+function removeOrphanSidecars(): void {
+  const listed = spawnSync("docker", ["ps", "-a", "--filter", "name=-starling-localhost-", "--format", "{{.Names}}"], {
+    encoding: "utf8",
+  });
+  if (listed.status !== 0) return;
+  const names = new Set(listed.stdout.split("\n").filter(Boolean));
+  const orphans = [...names].filter((n) => n.endsWith("-proxy") && !names.has(n.slice(0, -"-proxy".length)));
+  if (orphans.length === 0) return;
+  step(`Removing ${orphans.length} leftover sandbox network sidecar(s)…`);
+  spawnSync("docker", ["rm", "-f", ...orphans], { stdio: "ignore" });
+}
+
+const PIN_LABEL = "starling.localhost-image-pin";
+
+/**
+ * Keeps the sandbox images Wrangler builds (and the egress sidecar's) from being deleted while
+ * Localhost runs. Wrangler builds them once at startup, so an `image prune` that runs while no
+ * sandbox is up (a disk-GC timer, say) would otherwise break every later sandbox start. A created,
+ * never-started container per image is what makes `docker image prune --all` skip it. The pins go
+ * when Localhost stops.
+ */
+function pinSandboxImages(): () => void {
+  const label = `${PIN_LABEL}=${port}`;
+  const removePins = () => {
+    const pins = spawnSync("docker", ["ps", "-aq", "--filter", `label=${label}`], { encoding: "utf8" }).stdout;
+    const ids = pins.split("\n").filter(Boolean);
+    if (ids.length > 0) spawnSync("docker", ["rm", "-f", ...ids], { stdio: "ignore" });
+  };
+  removePins();
+  const pinned = new Set<string>();
+  const pin = () => {
+    // By image ID: the sidecar image is pulled by digest and has no tag to name it by.
+    const listed = spawnSync("docker", ["images", "--no-trunc", "--format", "{{.ID}} {{.Repository}}"], { encoding: "utf8" });
+    if (listed.status !== 0) return;
+    for (const line of listed.stdout.split("\n")) {
+      const [id, repository = ""] = line.split(" ");
+      const wanted = repository.startsWith("cloudflare-dev/computehost-") || repository === "cloudflare/proxy-everything";
+      if (!id || !wanted || pinned.has(id)) continue;
+      const name = `starling-localhost-${port}-pin-${id.replace(/^sha256:/, "").slice(0, 12)}`;
+      const made = spawnSync("docker", ["create", "--name", name, "--label", label, id], { stdio: "ignore" });
+      if (made.status === 0) pinned.add(id);
+    }
+  };
+  const timer = setInterval(pin, 15_000);
+  pin();
+  return () => {
+    clearInterval(timer);
+    removePins();
+  };
 }
 
 /**
@@ -489,8 +545,12 @@ function writeConfig(userVars: Record<string, string>): string {
 async function main(): Promise<void> {
   const userVars = await setup();
   for (const p of [port, inspectorPort]) {
-    if (!(await portFree(p))) {
-      fail([`Port ${p} is already in use.`, `Stop whatever holds it (ss -ltnp | grep :${p}) or pass --port <n>.`]);
+    // Localhost takes its port: whatever still holds it (nearly always an earlier Localhost) is stopped.
+    if (!(await freePort(p, step))) {
+      fail([
+        `Port ${p} is in use and could not be freed.`,
+        `Stop whatever holds it (ss -ltnp | grep :${p}) or pass --port <n>.`,
+      ]);
     }
   }
   if (fresh) rmSync(resolve(STATE_DIR, "state"), { recursive: true, force: true });
@@ -500,8 +560,26 @@ async function main(): Promise<void> {
   const build = spawnSync(VITE, ["build", "--logLevel", "warn"], { stdio: "inherit" });
   if (build.status !== 0) fail(["`vite build` failed (see above)."]);
 
+  removeOrphanSidecars();
+  // Hosts with Tailscale or WireGuard break the sandbox network sidecar; Wrangler talks to Docker
+  // through a socket that fixes each sidecar as it is created (see scripts/lib/docker-compat.ts).
+  const wranglerEnv: NodeJS.ProcessEnv = { ...process.env, WRANGLER_SEND_METRICS: "false" };
+  const upstream = needsDockerCompat() ? dockerSocketPath() : null;
+  const compat = upstream ? await startDockerCompat(resolve(tmpdir(), `starling-docker-${port}.sock`), upstream) : null;
+  if (compat) {
+    step("This host sets net.ipv4.conf.all.src_valid_mark=1 (Tailscale/WireGuard) — patching sandbox networking.");
+    wranglerEnv.WRANGLER_DOCKER_HOST = `unix://${compat.path}`;
+  }
+
+  const unpinImages = pinSandboxImages();
+
   const children: ChildProcess[] = [];
+  let stopped = false;
   const stopAll = () => {
+    if (stopped) return;
+    stopped = true;
+    unpinImages();
+    compat?.close();
     for (const c of children) {
       try {
         if (c.pid) process.kill(-c.pid, "SIGTERM");
@@ -544,7 +622,7 @@ async function main(): Promise<void> {
       resolve(STATE_DIR, "state"),
       "--show-interactive-dev-session=false",
     ],
-    { stdio: "inherit", detached: true, env: { ...process.env, WRANGLER_SEND_METRICS: "false" } },
+    { stdio: "inherit", detached: true, env: wranglerEnv },
   );
   children.push(wrangler);
   const code = await new Promise<number>((r) => wrangler.once("exit", (c, sig) => r(c ?? (sig ? 0 : 1))));

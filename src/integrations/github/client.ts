@@ -809,6 +809,22 @@ export class GitHubClient {
     });
   }
 
+  /** Direct lookup: an issue number must work regardless of its age or the repository's size. */
+  async getIssue(owner: string, repo: string, issueNumber: number): Promise<GitHubIssueSummary> {
+    if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) throw new Error(`Invalid issue number: ${issueNumber}`);
+    return this.#run(async () => {
+      const { data: item } = await this.#octokit.issues.get({ owner, repo, issue_number: issueNumber });
+      if (item.pull_request) throw new Error(`#${issueNumber} is a pull request; inspect it as a pull request.`);
+      return {
+        number: item.number, title: item.title, body: item.body ?? null,
+        state: item.state === "closed" ? "closed" : "open",
+        stateReason: (item.state_reason as GitHubIssueSummary["stateReason"]) ?? null,
+        htmlUrl: item.html_url, authorLogin: item.user?.login ?? "unknown",
+        labels: item.labels.map((label) => typeof label === "string" ? label : label.name ?? "").filter(Boolean),
+      };
+    });
+  }
+
   async createIssue(params: {
     owner: string;
     repo: string;
@@ -891,6 +907,7 @@ export class GitHubClient {
   }
 
   async getPullRequest(owner: string, repo: string, pullNumber: number): Promise<GitHubPullRequestSummary> {
+    if (!Number.isSafeInteger(pullNumber) || pullNumber <= 0) throw new Error(`Invalid pull request number: ${pullNumber}`);
     return this.#run(async () => {
       const [{ data: pr }, { data: reviews }] = await Promise.all([
         this.#octokit.pulls.get({ owner, repo, pull_number: pullNumber }),
@@ -1016,6 +1033,37 @@ export class GitHubClient {
       const authErr = classifyGitHubError(err);
       if (authErr && authErr.status === 401) throw authErr;
       return { protected: false, requiredChecks: [], requiredReviewCount: 0 };
+    }
+  }
+
+  /**
+   * Merges a pull request the way the merge button does. GitHub refuses when branch protection is not
+   * satisfied (pending or failing checks, a missing review, conflicts); that refusal is the answer,
+   * never something to work around.
+   */
+  async mergePullRequest(params: {
+    owner: string;
+    repo: string;
+    pullNumber: number;
+    method?: "squash" | "merge" | "rebase";
+  }): Promise<{ merged: boolean; sha?: string; reason?: string }> {
+    try {
+      const { data } = await this.#run(() =>
+        this.#octokit.pulls.merge({
+          owner: params.owner,
+          repo: params.repo,
+          pull_number: params.pullNumber,
+          merge_method: params.method ?? "squash",
+        }),
+      );
+      return data.merged ? { merged: true, sha: data.sha } : { merged: false, reason: data.message };
+    } catch (error) {
+      // 405 not mergeable, 409 head changed, 422 validation (e.g. merge method not allowed).
+      const status = (error as { status?: number } | null)?.status;
+      if (status === 405 || status === 409 || status === 422) {
+        return { merged: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+      throw error;
     }
   }
 

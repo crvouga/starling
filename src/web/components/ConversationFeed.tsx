@@ -18,7 +18,7 @@ import {
 import { formatDurationSeconds } from "../../domain/cost.ts";
 import { resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
 import type { ApprovalRequest, ThreadMessage, ThreadSnapshot, ThreadSummary, TimelineItem } from "../../domain/thread.ts";
-import { resourceLinkClick, useResourceOpener } from "../resource-opener.ts";
+import { resourceLinkHandlers, useResourceOpener } from "../resource-opener.ts";
 import { humanizeToolName, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
 import { A2uiBlock } from "./A2uiSurface.tsx";
 
@@ -133,7 +133,7 @@ function ResourceSources(props: { readonly resources: readonly ResourceAssociati
     <div className="mt-1.5 flex flex-wrap gap-1.5">
       {props.resources.map((res) => (
         <ChatSource key={res.id} href={resolveResourceDestinationUrl(res, props.threadId)} title={res.displayName} enablePreview={false}>
-          <ChatSource.Trigger onClick={resourceLinkClick(opener, res, props.threadId)}>
+          <ChatSource.Trigger onClick={resourceLinkHandlers(opener, res, props.threadId).onClick}>
             <ChatSource.Icon>
               <ResourceTypeIcon type={res.type} className="size-3.5" />
             </ChatSource.Icon>

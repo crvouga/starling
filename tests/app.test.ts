@@ -11,7 +11,7 @@ import { createStarlingApp, handlePreviewRequest, parsePreviewHost } from "../sr
 
 // Machine enrollment refuses a non-https app origin, so the whole suite runs as https.
 const ORIGIN = "https://app.test";
-const PREVIEW_ORIGIN = "http://preview.test";
+const PREVIEW_ORIGIN = "http://preview.test:8788";
 
 let world: World;
 let cp: LocalControlPlane;
@@ -307,7 +307,9 @@ describe("sandbox sleep and previews", () => {
     const issued = await alice.json(`/api/threads/${threadId}/preview`, { body: { port: 4321 } });
     expect(issued.status).toBe(200);
     const url = new URL(issued.body.url as string);
-    const target = parsePreviewHost(url.hostname, new URL(PREVIEW_ORIGIN).host);
+    expect(url.hostname).toMatch(/^sbx-[a-z0-9-]+-4321-preview\.test$/);
+    expect(url.port).toBe("8788");
+    const target = parsePreviewHost(url.hostname, new URL(PREVIEW_ORIGIN).hostname);
     expect(target).toMatchObject({ port: 4321 });
     expect(target!.sandboxId).toMatch(/^sbx-/);
 
@@ -335,7 +337,7 @@ describe("sandbox sleep and previews", () => {
     await world.settle();
     const issued = await alice.json(`/api/threads/${threadId}/preview`, { body: { port: 4321 } });
     const url = new URL(issued.body.url as string);
-    const target = parsePreviewHost(url.hostname, new URL(PREVIEW_ORIGIN).host)!;
+    const target = parsePreviewHost(url.hostname, new URL(PREVIEW_ORIGIN).hostname)!;
     const wrongPort = await handlePreviewRequest(cp, new Request(url), { ...target, port: 4322 });
     expect(wrongPort.status).toBe(401);
     const wrongSandbox = await handlePreviewRequest(cp, new Request(url), { ...target, sandboxId: "sbx-other" });

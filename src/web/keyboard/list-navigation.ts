@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import { isTypingTarget } from "./keymap.ts";
+import { useKeyboard } from "./keyboard-context.ts";
 
 /** Rows (and section headers) that participate in arrow-key / J-K list navigation carry this attribute. */
 export const ITEM_ATTR = "data-kb-item";
@@ -118,17 +119,20 @@ export function usePaneKeyHandler(
   containerRef: RefObject<HTMLElement | null>,
   onKey?: (e: ReactKeyboardEvent<HTMLElement>, item: HTMLElement | null, container: HTMLElement) => boolean | void,
 ): (e: ReactKeyboardEvent<HTMLElement>) => void {
+  const { pendingSequence } = useKeyboard();
   const handlerRef = useRef(onKey);
   handlerRef.current = onKey;
   return useCallback(
     (e: ReactKeyboardEvent<HTMLElement>) => {
       const container = containerRef.current;
       if (!container || e.defaultPrevented) return;
+      // Let the global dispatcher finish G R (and other sequences) before row hotkeys run.
+      if (pendingSequence.length > 0) return;
       if (handleListNavigation(e, container)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isTypingTarget(e.target as HTMLElement)) return;
       handlerRef.current?.(e, closestItem(e.target, container), container);
     },
-    [containerRef],
+    [containerRef, pendingSequence],
   );
 }

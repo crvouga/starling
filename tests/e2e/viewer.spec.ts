@@ -1,0 +1,166 @@
+import { expect, test, type Page } from "@playwright/test";
+
+const PR = "octo/app#7";
+
+async function signInAs(page: Page, login: string) {
+  const res = await page.request.post("/auth/local", { data: { login } });
+  expect(res.ok()).toBe(true);
+  const userSocket = page.waitForEvent("websocket", (ws) => ws.url().includes("/api/sync/user/ws"));
+  await page.goto("/");
+  await userSocket;
+  await expect(page.getByLabel("Message composer")).toBeVisible();
+}
+
+async function send(page: Page, text: string) {
+  await page.getByLabel("Message composer").fill(text);
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+}
+
+/** A thread with a Workspace (a page the viewer can frame) and a pull request (a site it cannot). */
+async function threadWithResources(page: Page, login: string) {
+  await signInAs(page, login);
+  const main = page.locator('main[aria-label="Thread"]');
+  await send(page, "/exec echo viewer-resource");
+  await expect(main.getByText(/viewer-resource/).first()).toBeVisible({ timeout: 30_000 });
+  await send(page, `/pr ${PR}`);
+  await expect(main.getByText(/Command finished/).nth(1)).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible({ timeout: 20_000 });
+}
+
+function views(page: Page) {
+  const sidebar = page.getByRole("complementary", { name: "Resources" });
+  const workspace = page.getByRole("region", { name: "Workspace", exact: true });
+  return {
+    sidebar, workspace,
+    tabs: workspace.getByRole("tablist", { name: "Workspace tabs" }).getByRole("tab"),
+    link: (name: RegExp) => sidebar.getByRole("link", { name }).first(),
+    showing: (name: string | RegExp) => expect(workspace.getByRole("tab", { selected: true })).toHaveAccessibleName(name),
+    thread: () => workspace.getByRole("tab", { name: "Thread", exact: true }).click(),
+  };
+}
+
+test("resource links open full workspace tabs while the sidebar stays simple", async ({ page, context, isMobile }, testInfo) => {
+  await threadWithResources(page, `browser-${Date.now()}`);
+  const { sidebar, workspace, tabs, link, showing, thread } = views(page);
+  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  await expect(sidebar.getByRole("tab")).toHaveCount(0);
+  const width = (await sidebar.boundingBox())!.width;
+  await link(/Workspace/).click();
+  await showing("Workspace");
+  await expect(tabs).toHaveCount(3); // Thread, resource index, Workspace
+  await expect(page.getByRole("main", { name: "Thread" })).toBeHidden();
+  const frame = page.frameLocator('iframe[title="Workspace"]');
+  await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
+  await expect(page.locator('iframe[title="Workspace"]')).toHaveAttribute("sandbox", /allow-same-origin/);
+  if (isMobile) await expect(sidebar).toBeHidden();
+  else expect((await sidebar.boundingBox())!.width).toBeCloseTo(width, 0);
+  await expect(page).toHaveURL(/resource=/);
+  const resourceUrl = page.url();
+  await page.screenshot({ path: testInfo.outputPath("workspace-view.png") });
+  if (isMobile) {
+    await page.getByRole("button", { name: "Toggle resources pane" }).click();
+    await expect(sidebar).toBeVisible();
+    await sidebar.getByRole("button", { name: "Close resources pane" }).click();
+  }
+  await page.reload();
+  await showing("Workspace");
+  await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
+  await thread();
+  await expect(page.getByLabel("Message composer")).toBeVisible();
+  await expect(page).not.toHaveURL(/resource=/);
+  await page.goBack();
+  await expect(page).toHaveURL(resourceUrl);
+  await showing("Workspace");
+  await page.goForward();
+  await showing("Thread");
+
+  await workspace.getByRole("tab", { name: "Resources", exact: true }).click();
+  const index = workspace.getByRole("region", { name: "All resources" });
+  await index.getByRole("searchbox", { name: "Find a resource" }).fill("octo/app");
+  await expect(index.getByRole("link")).toHaveCount(1);
+  await index.getByRole("link", { name: /octo\/app#7/ }).click({ modifiers: ["ControlOrMeta"] });
+  await showing("Resources");
+  await expect(tabs).toHaveCount(4);
+  expect(context.pages()).toHaveLength(1);
+  await workspace.getByRole("tab", { name: PR, exact: true }).click();
+  await showing(PR);
+  await expect(workspace.getByRole("heading", { name: PR })).toBeVisible();
+  await workspace.getByRole("button", { name: `Close ${PR}`, exact: true }).click();
+  await expect(tabs).toHaveCount(3);
+  if (!isMobile) {
+    await page.keyboard.press("Alt+Shift+t");
+    await showing(PR);
+    await expect(tabs).toHaveCount(4);
+    await page.keyboard.press("Alt+w");
+    await expect(tabs).toHaveCount(3);
+  }
+  await thread();
+  await workspace.getByRole("button", { name: "Close Workspace", exact: true }).click();
+  await showing("Thread");
+  await expect(page.getByLabel("Message composer")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("resource actions send work into the conversation and views have visible navigation", async ({ page, isMobile }) => {
+  await threadWithResources(page, `actions-${Date.now()}`);
+  const { sidebar, workspace, link, showing, thread } = views(page);
+  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  await link(/octo\/app#7/).click();
+  const quick = workspace.getByRole("group", { name: "Quick actions" });
+  for (const name of ["Merge", "Resolve", "Babysit", "Stack PR…", "View on GitHub"]) await expect(quick.getByRole("button", { name, exact: true })).toBeVisible();
+  // A sync acknowledgement can arrive while the user is pressing another tab.
+  let acknowledge!: () => void;
+  const acknowledgement = new Promise<void>((resolve) => { acknowledge = resolve; });
+  await page.route("**/api/sync/mutate", async (route) => {
+    if (route.request().postDataJSON()?.name === "sendMessage") await acknowledgement;
+    await route.continue();
+  });
+  await quick.getByRole("button", { name: "Babysit", exact: true }).click();
+  await showing("Thread");
+  await expect(page.getByRole("main", { name: "Thread" }).getByText(/until it is merged/).first()).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "waiting to sync" })).toBeVisible();
+  const prTab = workspace.getByRole("tab", { name: PR, exact: true });
+  await prTab.hover();
+  const beforeAck = (await prTab.boundingBox())!;
+  await page.mouse.down();
+  acknowledge();
+  await expect(page.getByRole("status").filter({ hasText: "waiting to sync" })).toHaveCount(0);
+  expect((await prTab.boundingBox())!.y).toBeCloseTo(beforeAck.y, 0);
+  await page.mouse.up();
+  await showing(PR);
+  await quick.getByRole("button", { name: "Stack PR…", exact: true }).click();
+  await expect(page.getByLabel("Message composer")).toHaveValue(/^Stack a new pull request/);
+  await expect(page.getByLabel("Message composer")).toBeFocused();
+  await page.getByLabel("Message composer").fill("");
+  // Navigating a resource link in the current tab adds a real back/forward history.
+  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  await link(/Workspace/).click();
+  await showing("Workspace");
+  const toolbar = workspace.getByRole("toolbar", { name: "View navigation" });
+  await toolbar.getByRole("button", { name: "Back", exact: true }).click();
+  await showing(PR);
+  await toolbar.getByRole("button", { name: "Forward", exact: true }).click();
+  await showing("Workspace");
+  await expect(toolbar.getByRole("button", { name: "Reload view" })).toBeEnabled();
+  await expect(toolbar.getByRole("button", { name: "Open in browser tab" })).toBeVisible();
+  await thread();
+  if (!isMobile) {
+    await sidebar.getByRole("button", { name: "Actions for octo/app#7", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: /^Resolve/ })).toBeVisible();
+    await page.keyboard.press("Escape");
+  }
+});
+
+
+test("an attached file opens its actual text as a safe workspace view", async ({ page, isMobile }) => {
+  await signInAs(page, `file-view-${Date.now()}`);
+  await send(page, "/exec printf '<h1>File body</h1>' > note.txt");
+  await expect(page.getByRole("log", { name: "Conversation" })).toContainText("Command finished");
+  await send(page, "@file:note.txt");
+  await expect(page.getByRole("log", { name: "Conversation" })).toContainText("Simulated reply:");
+  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  await page.getByRole("complementary", { name: "Resources" }).getByRole("link", { name: /note.txt/ }).click();
+  const frame = page.frameLocator('iframe[title="note.txt"]');
+  await expect(frame.getByText("<h1>File body</h1>", { exact: true })).toBeVisible();
+  await expect(frame.getByRole("heading", { name: "File body", exact: true })).toHaveCount(0);
+});

@@ -13,6 +13,7 @@ import {
   PanelLeft,
   Quote,
   RotateCcw,
+  Sparkles,
 } from "lucide-react";
 import { formatCompactTokens, formatDurationSeconds, formatUsd } from "../../domain/cost.ts";
 import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
@@ -25,9 +26,14 @@ import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
 import { snoozeEntries } from "./thread-menu.tsx";
 import { useActionShortcut } from "../keyboard/keyboard-context.ts";
 import { ICON_BUTTON_CLASS, IconButton, SectionIcon } from "../ui/icons.tsx";
+import { Swap } from "../ui/motion.tsx";
 
 interface ThreadPaneProps {
   readonly thread: ThreadSnapshot | null;
+  readonly emptyState?: "loading" | "unavailable";
+  /** The title is being regenerated: it shows as pending until the new one arrives. */
+  readonly retitling: boolean;
+  readonly onRegenerateTitle: () => void;
   readonly draft: string;
   readonly onDraftChange: (value: string) => void;
   readonly availableRepos: readonly GitHubRepoSummary[];
@@ -67,6 +73,7 @@ function normalizeSection(section: string): ThreadSection {
 
 export function ThreadPane(props: ThreadPaneProps) {
   const { thread } = props;
+  const heading = thread?.title ?? (props.emptyState === "loading" ? "Loading thread…" : props.emptyState === "unavailable" ? "Thread unavailable" : "New thread");
   const toggleThreadsShortcut = useActionShortcut("view.toggleThreads");
   const toggleResourcesShortcut = useActionShortcut("view.toggleResources");
   // Opening a thread loads ONLY this conversation (cached rows show instantly) and keeps it live
@@ -84,6 +91,8 @@ export function ThreadPane(props: ThreadPaneProps) {
   const activeRun = thread?.runs.find(
     (r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval",
   );
+  const latestRun = thread?.runs.at(-1);
+  const canContinue = !activeRun && (latestRun?.status === "failed" || latestRun?.status === "cancelled");
   const unresolved = thread?.lifecycle.unresolvedObligations ?? [];
   const threadSection = thread ? normalizeSection(thread.lifecycle.section) : "attention";
 
@@ -133,9 +142,27 @@ export function ThreadPane(props: ThreadPaneProps) {
             </button>
           )}
           {thread && <SectionIcon section={threadSection} tone="muted" className="size-5 md:size-4" />}
-          <h1 className="truncate text-base font-semibold tracking-tight text-foreground md:text-[0.9375rem]">
-            {thread ? thread.title : "New thread"}
+          <h1
+            title={thread?.title}
+            className={`min-w-0 line-clamp-2 text-base font-semibold leading-tight tracking-tight md:text-[0.9375rem] ${
+              props.retitling ? "animate-pulse text-muted" : "text-foreground"
+            }`}
+          >
+            <Swap value={heading}>{heading}</Swap>
           </h1>
+          {thread && (
+            <button
+              type="button"
+              aria-label="Regenerate title"
+              title={props.retitling ? "Writing a new title…" : "Regenerate title (R)"}
+              data-shortcut="thread.regenerateTitle"
+              disabled={props.retitling}
+              onClick={props.onRegenerateTitle}
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-default/60 hover:text-foreground disabled:cursor-default disabled:hover:bg-transparent"
+            >
+              <Sparkles aria-hidden="true" className={`size-3.5 ${props.retitling ? "animate-pulse text-accent" : ""}`} />
+            </button>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center">
@@ -243,13 +270,14 @@ export function ThreadPane(props: ThreadPaneProps) {
         <ChatConversation.Content className="min-h-full max-w-3xl gap-5">
           {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
-              {loadingConversation ? (
+              {loadingConversation || props.emptyState === "loading" ? (
                 <ChatLoader.Skeleton label="Loading conversation" className="w-full" />
               ) : (
                 <EmptyState className="items-center text-center">
                   <h2 className="text-2xl font-medium tracking-tight text-foreground md:text-xl">
-                    What are we working on?
+                    {props.emptyState === "unavailable" ? "This thread is not available to this account." : "What are we working on?"}
                   </h2>
+                  {props.emptyState === "unavailable" && <p className="mt-2 text-sm text-muted">Open a thread from the sidebar, or start a new one.</p>}
                 </EmptyState>
               )}
             </div>
@@ -308,6 +336,13 @@ export function ThreadPane(props: ThreadPaneProps) {
       </ChatConversation>
 
       <div className="shrink-0 bg-background px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6">
+        {conversation.error && <p role="alert" className="mb-2 text-sm text-danger">The conversation could not sync. <button className="underline" onClick={() => window.location.reload()}>Reconnect</button></p>}
+        {canContinue && (
+          <div className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-default/40 px-3 py-2 text-sm">
+            <span className="text-muted">{latestRun?.status === "cancelled" ? "Work was stopped." : "The last run couldn't finish."}</span>
+            <Button size="sm" variant="secondary" isDisabled={props.sending} onPress={() => props.onSendText("Continue the unfinished work from this thread. First inspect the current workspace and the last run's error. Preserve completed work and verify existing external changes before attempting them again.")}>Continue work</Button>
+          </div>
+        )}
         <ChatComposer
           draft={props.draft}
           onDraftChange={props.onDraftChange}

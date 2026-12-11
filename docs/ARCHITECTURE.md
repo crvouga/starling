@@ -1,6 +1,6 @@
 # Starling Architecture
 
-Starling is a thread-first, agent-native IDE on Cloudflare. The product model is three panes (**Threads | Thread | Resources**) and four thread statuses (**Attention, Working, Snoozed, Settled**). Everything below the UI is built from the smallest set of primitives that satisfies it:
+Starling is a thread-first, agent-native IDE on Cloudflare. The product model is three panes (**Threads | Workspace | Resources**), where the workspace switches between the thread conversation and resource views. Threads have four statuses (**Attention, Working, Snoozed, Settled**). Everything below the UI is built from the smallest set of primitives that satisfies it:
 
 - **Two app-owned Durable Object types**: `User` (the per-user relational database) and `Thread` (one conversation each). A third class, `ComputeHost`, is the Cloudflare Containers host for managed sandboxes; it owns no application data.
 - **One browser database**: a reactive SQLite (WASM, OPFS) replica per user, fed by one sync protocol with independent per-source revisions.
@@ -62,6 +62,12 @@ There is one deployment: a single Worker (`starling`, plus `starling-staging`) w
 
 ---
 
+## Browser navigation and continuity
+
+Threads and Resources remain the only work concepts. The workspace is presentation: its Thread tab holds the conversation and its resource tabs hold URL-based views. The right sidebar always holds a compact link/action list. `ResourceBrowser` owns tab chrome, `ResourcesPane` owns the list, and `ResourceViewer` remains the only iframe boundary. Authenticated standalone resources render attached text files or persisted command output. File reads use the owning user’s existing compute assignment, enforce the workspace boundary, and cap output at 256 KiB; browsing never acquires a lease. Untrusted content is escaped under a restrictive CSP.
+
+`workspace-location.ts` defines shareable thread/resource URLs; the React hook mirrors browser history without fetching domain data outside the replica. `workspace-state.ts` stores unsent drafts per user in local storage; send mutations retain the existing durable SQLite queue. Startup disables submission until the replica is ready. Reconnect restores previously unopened conversations, including revision-zero empty threads, and clears their stale offline errors.
+
 ## Browser sync
 
 The browser keeps **one** SQLite database per user. It is not a cache in front of a second store: UI state comes from typed queries over it (`useQuery`) and changes go through typed mutations (`useMutation`); there are no other client stores.
@@ -100,7 +106,7 @@ A **sandbox** is a logical identity (`sbx-…`, DNS-safe) created for a thread o
 
 | Backend | Where | Reached via |
 | --- | --- | --- |
-| `cloudflare` | Managed Cloudflare Sandboxes (`ComputeHost` container DO, scheduled by the DO) | DO RPC |
+| `cloudflare` | Managed Cloudflare Sandboxes (`ComputeHost` container DO, scheduled by the DO) | DO RPC for execution; DO `fetch` for previews |
 | `opensandbox` | The user's machine, running OpenSandbox | Cloudflare Tunnel hostname, protected by Access service token + a per-machine API key |
 
 ### Scheduling (User DO)
@@ -148,9 +154,11 @@ A checkpoint is taken at the end of a turn when the workspace is dirty, before a
 
 ## Previews
 
-A preview is just another resource of the thread's sandbox. URLs name the **logical** sandbox: `https://<sandboxId>-<port>.<PREVIEW_DOMAIN>/`. On each request the Worker resolves the sandbox's *current* assignment through the User DO and forwards over the execution port (HTTP and WebSocket upgrades, so HMR works), so the URL is stable across relocation between machines or clouds. A sandbox with no active lease answers `503` and does **not** allocate compute. Each preview has its own origin; the IDE shows it in the sandboxed Resource Viewer `<iframe>` (or a separate tab on ⌘/Ctrl-click), so preview JavaScript never runs on the IDE origin.
+A preview is just another resource of the thread's sandbox. URLs name the **logical** sandbox: `https://<sandboxId>-<port>-<PREVIEW_DOMAIN>/`. On each request the Worker resolves the sandbox's *current* assignment through the User DO and forwards over the execution port (HTTP and WebSocket upgrades, so HMR works), so the URL is stable across relocation between machines or clouds. A sandbox with no active lease answers `503` and does **not** allocate compute. Each preview has its own origin; the IDE shows it in a sandboxed Resource Viewer `<iframe>` (one per open resource view in the workspace) or in a separate browser tab, so preview JavaScript never runs on the IDE origin.
 
 Authentication: `POST /api/threads/:id/preview` (Clerk-authenticated) returns a URL carrying an HMAC ticket scoped to `(userId, sandboxId, port, expiry)`. The preview host exchanges it for a host-only `HttpOnly; Secure` cookie and strips it from the URL; the ticket is never forwarded into the sandbox.
+
+Starting a named process with a port associates its preview resource automatically, without storing a signed URL. Stopping the process updates that resource's state. Managed previews use the ComputeHost's HTTP `fetch` handler: a WebSocket upgrade response cannot be serialized through RPC. The adapter supplies the target port as internal metadata, which the host removes before forwarding the request.
 
 ---
 

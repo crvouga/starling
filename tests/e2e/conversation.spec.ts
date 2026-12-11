@@ -19,59 +19,6 @@ test.describe("Conversation flow (desktop)", () => {
     test.skip(testInfo.project.name !== "desktop-chromium", "one viewport is enough for conversation semantics");
   });
 
-  test("clicking a resource opens its URL in the viewer; ⌘/Ctrl-click opens a browser tab", async ({ page, context }, testInfo) => {
-    await signInAs(page, `e2e-viewer-${testInfo.project.name}`);
-    const main = page.locator('main[aria-label="Thread"]');
-    await send(page, "/exec echo viewer-resource");
-    await expect(main.getByText(/viewer-resource/).first()).toBeVisible({ timeout: 30_000 });
-
-    const resources = page.locator('aside[aria-label="Resources"]');
-    const workspace = resources.getByRole("link", { name: /Workspace/ }).first();
-    await expect(workspace).toBeVisible();
-
-    // Plain click: the resource page loads in the viewer beside the conversation.
-    await workspace.click();
-    const viewer = page.getByRole("region", { name: "Viewer: Workspace" });
-    await expect(viewer).toBeVisible();
-    const frame = page.frameLocator('iframe[title="Workspace"]');
-    await expect(frame.getByText("Resource ID:")).toBeVisible({ timeout: 10_000 });
-    await expect(page.locator("iframe")).toHaveAttribute("sandbox", /allow-same-origin/);
-    await expect(main).toBeVisible();
-
-    // Resizable like the sidebars: drag or arrow keys; double-click returns to an even split.
-    const handle = page.getByRole("separator", { name: "Resize resource viewer" });
-    const before = (await viewer.boundingBox())!.width;
-    const box = (await handle.boundingBox())!;
-    await page.mouse.move(box.x + box.width / 2, box.y + 200);
-    await page.mouse.down();
-    await page.mouse.move(box.x - 120, box.y + 200, { steps: 6 });
-    await page.mouse.up();
-    // Grows until the conversation reaches its minimum width (360px).
-    await expect.poll(async () => (await viewer.boundingBox())!.width).toBeGreaterThan(before + 40);
-    expect((await main.boundingBox())!.width).toBeGreaterThanOrEqual(356);
-    await handle.focus();
-    await page.keyboard.press("ArrowRight");
-    await handle.press("ArrowRight");
-    await expect.poll(async () => (await handle.getAttribute("aria-valuenow")) !== null).toBe(true);
-    const narrowed = Number(await handle.getAttribute("aria-valuenow"));
-    expect(narrowed).toBeLessThan((await viewer.boundingBox())!.width + 40);
-    await handle.dblclick();
-    await expect.poll(async () => Math.abs((await viewer.boundingBox())!.width - before)).toBeLessThan(4);
-
-    // Esc (focus in the viewer chrome) or the close button dismisses it.
-    await viewer.getByRole("button", { name: "Close viewer" }).click();
-    await expect(viewer).toHaveCount(0);
-
-    // Command/Ctrl-click: a new browser tab, no viewer.
-    const popup = context.waitForEvent("page");
-    await workspace.click({ modifiers: ["ControlOrMeta"] });
-    const tab = await popup;
-    await tab.waitForLoadState();
-    expect(tab.url()).toContain("/resources/");
-    await expect(viewer).toHaveCount(0);
-    await tab.close();
-  });
-
   test("steps collapse into one quiet line and the assistant has no persona byline", async ({ page }, testInfo) => {
     await signInAs(page, `e2e-steps-${testInfo.project.name}`);
     const main = page.locator('main[aria-label="Thread"]');
@@ -127,6 +74,9 @@ test.describe("Conversation flow (desktop)", () => {
     await expect(error).toBeVisible({ timeout: 20_000 });
     await expect(error).toContainText("Simulated model failure");
 
+    await main.getByRole("button", { name: "Continue work", exact: true }).click();
+    await expect(main.getByRole("button", { name: "Continue work", exact: true })).toHaveCount(0);
+    await expect(main.getByText(/Simulated reply: Continue the unfinished work/)).toBeVisible();
     await send(page, "after the failure");
     await expect(main.getByText("Simulated reply: after the failure")).toBeVisible({ timeout: 20_000 });
     // Chronological: the error sits between the failed turn and the next one.
