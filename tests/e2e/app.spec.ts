@@ -106,11 +106,10 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
         expect(box.y).toBeGreaterThan(threadsBox2.y + threadsBox2.height - 80);
       }
 
-      // Resources: Attention and Settled only.
-      const resourceSections = resourcesAside.getByRole("navigation", { name: "Resource sections" });
-      await expect(resourceSections.getByRole("region", { name: "Working" })).toHaveCount(0);
-      await expect(resourceSections.getByRole("region", { name: "Snoozed" })).toHaveCount(0);
-      await expect(resourceSections.getByRole("region", { name: "Settled" })).toHaveCount(1);
+      // Resources: only a tab strip, whose first tab is the list. No sections.
+      await expect(resourcesAside.getByRole("tab")).toHaveCount(1);
+      await expect(resourcesAside.getByRole("tab", { name: /^Resources/ })).toHaveAttribute("aria-selected", "true");
+      await expect(resourcesAside.getByText(/^(Attention|Working|Snoozed|Settled)$/)).toHaveCount(0);
     } else {
       // Both panes start closed on mobile and open as drawers from their own edge.
       await expect(threadsAside).toBeHidden();
@@ -179,11 +178,10 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
       await resourcesToggle.click();
       await expect(resourcesAside).toBeVisible();
     }
-    // The sandbox appears as an ordinary "Workspace" resource and, while associated, stays in Attention.
-    const resAttention = resourcesAside
-      .getByRole("navigation", { name: "Resource sections" })
-      .getByRole("region", { name: "Attention" });
-    await expect(resAttention.getByText("Workspace")).toBeVisible();
+    // The sandbox appears as an ordinary "Workspace" resource in the list.
+    await expect(
+      resourcesAside.getByRole("list", { name: "Associated resources" }).getByText("Workspace"),
+    ).toBeVisible();
     await expect(page.locator("iframe")).toHaveCount(0);
     if (isMobile) await resourcesAside.getByRole("button", { name: "Close resources pane" }).click();
 

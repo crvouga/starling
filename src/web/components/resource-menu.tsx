@@ -46,14 +46,14 @@ export function quickActionIcon(id: ResourceQuickActionId): IconComponent {
 }
 
 /**
- * The menu of a resource, the same everywhere it appears (the Resources pane row, the viewer's index
- * and toolbar): how to open it, its quick actions, then how to manage it in the thread.
+ * The menu of a resource, the same everywhere it appears (the Resources pane's list, a resource tab's
+ * menu): how to open it, its quick actions, then how to manage it in the thread.
  */
 export function buildResourceMenu(params: {
   readonly resource: ResourceAssociation;
   readonly threadId: string;
   readonly opener: ResourceOpener;
-  /** Leave out "Open" / "Open in new tab" where the resource is already open (its own viewer tab). */
+  /** Leave out "Open" / "Open in new tab" where the resource is already open (its own tab). */
   readonly navigation?: boolean;
   readonly onNotice?: (notice: string) => void;
 }): MenuEntry[] {

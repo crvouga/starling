@@ -21,11 +21,10 @@ import {
   forgetResource,
   goBack,
   goForward,
-  newTab,
   openResource,
   reopenClosedTab,
   selectTabAt,
-  setViewerVisible,
+  showIndex,
   type ViewerTabs,
 } from "../domain/viewer-tabs.ts";
 import { DEFAULT_USER_PREFERENCES } from "../domain/types.ts";
@@ -70,7 +69,6 @@ import {
   type ActionHandlers,
 } from "./keyboard/keyboard-context.ts";
 import { primaryShortcut } from "./keyboard/catalog.ts";
-import { ResourceViewer } from "./components/ResourceViewer.tsx";
 import { isSignedPreview, ResourceOpenerContext, type ResourceOpener } from "./resource-opener.ts";
 import { useViewerPages, useViewerTabs } from "./viewer-state.ts";
 import { KeyboardProvider } from "./keyboard/KeyboardProvider.tsx";
@@ -672,7 +670,15 @@ function afterPaint(fn: () => void): void {
 /** Focuses a pane's best row right away when the pane is already mounted, otherwise once it has rendered. */
 function focusPane(label: "Threads" | "Resources"): void {
   const find = () => document.querySelector<HTMLElement>(`aside[aria-label="${label}"]`);
-  if (!focusPaneItem(find())) afterPaint(() => focusPaneItem(find()));
+  // A pane whose list is not in front (Resources showing a resource tab) takes focus on that tab.
+  const focus = () => {
+    const pane = find();
+    if (focusPaneItem(pane)) return true;
+    const tab = pane?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    tab?.focus();
+    return Boolean(tab);
+  };
+  if (!focus()) afterPaint(focus);
 }
 
 function WorkspaceShell(props: WorkspaceProps) {
@@ -757,14 +763,16 @@ function WorkspaceShell(props: WorkspaceProps) {
   // Active thread & usage summary read straight from local SQLite WASM (<1ms, zero network request!)
   const activeThread = useQuery(getThreadSnapshot, { threadId: selectedThreadId }, null);
 
-  // ---- Resource Viewer: a browser for the thread's resources, with its own tabs per thread ----
+  // ---- Resources pane: a tab strip per thread (the index, then one tab per open resource) ----
   const viewer = useViewerTabs();
   const updateViewerTabs = viewer.update;
   const viewerTabs = viewer.tabsFor(selectedThreadId);
-  const threadResources =
-    activeThread && activeThread.id === selectedThreadId ? activeThread.resources : NO_RESOURCES;
+  /** The selected thread once it has loaded (never the thread just left). */
+  const paneThread = activeThread && activeThread.id === selectedThreadId ? activeThread : null;
+  const threadResources = paneThread ? paneThread.resources : NO_RESOURCES;
   const viewerPages = useViewerPages(selectedThreadId, threadResources, viewerTabs);
-  const viewerShown = selectedThreadId !== null && viewerTabs.visible && viewerTabs.tabs.length > 0;
+  /** A resource tab is in front (not the index): the pane needs the room of a page, not of a list. */
+  const pageInFront = selectedThreadId !== null && activeResourceId(viewerTabs) !== null;
   const changeViewerTabs = useCallback(
     (transition: (tabs: ViewerTabs) => ViewerTabs) => {
       if (selectedThreadId) updateViewerTabs(selectedThreadId, transition);
@@ -792,14 +800,18 @@ function WorkspaceShell(props: WorkspaceProps) {
   const resourceOpener = useMemo<ResourceOpener>(
     () => ({
       open(resource, threadId, mode = "current") {
-        // On phones the viewer covers the screen; get the resources drawer out of its way.
-        setMobileResourcesOpen(false);
+        // Wherever the resource was clicked (the conversation, the palette), its tab is in the Resources pane.
+        if (isDesktopSidebars) setRightSidebarOpen(true);
+        else {
+          setMobileThreadsOpen(false);
+          setMobileResourcesOpen(true);
+        }
         updateViewerTabs(threadId, (tabs) => openResource(tabs, resource.id, mode));
       },
       openInBrowser: openResourceInBrowser,
       runAction: (resource, threadId, action) => runQuickActionRef.current(resource, threadId, action),
     }),
-    [updateViewerTabs, openResourceInBrowser],
+    [updateViewerTabs, openResourceInBrowser, isDesktopSidebars],
   );
   const usageSummary = useQuery(getUsageSummary, NO_PARAMS, null);
 
@@ -931,15 +943,14 @@ function WorkspaceShell(props: WorkspaceProps) {
     };
   }, [activeDrag]);
 
-  // Space between the open sidebars, shared by the thread and the viewer.
+  // The Resources pane has two widths: a sidebar while its index is in front, and — when a resource
+  // tab is — a share of the space right of the Threads sidebar (half by default, the thread keeps its minimum).
   // Each resize handle is 6px wide with -2px margins on both sides, so it takes 2px of the row.
-  const centerWidth =
-    workspaceRowWidth -
-    (isDesktopSidebars && leftSidebarOpen ? leftWidth + 2 : 0) -
-    (isDesktopSidebars && rightSidebarOpen ? rightWidth + 2 : 0) -
-    (isDesktopSidebars && viewerShown ? 2 : 0);
+  const centerWidth = workspaceRowWidth - (isDesktopSidebars && leftSidebarOpen ? leftWidth + 2 : 0) - 2;
   const viewerMaxWidth = Math.max(VIEWER_MIN_WIDTH, centerWidth - THREAD_MIN_WIDTH);
   const shownViewerWidth = clamp(viewerWidth ?? centerWidth / 2, VIEWER_MIN_WIDTH, viewerMaxWidth);
+  const pageWidthInUse = pageInFront && workspaceRowWidth > 0;
+  const resourcesPaneWidth = pageWidthInUse ? shownViewerWidth : rightWidth;
 
   useEffect(() => {
     try {
@@ -1082,7 +1093,21 @@ function WorkspaceShell(props: WorkspaceProps) {
     focusPane("Resources");
   }, [isDesktopSidebars]);
 
+  /** ⌘T: the index is the new-tab page. Opens the pane on it, keyboard on its list. */
+  const showResourcesIndex = useCallback(() => {
+    changeViewerTabs(showIndex);
+    if (isDesktopSidebars) setRightSidebarOpen(true);
+    else {
+      setMobileThreadsOpen(false);
+      setMobileResourcesOpen(true);
+    }
+    // The list is on screen only once the index is in front.
+    afterPaint(() => focusPane("Resources"));
+  }, [changeViewerTabs, isDesktopSidebars]);
+
   const openAddResourceMenu = useCallback(() => {
+    // "Add resource" lives at the end of the index.
+    changeViewerTabs(showIndex);
     if (isDesktopSidebars) setRightSidebarOpen(true);
     else {
       setMobileThreadsOpen(false);
@@ -1091,21 +1116,7 @@ function WorkspaceShell(props: WorkspaceProps) {
     afterPaint(() =>
       document.querySelector<HTMLElement>('[data-shortcut="resources.add"]')?.click(),
     );
-  }, [isDesktopSidebars]);
-
-  const toggleViewer = useCallback(() => {
-    setMobileResourcesOpen(false);
-    changeViewerTabs((tabs) => setViewerVisible(tabs, !(tabs.visible && tabs.tabs.length > 0)));
-  }, [changeViewerTabs]);
-
-  // When the viewer goes away (its last tab closed) while it held the keyboard, the composer takes over.
-  const viewerWas = useRef({ shown: viewerShown, threadId: selectedThreadId });
-  useEffect(() => {
-    const before = viewerWas.current;
-    viewerWas.current = { shown: viewerShown, threadId: selectedThreadId };
-    if (!before.shown || viewerShown || before.threadId !== selectedThreadId) return;
-    if (document.activeElement === null || document.activeElement === document.body) focusComposer();
-  }, [viewerShown, selectedThreadId, focusComposer]);
+  }, [isDesktopSidebars, changeViewerTabs]);
 
   const toggleZenMode = useCallback(() => {
     if (!isDesktopSidebars) return;
@@ -1187,13 +1198,6 @@ function WorkspaceShell(props: WorkspaceProps) {
         shortcut: primaryShortcut("view.toggleResources"),
         onSelect: handleToggleResourcesSidebar,
       },
-      {
-        id: "toggle-viewer",
-        label: "Toggle Resource Viewer",
-        shortcut: primaryShortcut("view.toggleViewer"),
-        disabled: selectedThreadId === null,
-        onSelect: toggleViewer,
-      },
       { id: "zen", label: "Toggle Zen mode", shortcut: primaryShortcut("view.zen"), onSelect: toggleZenMode },
       { id: "sep-view", type: "separator" },
       { id: "theme", label: "Toggle Light/Dark theme", shortcut: primaryShortcut("view.theme"), onSelect: handleToggleTheme },
@@ -1201,7 +1205,7 @@ function WorkspaceShell(props: WorkspaceProps) {
       { id: "usage", label: "Usage & limits", shortcut: primaryShortcut("app.usage"), onSelect: () => openSettings("usage") },
       { id: "settings", label: "Open Settings", shortcut: primaryShortcut("app.settings"), onSelect: () => openSettings("account") },
     ],
-    [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleViewer, selectedThreadId, toggleZenMode, handleToggleTheme, keyboard],
+    [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleZenMode, handleToggleTheme, keyboard],
   );
 
   const activeSection: ThreadSection | null = activeThread
@@ -1227,7 +1231,8 @@ function WorkspaceShell(props: WorkspaceProps) {
     ];
   }, [activeThread, activeSection, viewMenuEntries, reactivateMut, snoozeThread, unsnoozeMut, handleNewThread]);
 
-  const canUseViewer = selectedThreadId !== null;
+  // The Resources pane's tabs answer to a browser's keys while the pane is open on a thread.
+  const tabsShown = selectedThreadId !== null && (isDesktopSidebars ? rightSidebarOpen : mobileResourcesOpen);
   const hasActiveRun = Boolean(
     activeThread?.runs.some(
       (r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval",
@@ -1309,39 +1314,42 @@ function WorkspaceShell(props: WorkspaceProps) {
       enabled: Boolean(pendingApproval),
     },
     "resources.add": { run: openAddResourceMenu },
-    // The viewer answers to a browser's keys. Disabled ones fall through to the browser itself.
-    "viewer.newTab": { run: () => changeViewerTabs(newTab), enabled: canUseViewer },
-    "viewer.closeTab": { run: () => changeViewerTabs(closeTab), enabled: viewerShown },
+    // The Resources pane answers to a browser's keys. Disabled ones fall through to the browser itself.
+    "viewer.newTab": { run: showResourcesIndex },
+    "viewer.closeTab": { run: () => changeViewerTabs(closeTab), enabled: tabsShown && pageInFront },
     "viewer.reopenTab": {
-      run: () => changeViewerTabs(reopenClosedTab),
-      enabled: canUseViewer && viewerTabs.closed.length > 0,
+      run: () => {
+        if (isDesktopSidebars) setRightSidebarOpen(true);
+        else setMobileResourcesOpen(true);
+        changeViewerTabs(reopenClosedTab);
+      },
+      enabled: selectedThreadId !== null && viewerTabs.closed.length > 0,
     },
     "viewer.nextTab": {
       run: () => changeViewerTabs((tabs) => cycleTab(tabs, 1)),
-      enabled: viewerShown && viewerTabs.tabs.length > 1,
+      enabled: tabsShown && viewerTabs.tabs.length > 0,
     },
     "viewer.prevTab": {
       run: () => changeViewerTabs((tabs) => cycleTab(tabs, -1)),
-      enabled: viewerShown && viewerTabs.tabs.length > 1,
+      enabled: tabsShown && viewerTabs.tabs.length > 0,
     },
     "viewer.selectTab": {
       run: (shortcut) => {
         const position = Number(/(\d)$/.exec(typeof shortcut === "string" ? shortcut : "")?.[1]);
         if (position) changeViewerTabs((tabs) => selectTabAt(tabs, position));
       },
-      enabled: viewerShown,
+      enabled: tabsShown,
     },
-    // Always taken while the viewer shows, so ⌘[ can never walk the browser out of Starling.
-    "viewer.back": { run: () => changeViewerTabs(goBack), enabled: viewerShown },
-    "viewer.forward": { run: () => changeViewerTabs(goForward), enabled: viewerShown },
+    // Always taken while a resource tab is in front, so ⌘[ can never walk the browser out of Starling.
+    "viewer.back": { run: () => changeViewerTabs(goBack), enabled: tabsShown && pageInFront },
+    "viewer.forward": { run: () => changeViewerTabs(goForward), enabled: tabsShown && pageInFront },
     "viewer.reload": {
       run: () => {
         const resourceId = activeResourceId(viewerTabs);
         if (resourceId) viewerPages.reload(resourceId);
       },
-      enabled: viewerShown && activeResourceId(viewerTabs) !== null,
+      enabled: tabsShown && pageInFront,
     },
-    "view.toggleViewer": { run: toggleViewer, enabled: canUseViewer },
     "view.toggleThreads": { run: handleToggleThreadsSidebar },
     "view.toggleResources": { run: handleToggleResourcesSidebar },
     "view.zen": { run: toggleZenMode, enabled: isDesktopSidebars },
@@ -1447,7 +1455,6 @@ function WorkspaceShell(props: WorkspaceProps) {
             const spacer = current.length > 0 && !/\s$/.test(current) ? "\n" : "";
             return { ...prev, [threadId]: `${current}${spacer}${effect.text}` };
           });
-          if (!isDesktopSidebars) updateViewerTabs(threadId, (tabs) => setViewerVisible(tabs, false));
           focusComposer();
           return null;
         }
@@ -1764,70 +1771,47 @@ function WorkspaceShell(props: WorkspaceProps) {
             }}
           />
 
-          {/* Resource Viewer: beside the conversation on desktop, full screen on mobile */}
-          {viewerShown && isDesktopSidebars && (
-            <ResizeHandle
-              label="Resize resource viewer"
-              side="right"
-              value={shownViewerWidth}
-              min={VIEWER_MIN_WIDTH}
-              max={viewerMaxWidth}
-              dragging={activeDrag === "viewer"}
-              onPointerStart={(clientX) => startResize("viewer", clientX)}
-              onAdjust={(delta) => setViewerWidth(clamp(shownViewerWidth + delta, VIEWER_MIN_WIDTH, viewerMaxWidth))}
-              onReset={() => setViewerWidth(null)}
-            />
-          )}
-          {viewerShown && selectedThreadId && (
-            <ResourceViewer
-              key={selectedThreadId}
-              threadId={selectedThreadId}
-              tabs={viewerTabs}
-              resources={threadResources}
-              resourcesReady={activeThread !== null && activeThread.id === selectedThreadId}
-              restored={viewer.isRestored(selectedThreadId)}
-              pages={viewerPages.pages}
-              compact={!isDesktopSidebars}
-              style={isDesktopSidebars && workspaceRowWidth > 0 ? { width: `${shownViewerWidth}px` } : undefined}
-              className={
-                isDesktopSidebars
-                  ? workspaceRowWidth > 0
-                    ? "shrink-0"
-                    : "flex-1"
-                  : "fixed inset-0 z-40"
-              }
-              onChangeTabs={changeViewerTabs}
-              onReload={viewerPages.reload}
-              onExit={focusComposer}
-            />
-          )}
-
-          {/* Pane 3: Resources (Desktop resizable column — exact right-hand mirror of Threads sidebar) */}
+          {/* Pane 3: Resources — a tab strip. A sidebar while its index is in front; as wide as a page needs when a resource tab is. */}
           {isDesktopSidebars && rightSidebarOpen && (
             <>
-              <ResizeHandle
-                label="Resize resources sidebar"
-                side="right"
-                value={rightWidth}
-                min={RIGHT_MIN_WIDTH}
-                max={RIGHT_MAX_WIDTH}
-                dragging={activeDrag === "right"}
-                onPointerStart={(clientX) => startResize("right", clientX)}
-                onAdjust={(delta) =>
-                  setRightWidth((prev) => clamp(prev + delta, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH))
-                }
-                onReset={() => setRightWidth(RIGHT_DEFAULT_WIDTH)}
-              />
+              {pageWidthInUse ? (
+                <ResizeHandle
+                  label="Resize resources sidebar"
+                  side="right"
+                  value={shownViewerWidth}
+                  min={VIEWER_MIN_WIDTH}
+                  max={viewerMaxWidth}
+                  dragging={activeDrag === "viewer"}
+                  onPointerStart={(clientX) => startResize("viewer", clientX)}
+                  onAdjust={(delta) => setViewerWidth(clamp(shownViewerWidth + delta, VIEWER_MIN_WIDTH, viewerMaxWidth))}
+                  onReset={() => setViewerWidth(null)}
+                />
+              ) : (
+                <ResizeHandle
+                  label="Resize resources sidebar"
+                  side="right"
+                  value={rightWidth}
+                  min={RIGHT_MIN_WIDTH}
+                  max={RIGHT_MAX_WIDTH}
+                  dragging={activeDrag === "right"}
+                  onPointerStart={(clientX) => startResize("right", clientX)}
+                  onAdjust={(delta) =>
+                    setRightWidth((prev) => clamp(prev + delta, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH))
+                  }
+                  onReset={() => setRightWidth(RIGHT_DEFAULT_WIDTH)}
+                />
+              )}
               <div
-                style={{ width: `${rightWidth}px` }}
+                style={{ width: `${resourcesPaneWidth}px` }}
                 className="flex h-full shrink-0 overflow-hidden"
               >
                 <ResourcesPane
-                  thread={activeThread}
+                  thread={paneThread}
+                  tabs={viewerTabs}
+                  pages={viewerPages.pages}
+                  onChangeTabs={changeViewerTabs}
+                  onReload={viewerPages.reload}
                   onClose={() => setRightSidebarOpen(false)}
-                  viewerTabCount={viewerTabs.tabs.length}
-                  viewerOpen={viewerShown}
-                  onToggleViewer={toggleViewer}
                   onSendIntent={(text) => {
                     void handleSendMessage("send", text);
                   }}
@@ -1846,11 +1830,12 @@ function WorkspaceShell(props: WorkspaceProps) {
                 <Drawer.Content placement="right">
                   <Drawer.Dialog className="h-full w-[88vw] max-w-96 rounded-none p-0">
                     <ResourcesPane
-                      thread={activeThread}
+                      thread={paneThread}
+                      tabs={viewerTabs}
+                      pages={viewerPages.pages}
+                      onChangeTabs={changeViewerTabs}
+                      onReload={viewerPages.reload}
                       onClose={() => setMobileResourcesOpen(false)}
-                      viewerTabCount={viewerTabs.tabs.length}
-                      viewerOpen={viewerShown}
-                      onToggleViewer={toggleViewer}
                       onSendIntent={(text) => {
                         setMobileResourcesOpen(false);
                         void handleSendMessage("send", text);

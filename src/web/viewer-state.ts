@@ -36,15 +36,13 @@ function writeStoredTabs(threadId: string, tabs: ViewerTabs): void {
 }
 
 export interface ViewerTabsStore {
-  /** The viewer tabs of a thread (empty for no thread). */
+  /** The Resources pane tabs of a thread (just the index for no thread). */
   readonly tabsFor: (threadId: string | null) => ViewerTabs;
-  /** True while a thread's tabs are still exactly what the last session left (nothing done yet). */
-  readonly isRestored: (threadId: string | null) => boolean;
   /** Applies one of the pure transitions in `domain/viewer-tabs.ts` to a thread's tabs. */
   readonly update: (threadId: string, transition: (tabs: ViewerTabs) => ViewerTabs) => void;
 }
 
-/** Each thread keeps its own viewer tabs, like each browser window keeps its own. */
+/** Each thread keeps its own Resources pane tabs, like each browser window keeps its own. */
 export function useViewerTabs(): ViewerTabsStore {
   const [byThread, setByThread] = useState<Readonly<Record<string, ViewerTabs>>>({});
   // Threads read from storage but not changed yet.
@@ -79,9 +77,7 @@ export function useViewerTabs(): ViewerTabsStore {
     for (const [threadId, tabs] of Object.entries(byThread)) writeStoredTabs(threadId, tabs);
   }, [byThread]);
 
-  const isRestored = useCallback((threadId: string | null) => threadId === null || !(threadId in byThread), [byThread]);
-
-  return { tabsFor, isRestored, update };
+  return { tabsFor, update };
 }
 
 // ---------------------------------------------------------------------------
@@ -164,7 +160,7 @@ export function useViewerPages(
     });
   }, []);
 
-  const wanted = tabs.visible ? activeResourceId(tabs) : null;
+  const wanted = activeResourceId(tabs);
   const resource = wanted ? resources.find((r) => r.id === wanted) : undefined;
   const href = threadId && resource ? resolveResourceDestinationUrl(resource, threadId) : null;
   const resourceRef = useRef(resource);

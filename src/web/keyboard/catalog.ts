@@ -17,7 +17,7 @@
 
 import { isBrowserUnreachable } from "./keymap.ts";
 
-export type ActionGroup = "Navigate" | "Threads" | "Thread" | "Resources" | "Viewer" | "View" | "Help";
+export type ActionGroup = "Navigate" | "Threads" | "Thread" | "Resources" | "View" | "Help";
 
 export interface ActionDef {
   readonly id: string;
@@ -183,73 +183,73 @@ export const ACTIONS = [
     shortcuts: ["mod+shift+a", "a"],
   },
 
-  // ---- Viewer: a browser for the thread's resources, with a browser's keys ----
+  // ---- The Resources pane's tabs, with a browser's keys ----
   {
     id: "viewer.newTab",
-    title: "New tab",
-    description: "Open the Resources index in a new viewer tab",
-    group: "Viewer",
+    title: "All resources (new tab)",
+    description: "Go to the first tab of the Resources pane: the list of every resource",
+    group: "Resources",
     shortcuts: ["mod+t", "alt+t"],
   },
   {
     id: "viewer.closeTab",
     title: "Close tab",
-    description: "Close the current viewer tab",
-    group: "Viewer",
+    description: "Close the resource tab in front",
+    group: "Resources",
     shortcuts: ["mod+w", "alt+w"],
   },
   {
     id: "viewer.reopenTab",
     title: "Reopen closed tab",
-    description: "Bring back the viewer tab you closed last",
-    group: "Viewer",
+    description: "Bring back the resource tab you closed last",
+    group: "Resources",
     shortcuts: ["mod+shift+t", "alt+shift+t"],
   },
   {
     id: "viewer.nextTab",
     title: "Next tab",
-    description: "Move to the viewer tab on the right",
-    group: "Viewer",
+    description: "Move to the tab on the right in the Resources pane",
+    group: "Resources",
     shortcuts: ["mod+shift+]", "mod+alt+arrowright", "ctrl+tab"],
     hiddenFromPalette: true,
   },
   {
     id: "viewer.prevTab",
     title: "Previous tab",
-    description: "Move to the viewer tab on the left",
-    group: "Viewer",
+    description: "Move to the tab on the left in the Resources pane",
+    group: "Resources",
     shortcuts: ["mod+shift+[", "mod+alt+arrowleft", "ctrl+shift+tab"],
     hiddenFromPalette: true,
   },
   {
     id: "viewer.selectTab",
     title: "Go to tab 1–8, or the last tab",
-    description: "Jump to a viewer tab by its position",
-    group: "Viewer",
+    description: "Jump to a tab of the Resources pane by its position (1 is the list of all resources)",
+    group: "Resources",
     shortcuts: ["mod+1", "mod+2", "mod+3", "mod+4", "mod+5", "mod+6", "mod+7", "mod+8", "mod+9"],
     hiddenFromPalette: true,
   },
   {
     id: "viewer.back",
     title: "Back",
-    description: "Go back in the current viewer tab",
-    group: "Viewer",
+    description: "Go back in the resource tab in front",
+    group: "Resources",
     shortcuts: ["mod+["],
     hiddenFromPalette: true,
   },
   {
     id: "viewer.forward",
     title: "Forward",
-    description: "Go forward in the current viewer tab",
-    group: "Viewer",
+    description: "Go forward in the resource tab in front",
+    group: "Resources",
     shortcuts: ["mod+]"],
     hiddenFromPalette: true,
   },
   {
     id: "viewer.reload",
     title: "Reload tab",
-    description: "Reload the page in the current viewer tab",
-    group: "Viewer",
+    description: "Reload the page of the resource tab in front",
+    group: "Resources",
     shortcuts: ["mod+r"],
     hiddenFromPalette: true,
   },
@@ -268,13 +268,6 @@ export const ACTIONS = [
     description: "Show or hide the right Resources pane",
     group: "View",
     shortcuts: ["mod+alt+b"],
-  },
-  {
-    id: "view.toggleViewer",
-    title: "Toggle Resource Viewer",
-    description: "Show or hide the viewer beside the conversation (its tabs stay open)",
-    group: "View",
-    shortcuts: ["mod+j"],
   },
   {
     id: "view.zen",
@@ -364,7 +357,6 @@ export const ACTION_GROUP_ORDER: readonly ActionGroup[] = [
   "Threads",
   "Thread",
   "Resources",
-  "Viewer",
   "View",
   "Help",
 ];
@@ -373,7 +365,7 @@ export const ACTION_GROUP_ORDER: readonly ActionGroup[] = [
 export const LIST_SHORTCUTS: readonly { readonly keys: string; readonly label: string }[] = [
   { keys: "↑ ↓ / J K", label: "Move through rows" },
   { keys: "Home / End", label: "First / last row" },
-  { keys: "Enter", label: "Open (Threads: open + focus composer, Resources: open in the viewer; ⌘Enter opens a new viewer tab)" },
+  { keys: "Enter", label: "Open (Threads: open + focus composer, Resources: open in a tab; ⌘Enter opens a new tab)" },
   { keys: "Space", label: "Peek thread without leaving the list" },
   { keys: "← →", label: "Collapse / expand a section" },
   { keys: "E", label: "Settle or reopen the focused thread" },

@@ -10,7 +10,7 @@ Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **
 
 1. **Sign in with GitHub** — Single sign-in via Clerk (`app_3NDv5ePG46m06SIFWzAEdUqx9oY`) authenticates your session and authorizes GitHub access (`repo`, `workflow`, `read:org`, `read:user`, `user:email`). Zero API keys to paste.
 2. **Create a thread** — Click **+** (or press `⌘N`; `⌘⇧O` in a browser tab) and optionally attach stateful resources inline (`@repo:owner/name`, `@pr:owner/name#12`, `@issue:owner/name#7`, `@file:src/app.ts`, `@emulator:postgres`, `@url:https://...`).
-3. **Send a message** — Built-in **Cloudflare Workers AI** (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`) begins working immediately with live streaming, deterministic thread status tracking, and resources that open in a tabbed viewer beside the conversation (⌘-click for a background tab).
+3. **Send a message** — Built-in **Cloudflare Workers AI** (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`) begins working immediately with live streaming, deterministic thread status tracking, and resources that open in tabs of the Resources pane beside the conversation (⌘-click for a background tab).
 
 ---
 
@@ -54,12 +54,11 @@ Every workspace action is reachable without a mouse, with the shortcuts you alre
 | `⌘B` · `⌘⌥B` · `⌘\` | Toggle Threads · Resources · Zen mode (hide both) |
 | `⌘,` · `⌘⇧U` · `⌘⇧L` | Settings · Usage · light/dark theme |
 | `Enter` / `⌘Enter` / `Esc` (composer) | Send or queue · steer · leave composer for the conversation |
-| `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists (`Enter` opens a resource in the viewer, `⌘Enter` in a new viewer tab) |
+| `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists (`Enter` opens a resource in a tab, `⌘Enter` in a new tab) |
 | `V`, `F`, `B`, `S`, `P`, `I`, `C` (on a resource) | Its quick actions: view, fix or resolve, babysit, stack PR, new PR, new issue, copy link |
-| `⌘J` | Show or hide the Resource Viewer (its tabs stay) |
-| `⌘T` · `⌘W` · `⌘⇧T` (`⌥T` · `⌥W` · `⌥⇧T` in a browser tab) | Viewer: new tab (the Resources index) · close tab · reopen closed tab |
-| `⌘⇧]` / `⌘⇧[` (or `Ctrl+Tab`) · `⌘1`…`⌘9` | Viewer: next / previous tab · tab by position (`⌘9` is the last) |
-| `⌘[` · `⌘]` · `⌘R` | Viewer: back · forward · reload |
+| `⌘T` · `⌘W` · `⌘⇧T` (`⌥T` · `⌥W` · `⌥⇧T` in a browser tab) | Resources pane: the list of all resources (its first tab) · close tab · reopen closed tab |
+| `⌘⇧]` / `⌘⇧[` (or `Ctrl+Tab`) · `⌘1`…`⌘9` | Resources pane: next / previous tab · tab by position (`⌘1` is the list, `⌘9` the last) |
+| `⌘[` · `⌘]` · `⌘R` | Resource tab: back · forward · reload |
 
 On macOS `⌘` and `⌥` are shown; elsewhere they are `Ctrl` and `Alt`. Single-key aliases (`C` new, `E` settle, `S` snooze, `T` quick open, `G T` / `G R` focus, `[` `]`, `?`) only fire when you are not typing in a text field and no dialog or menu is open. Only one row per list is in the Tab order, so `Tab` hops between panes instead of walking every thread.
 
@@ -72,8 +71,8 @@ On macOS `⌘` and `⌥` are shown; elsewhere they are `Ctrl` and `Alt`. Single-
 - **Logical sandboxes, two compute backends** (`src/compute/`): a sandbox exists only when a thread first needs execution and is independent of where it runs: managed Cloudflare Sandboxes or the user's own OpenSandbox machine (Settings -> Compute -> Connect Machine, one `curl | docker compose` command, no daemon). The `User` Durable Object schedules and fences leases; portable R2 checkpoints move work between any two backends.
 - **Zero idle compute**: no polling or heartbeats; alarms only for concrete deadlines; sandboxes checkpoint and release when idle; spend limits are enforced by the `User` Durable Object before inference or placement.
 - **Workers AI only** (`src/integrations/workers-ai/agent.ts`): default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`, hard step/token/budget caps.
-- **URL resources, one viewer**: every resource is a URL (isolated `<sandboxId>-<port>.preview.starling.codes` previews, Mockingbird dashboards, CSP-hardened `/resources/...`, GitHub). Clicking opens it in the Resource Viewer beside the conversation, which works like a browser: tabs (⌘/Ctrl-click for a background tab), back and forward per tab, reopen closed tab, and a new-tab index of the thread's resources. Sites that refuse framing (e.g. github.com) show the resource and its quick actions instead, with the real page one click away.
-- **Quick actions on every resource**: a pull request has Merge, Resolve, Babysit, Stack PR and View; a repository has New PR, New issue and View; an issue has Fix and Close. Each one opens the page or sends an instruction into the thread, so there is no second place where work happens. They are on the resource's page in the viewer, in its context menu and in the Command Palette.
+- **URL resources, one viewer**: every resource is a URL (isolated `<sandboxId>-<port>.preview.starling.codes` previews, Mockingbird dashboards, CSP-hardened `/resources/...`, GitHub). The Resources pane is nothing but tabs, like a browser: the first tab lists the thread's resources and never closes, and clicking a resource opens it in a tab of its own (⌘/Ctrl-click for a background tab) with back and forward per tab and reopen closed tab. Sites that refuse framing (e.g. github.com) show the resource and its quick actions instead, with the real page one click away.
+- **Quick actions on every resource**: a pull request has Merge, Resolve, Babysit, Stack PR and View; a repository has New PR, New issue and View; an issue has Fix and Close. Each one opens the page or sends an instruction into the thread, so there is no second place where work happens. They are on the resource's page in its tab, in its menu and in the Command Palette.
 - **Credential isolation**: GitHub tokens are fetched from Clerk server-side only; Git is brokered by the Worker, so neither sandboxes nor user machines ever hold GitHub, Cloudflare or R2 credentials.
 
 Details: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), including the explicit decisions and limitations.

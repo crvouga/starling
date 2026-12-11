@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Chip, Kbd, Modal, ScrollShadow } from "@heroui/react";
 import {
   AlarmClock,
-  AppWindow,
   ArrowDownUp,
   Bell,
   ChevronDown,
@@ -131,7 +130,6 @@ const ACTION_ICONS: Readonly<Record<string, ReactNode>> = {
   "viewer.newTab": <Plus className={ICON} />,
   "viewer.closeTab": <X className={ICON} />,
   "viewer.reopenTab": <RotateCcw className={ICON} />,
-  "view.toggleViewer": <AppWindow className={ICON} />,
   "threads.switcher": <ArrowDownUp className={ICON} />,
   "pane.focusThreads": <PanelLeft className={ICON} />,
   "pane.focusThread": <MessageSquare className={ICON} />,
@@ -170,10 +168,9 @@ const ACTION_KEYWORDS: Readonly<Record<string, string>> = {
   "app.settings": "settings preferences usage limits workers ai github",
   "app.shortcuts": "keyboard shortcuts keys help cheat sheet hotkeys",
   "view.hints": "hints keys overlay reveal pin",
-  "viewer.newTab": "new tab viewer resources index browser open",
+  "viewer.newTab": "new tab all resources index list browser open",
   "viewer.closeTab": "close tab viewer",
   "viewer.reopenTab": "reopen closed tab undo close viewer restore",
-  "view.toggleViewer": "toggle viewer resource browser tabs show hide panel",
 };
 
 export function CommandPalette(props: CommandPaletteProps) {

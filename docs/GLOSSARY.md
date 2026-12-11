@@ -16,7 +16,7 @@ Starling has exactly three primary panes (displayed as resizable side-by-side co
 | --- | --- | --- |
 | **Pane 1 (Left)** | **Threads** | Minimal, flat, four-section list of all user threads (`Attention` on top with its count; `Working`, `Snoozed`, `Settled` collapsed at the bottom; all neutral) plus the New Thread action (`⌘N`, or `⌘⇧O` in a browser tab). Account, usage, settings and theme are icon buttons in the pane's bottom-left corner — there is no top bar and no status bar. Search and workspace actions live in the `⌘K` Command Palette (`is:thread`, `is:attention`, etc.). The whole list is keyboard-navigable (`↑↓`/`J K`, `Enter`, `E`, `S`, `M`) with a right-click context menu per thread. |
 | **Pane 2 (Center)** | **Thread** | One chronological conversation: messages, agent steps (collapsed into a quiet one-line group), sub-agent spawns and results, approval cards, A2UI surfaces, and errors — each where it happened, dismissible inline, never pinned to the top. Then a minimal `@`-mention composer (`@repo:`, `@pr:`, `@issue:`, `@file:`, `@emulator:`, `@url:` plus execution directives `@model:` and `@effort:`) with `Send`, `Steer`, `Queue`, and `Stop`. |
-| **Pane 3 (Right, toggleable)** | **Resources** | Compact list of every stateful **Resource** associated with the active thread in two sections: **Attention** (anything live — a running sandbox, an open PR or issue, a preview, a cloned repo) and **Settled** (only terminal resources: merged, closed, a passed check, a published release). Live state badges and each resource's **Quick Actions**. Clicking a resource opens it in the **Resource Viewer**; the pane's header shows or hides the viewer (`⌘J`). |
+| **Pane 3 (Right, toggleable)** | **Resources** | Nothing but a tab strip, like a browser's. The first tab never closes: it lists every stateful **Resource** associated with the active thread (live ones first, no sections) with live state badges and each resource's **Quick Actions**. A resource opens in a tab of its own, the **Resource Viewer**. The pane is a sidebar while the list is in front and takes the room of a page when a resource tab is. Unlike the Threads pane, it has no Attention / Settled sections. |
 
 ### Keyboard-First Navigation
 
@@ -24,17 +24,17 @@ The entire IDE is operable from the keyboard (see the **Keyboard-First IDE** sec
 
 ### URL Resource Model (One Resource Viewer, No Bespoke Viewers)
 
-Every **Resource** is a URL: its canonical destination. Starling does not build bespoke code editors or PR diff viewers. Clicking a resource opens that URL in the **Resource Viewer** (`src/web/components/ResourceViewer.tsx`), a browser for the thread's resources beside the conversation: tabs, and each tab a sandboxed `<iframe>`.
+Every **Resource** is a URL: its canonical destination. Starling does not build bespoke code editors or PR diff viewers. Clicking a resource opens that URL in a tab of the Resources pane: the **Resource Viewer** (`src/web/components/ResourceViewer.tsx`), a sandboxed `<iframe>`.
 
-The viewer works like a browser, so there is nothing to learn (`src/domain/viewer-tabs.ts` is the whole model):
+The pane's tabs work like a browser's, so there is nothing to learn (`src/domain/viewer-tabs.ts` is the whole model):
 
-- **Tabs.** A click loads the resource in the active tab; `⌘`/`Ctrl`-click or middle-click opens it in a background tab; with `Shift`, or **Open in new tab**, in a new tab in front. A resource that a tab already shows is never opened twice: that tab comes forward. Tabs belong to the thread, come back after a reload, and stay when the viewer is hidden (`⌘J`). Closing the last tab closes the viewer.
-- **History.** Each tab has Back, Forward and Reload (`⌘[`, `⌘]`, `⌘R`).
-- **Resources index.** A new tab (`⌘T`) is the index of every resource of the thread, with search; `Enter` goes to the best match.
-- **Keys.** `⌘T` new tab, `⌘W` close tab, `⌘⇧T` reopen closed tab, `⌘⇧]` / `⌘⇧[` (or `Ctrl+Tab`) next and previous tab, `⌘1`…`⌘9` a tab by position. A browser keeps `⌘T`, `⌘W` and `⌘⇧T` for its own tabs and never hands them to a page, so in a browser tab the same actions are on `⌥T`, `⌥W`, `⌥⇧T`. Keys pressed while a framed page has the focus go to that page.
+- **Tabs.** The first tab is the list of the thread's resources and never closes. From it, a click opens a resource in a tab of its own and `⌘`/`Ctrl`-click or middle-click opens it in a background tab. A resource clicked elsewhere (the conversation, the palette) loads in the resource tab in front; with `Shift`, or **Open in new tab**, in a new tab. A resource that a tab already shows is never opened twice: that tab comes forward. Tabs belong to the thread, come back after a reload, and stay when the pane is closed (`⌘⌥B`).
+- **History.** Each resource tab has Back, Forward and Reload (`⌘[`, `⌘]`, `⌘R`). They, the resource's quick actions and the tab's own actions are one menu on the tab (`⋯`, or right-click): the pane has no toolbar.
+- **The list is the new-tab page.** `⌘T` brings the first tab to the front with the keyboard on the list; `Enter` opens the focused resource.
+- **Keys.** `⌘T` the list, `⌘W` close tab, `⌘⇧T` reopen closed tab, `⌘⇧]` / `⌘⇧[` (or `Ctrl+Tab`) next and previous tab, `⌘1`…`⌘9` a tab by position (`⌘1` is the list). A browser keeps `⌘T`, `⌘W` and `⌘⇧T` for its own tabs and never hands them to a page, so in a browser tab the same actions are on `⌥T`, `⌥W`, `⌥⇧T`. Keys pressed while a framed page has the focus go to that page.
 - **Pages that refuse to be framed** (`X-Frame-Options`, CSP `frame-ancestors`, checked server-side by `GET /api/frame-check`, plus hosts known to refuse such as `github.com`) show the resource itself in the tab: its name, its state and its **Quick Actions**, one of which opens the real page in a browser tab.
 
-**Quick Actions** are what you can do to a resource without leaving the thread (`resourceQuickActions` in `src/domain/resource-actions.ts`; one list feeds the resource's page in the viewer, its context menu with a hotkey per action, and the Command Palette). They add no concept: an action either opens the resource's page in a browser tab (**View**) or sends an instruction into the thread, where the work happens. Actions ending in `…` put the instruction in the composer for you to finish.
+**Quick Actions** are what you can do to a resource without leaving the thread (`resourceQuickActions` in `src/domain/resource-actions.ts`; one list feeds the resource's page in its tab, its menu in the list and on its tab with a hotkey per action, and the Command Palette). They add no concept: an action either opens the resource's page in a browser tab (**View**) or sends an instruction into the thread, where the work happens. Actions ending in `…` put the instruction in the composer for you to finish.
 
 | Resource | Quick Actions |
 | --- | --- |
@@ -64,7 +64,7 @@ Typed `@` prefixes in the composer fall into two distinct categories ([`src/doma
 ## Core Concepts
 
 - **Thread**: The top-level durable unit of work. Its relational record (title, hierarchy, status, snooze rule, resource associations) lives in the user's authoritative `User` Durable Object; its conversation (messages, timeline/tool calls, runs, approvals, queued commands) lives in its own `Thread` Durable Object. Both are replicated on demand into the browser's single local SQLite WASM replica, each with an independent revision.
-- **Resource**: Any stateful external or runtime entity relevant to a thread's work (e.g., a GitHub Repository, Pull Request, Preview, Emulator fleet, Sandbox, File, or URL). Identified by a canonical ID (`canonicalResourceId`), opened in the Resource Viewer at the URL from `resolveResourceDestinationUrl`, and acted on through its **Quick Actions**.
+- **Resource**: Any stateful external or runtime entity relevant to a thread's work (e.g., a GitHub Repository, Pull Request, Preview, Emulator fleet, Sandbox, File, or URL). Identified by a canonical ID (`canonicalResourceId`), opened in a tab of the Resources pane at the URL from `resolveResourceDestinationUrl`, and acted on through its **Quick Actions**.
 - **Association**: The typed link (`ResourceAssociation`) connecting a **Thread** and a **Resource**. Tracks current state, resolution (`unresolved`, `in_progress`, `resolved`, `failed`, `unknown`, `stale`), role (`blocking` vs `informational`), source (`user`, `agent_tool`, `webhook`, `system`), monotonic `version`, and webhook `lastDeliveryId`.
 - **Agent**: Starling's built-in coding assistant powered exclusively by **Cloudflare Workers AI** (default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`). Runs in the privileged `Thread` Durable Object—never inside untrusted sandboxes and never in the `User` Durable Object—and invokes Zod-validated, tenant-authorized tools across execution, threads, resources, GitHub, and emulators.
 - **Message**: A human, assistant, or system entry in a thread's conversation timeline (`ThreadMessage`), optionally carrying attachments and inline resource links. Submissions are idempotent via `mutationId` / `commandId`.
@@ -113,7 +113,7 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 - **Color is reserved for what needs the user.** Everything is neutral — including every sidebar section — except approvals (warning) and genuine failures (danger).
 - **No persona.** The agent has no name, avatar, or byline in the conversation; its text is the message.
 - **Icons over words.** One semantic glyph per concept (`src/web/ui/icons.tsx`): Attention `Bell`, Working spinner, Snoozed `AlarmClock`, Settled `CircleCheck`. Words are domain terms only.
-- **Never an ✕ to close a pane.** Panes and drawers close with a chevron pointing the way they slide away (Threads `‹`, Resources, the Resource Viewer and Settings `›`); sheets dismiss with `⌄`. The one ✕ is on a viewer tab, where every browser has taught it.
+- **Never an ✕ to close a pane.** Panes and drawers close with a chevron pointing the way they slide away (Threads `‹`, Resources and Settings `›`); sheets dismiss with `⌄`. The one ✕ is on the resource tab in front, where every browser has taught it.
 - **Touch first.** Icon-only buttons are 44px on touch (40px on desktop), body text is 16px on mobile, form controls never drop below 16px, and the viewport cannot zoom.
 
 ---
@@ -123,4 +123,4 @@ Every thread belongs to **strictly one** of four canonical sidebar sections (`Th
 - Sidebar section labels must remain strictly **Attention**, **Working**, **Snoozed**, **Settled** — never "Inbox", "Ready", "Active", "Archived", "Closed", "Todo", or "Done".
 - Informational **Associations** (`role: "informational"`) never block automatic settlement; only `blocking` associations do.
 - Cancelled or failed checks never silently count as resolved.
-- The Resource Viewer (`src/web/components/ResourceViewer.tsx`) is the only `<iframe>` in `src/web/`, and it must be sandboxed; bespoke integrated viewers (editors, diff viewers) are forbidden. Resources are URLs, shown in the viewer or opened in a browser tab.
+- The Resource Viewer (`src/web/components/ResourceViewer.tsx`) is the only `<iframe>` in `src/web/`, and it must be sandboxed; bespoke integrated viewers (editors, diff viewers) are forbidden. Resources are URLs, shown in a tab of the Resources pane or opened in a browser tab.
