@@ -68,9 +68,20 @@ class FakeContainer {
     kill: () => {},
   });
 
+  /** Set to make the next start fail the way the platform reports it: through monitor(). */
+  startFailure: Error | null = null;
+  #monitor: Promise<void> = new Promise(() => {});
+
   start(options: Record<string, unknown>) {
     this.startCalls.push(options);
+    if (this.startFailure) {
+      this.#monitor = Promise.reject(this.startFailure);
+      return;
+    }
     this.running = true;
+  }
+  monitor() {
+    return this.#monitor;
   }
   async setInactivityTimeout(ms: number) {
     this.inactivityMs = ms;
@@ -130,6 +141,13 @@ describe("ComputeHost lifecycle", () => {
     expect(container.startCalls).toEqual([{ image: "registry/sandbox:1", instance: "basic", enableInternet: true }]);
     expect(container.inactivityMs).toBe(123_000);
     expect(await h.isRunning()).toBe(true);
+  });
+
+  it("ends the readiness wait with the platform's reason when the container fails to start", async () => {
+    const { container, host: h } = host();
+    container.startFailure = new Error("Container failed to start");
+    await expect(h.start({ ttlMs: 1_000 })).rejects.toThrow("Sandbox container failed to start: Container failed to start");
+    expect(container.execCalls).toEqual([]);
   });
 
   it("routes all container egress through the policy entrypoint when it is exported", async () => {

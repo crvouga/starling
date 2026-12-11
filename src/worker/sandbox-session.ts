@@ -20,6 +20,21 @@ export class ComputeDeniedError extends Error {
   }
 }
 
+/**
+ * A fresh environment failed to start. Unlike a lost one this is not relocated: an immediate retry
+ * fails the same way (seen: an agent spending 17 minutes re-provisioning a sandbox the host could not
+ * start), so the failure is reported as final and repeated without retrying for a short while.
+ */
+export class SandboxStartError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SandboxStartError";
+  }
+}
+
+/** How long after a failed start further sandbox calls fail at once instead of starting another. */
+export const START_FAILURE_COOLDOWN_MS = 60_000;
+
 export interface SandboxSessionDeps {
   readonly userId: string;
   readonly threadId: string;
@@ -48,6 +63,7 @@ export class SandboxSession {
   #grant: LeaseGrant | null = null;
   #latestManifest: { key: string; manifest: CheckpointManifest } | null = null;
   #lock: Promise<unknown> = Promise.resolve();
+  #startFailure: { readonly cause: string; readonly atMs: number } | null = null;
 
   constructor(deps: SandboxSessionDeps) {
     this.#d = deps;
@@ -72,6 +88,7 @@ export class SandboxSession {
   /** Run `fn` against live compute, lazily provisioning/restoring it and transparently relocating on loss. */
   async use<T>(fn: (port: ExecutionPort) => Promise<T>, options?: { mutates?: boolean }): Promise<T> {
     return this.#serial(async () => {
+      this.#refuseWhileStartFailing();
       for (let attempt = 0; ; attempt++) {
         try {
           const port = await this.#ensure();
@@ -107,7 +124,14 @@ export class SandboxSession {
       return port;
     }
 
-    await port.create({ ttlMs: LEASE_TTL_MS * 2, ownerUserId: this.#d.userId, threadId: this.#d.threadId });
+    try {
+      await port.create({ ttlMs: LEASE_TTL_MS * 2, ownerUserId: this.#d.userId, threadId: this.#d.threadId });
+    } catch (err) {
+      // An unreachable machine is relocated as before: the next lease falls back to another backend.
+      if (err instanceof ComputeDeniedError) throw err;
+      if (err instanceof ComputeUnavailableError && (err.code === "UNAUTHORIZED" || err.code === "MACHINE_UNREACHABLE")) throw err;
+      throw await this.#startFailed(grant, port, err);
+    }
     if (grant.checkpoint) {
       const manifestKey = grant.checkpoint.manifestKey;
       const report = await port.restoreState({ userId: this.#d.userId, store: this.#d.objects }, manifestKey);
@@ -210,6 +234,43 @@ export class SandboxSession {
         // Unreachable environments stay recorded; their TTL bounds how long they can run.
       }
     }
+  }
+
+  #refuseWhileStartFailing(): void {
+    const failure = this.#startFailure;
+    if (!failure) return;
+    const sinceMs = this.#clock.now() - failure.atMs;
+    if (sinceMs >= START_FAILURE_COOLDOWN_MS) {
+      this.#startFailure = null;
+      return;
+    }
+    throw new SandboxStartError(
+      `The sandbox failed to start ${Math.round(sinceMs / 1000)}s ago (${failure.cause}) and is not retried for another ` +
+        `${Math.ceil((START_FAILURE_COOLDOWN_MS - sinceMs) / 1000)}s. Retrying will not help: tell the user the sandbox is unavailable.`,
+    );
+  }
+
+  /** A new environment would not start: give the lease back, remember why, and say so plainly. */
+  async #startFailed(grant: LeaseGrant, port: ExecutionPort, err: unknown): Promise<SandboxStartError> {
+    const cause = err instanceof Error ? err.message : String(err);
+    await port.destroy().catch(() => undefined);
+    this.#port = null;
+    this.#grant = null;
+    await this.#d
+      .callUser({
+        kind: "release_lease",
+        opId: `release:${grant.sandboxId}:${grant.generation}:start-failed`,
+        sandboxId: grant.sandboxId,
+        generation: grant.generation,
+        reason: "completed",
+      })
+      .catch(() => undefined);
+    this.#d.store.clearSandboxSession();
+    this.#startFailure = { cause, atMs: this.#clock.now() };
+    return new SandboxStartError(
+      `The sandbox could not start: ${cause}. This is an infrastructure problem that commands cannot fix; ` +
+        `do not retry, tell the user the sandbox is unavailable.`,
+    );
   }
 
   /** The physical environment is gone or unreachable: release the lease and start over from the last checkpoint. */

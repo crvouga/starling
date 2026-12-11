@@ -113,6 +113,8 @@ export class World {
   readonly opLog: ThreadToUserOp[] = [];
   /** Every environment that was ever created: the allocation ledger ("zero unnecessary allocation"). */
   readonly allocations: string[] = [];
+  /** Fault injection: environments created while this is set fail to start with this reason. */
+  startFailure: string | null = null;
 
   constructor(options: WorldOptions = {}) {
     this.#options = options;
@@ -285,6 +287,7 @@ export class World {
     let raw = this.environments.get(target.environmentId);
     if (!raw) {
       raw = new LocalDirRawPort(target.backend);
+      raw.startFailure = this.startFailure;
       this.environments.set(target.environmentId, raw);
       this.allocations.push(target.environmentId);
     }

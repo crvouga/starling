@@ -30,6 +30,8 @@ export class LocalDirRawPort implements RawExecutionPort {
   gone = false;
   /** Fault injection: the machine cannot be reached (tunnel down). */
   unreachable = false;
+  /** Fault injection: starting the environment fails with this reason (the host cannot run containers). */
+  startFailure: string | null = null;
   /** When set, the environment is as reachable as the machine that hosts it. */
   hostMachine?: { unreachable: boolean };
   /** Number of environments this port has been (re)created from; > 1 means it was recreated in place. */
@@ -84,6 +86,7 @@ export class LocalDirRawPort implements RawExecutionPort {
 
   async create(): Promise<void> {
     this.#guard();
+    if (this.startFailure) throw new ComputeUnavailableError(this.startFailure, "TIMEOUT");
     this.creates++;
     mkdirSync(this.workspaceDir, { recursive: true });
   }

@@ -56,7 +56,8 @@ export interface OutboundProps {
   readonly via?: string;
 }
 const DEFAULT_EXEC_TIMEOUT_MS = 120_000;
-const READY_ATTEMPTS = 40;
+/** How long a started container may take to run its first command. A failed start ends the wait sooner. */
+const READY_ATTEMPTS = 120;
 const READY_DELAY_MS = 500;
 
 /**
@@ -92,11 +93,23 @@ export class ComputeHost extends DurableObject implements ComputeHostStub {
     const image = container.images.sandbox;
     if (!image) throw new Error("Cloudflare Container image 'sandbox' is not configured");
     container.start({ image, instance: "basic", enableInternet: true });
+    // The platform reports a start that went wrong (image missing, its networking unreachable) only
+    // through monitor(); watching it ends the readiness wait with that reason instead of a timeout,
+    // and leaves no rejection unhandled.
+    let startFailure: string | null = null;
+    container.monitor().then(
+      () => {
+        startFailure ??= "it exited while starting";
+      },
+      (error: unknown) => {
+        startFailure ??= error instanceof Error ? error.message : String(error);
+      },
+    );
     await container.setInactivityTimeout(spec.ttlMs);
     await this.#rememberEgressProps(props);
     this.#egressReady = false;
     await this.#registerEgress(container, props);
-    await this.#waitUntilExecutable(container);
+    await this.#waitUntilExecutable(container, () => startFailure);
     await this.#buildTrustBundle(container);
     this.#egressReady = true;
   }
@@ -229,17 +242,24 @@ export class ComputeHost extends DurableObject implements ComputeHostStub {
     return this.#container;
   }
 
-  async #waitUntilExecutable(container: Container): Promise<void> {
+  async #waitUntilExecutable(container: Container, startFailure: () => string | null): Promise<void> {
+    let lastProbe = "none";
     for (let attempt = 0; attempt < READY_ATTEMPTS; attempt++) {
+      const failure = startFailure();
+      if (failure) throw new ComputeUnavailableError(`Sandbox container failed to start: ${failure}`, "TIMEOUT");
       try {
         const probe = await container.exec(["true"], { stdout: "ignore", stderr: "ignore" });
-        if ((await probe.exitCode) === 0) return;
-      } catch {
+        const code = await probe.exitCode;
+        if (code === 0) return;
+        lastProbe = `exit code ${code}`;
+      } catch (error) {
         // The container is still booting.
+        lastProbe = error instanceof Error ? error.message : String(error);
       }
       await new Promise((resolve) => setTimeout(resolve, READY_DELAY_MS));
     }
-    throw new ComputeUnavailableError("Sandbox container did not become ready", "TIMEOUT");
+    const waited = Math.round((READY_ATTEMPTS * READY_DELAY_MS) / 1000);
+    throw new ComputeUnavailableError(`Sandbox container did not become ready in ${waited}s (last probe: ${lastProbe})`, "TIMEOUT");
   }
 }
 
