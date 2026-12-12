@@ -1,4 +1,5 @@
 import { WORKERS_AI_EVALUATED_CANDIDATES } from "../domain/ai-config.ts";
+import { parseEndpointModelRef } from "../domain/model-endpoints.ts";
 import { formatReference } from "../domain/mentions.ts";
 import { attachmentReference, type Workspace } from "../domain/workspace.ts";
 const REFERENCE = "application/x-starling-reference";
@@ -45,7 +46,11 @@ export function droppedText(data: Pick<DataTransfer, "getData">, threads: Readon
     return resource ? referenceFor(resource) : "";
   }
   const model = data.getData(MODEL);
-  if (model) return WORKERS_AI_EVALUATED_CANDIDATES.some(m => m.id === model) ? "@model:" + model : "";
+  if (model) {
+    return WORKERS_AI_EVALUATED_CANDIDATES.some(m => m.id === model) || parseEndpointModelRef(model)
+      ? formatReference("model", model)
+      : "";
+  }
   const links = data.getData("text/uri-list").split(/\r?\n/).filter(line => /^https?:\/\//i.test(line));
   if (links.length) return links.map(link => formatReference("url", link)).join(" ");
   const text = data.getData("text/plain");

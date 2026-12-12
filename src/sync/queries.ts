@@ -1,3 +1,4 @@
+import type { ModelEndpointView } from "../domain/model-endpoints.ts";
 import { workspaceResources, type Resource } from "../domain/workspace.ts";
 import { WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
 import {
@@ -740,6 +741,45 @@ export const getMachines = defineQuery<Record<string, never>, MachineView[]>({
         runtimeVersion: m.runtime_version,
         createdAtMs: m.created_at_ms,
         lastVerifiedAtMs: m.last_verified_at_ms,
+      }));
+  },
+});
+
+/** Settings → Models and the composer's model picker: the user's own endpoints (never their keys). */
+export const getModelEndpoints = defineQuery<Record<string, never>, ModelEndpointView[]>({
+  name: "getModelEndpoints",
+  tables: ["model_endpoints"],
+  run(sql) {
+    return sql
+      .exec<{
+        id: string;
+        name: string;
+        base_url: string;
+        models_json: string;
+        context_window_tokens: number;
+        has_api_key: number;
+        last_checked_at_ms: number | null;
+        last_check_status: string | null;
+        last_check_message: string | null;
+        created_at_ms: number;
+        updated_at_ms: number;
+      }>("SELECT * FROM model_endpoints ORDER BY created_at_ms, id")
+      .toArray()
+      .map((row) => ({
+        id: row.id,
+        name: row.name,
+        baseUrl: row.base_url,
+        models: safeJsonParse<string[]>(row.models_json, []).filter((m) => typeof m === "string"),
+        contextWindowTokens: row.context_window_tokens,
+        hasApiKey: row.has_api_key === 1,
+        lastCheckedAtMs: row.last_checked_at_ms,
+        lastCheckStatus:
+          row.last_check_status === "ok" || row.last_check_status === "warning" || row.last_check_status === "failed"
+            ? row.last_check_status
+            : null,
+        lastCheckMessage: row.last_check_message,
+        createdAtMs: row.created_at_ms,
+        updatedAtMs: row.updated_at_ms,
       }));
   },
 });

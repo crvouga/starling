@@ -5,6 +5,8 @@ import type { UploadRecord } from "../domain/uploads.ts";
 import type { GitHubRepoSummary } from "../integrations/github/client.ts";
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
 import type { SyncPatch, SyncSnapshot } from "../sync/schema.ts";
+import type { ModelEndpointView } from "../domain/model-endpoints.ts";
+import type { ModelEndpointResult } from "./user-runtime.ts";
 import type { UserProfile, UserUsageReport } from "./user-store.ts";
 
 export type LocalWebhookSimulationKind =
@@ -137,6 +139,21 @@ export interface StarlingControlPlane {
   getThreadSandboxId(userId: string, threadId: string): Promise<string | null>;
   /** Resolves a logical sandbox to its current compute assignment; null when nothing is executing. */
   resolvePreview(userId: string, sandboxId: string): Promise<PreviewTarget | null>;
+
+  // ---- Model endpoints (Settings → Models): API keys go in, never come back out ----
+  listModelEndpoints(userId: string): Promise<ModelEndpointView[]>;
+  discoverModelEndpointModels(
+    userId: string,
+    input: unknown,
+  ): Promise<ModelEndpointResult<{ baseUrl: string; models: string[]; listed: boolean; message?: string }>>;
+  createModelEndpoint(userId: string, input: unknown): Promise<ModelEndpointResult<{ endpoint: ModelEndpointView }>>;
+  updateModelEndpoint(userId: string, endpointId: string, input: unknown): Promise<ModelEndpointResult<{ endpoint: ModelEndpointView }>>;
+  testModelEndpoint(
+    userId: string,
+    endpointId: string,
+    input: unknown,
+  ): Promise<ModelEndpointResult<{ check: { status: "ok" | "warning" | "failed"; message: string } }>>;
+  deleteModelEndpoint(userId: string, endpointId: string): Promise<ModelEndpointResult<{ deleted: true }>>;
 
   // ---- External automation ----
   createAutomationCredential(userId: string, label: string): Promise<{ id: string; secret: string }>;

@@ -151,7 +151,7 @@ export const AGENT_TOOL_DEFINITIONS = {
   model_manage: {
     name: "model_manage",
     category: "threads",
-    description: "List Workers AI models, user presets and current selection. Create a preset with name, model ID and optional effort (default medium), update by name, or delete by name. Select by preset name or model ID with optional effort for future runs in this thread or targetThreadId. Selection copies settings, so editing or deleting a preset leaves threads unchanged.",
+    description: "List available models (Workers AI and models on the user's own endpoints, whose ids look like endpoint:<id>/<model>), user presets and current selection. Create a preset with name, model ID and optional effort (default medium), update by name, or delete by name. Select by preset name or model ID with optional effort for future runs in this thread or targetThreadId. Selection copies settings, so editing or deleting a preset leaves threads unchanged.",
     inputSchema: ModelManagementSchema,
   },
   thread_create_child: {

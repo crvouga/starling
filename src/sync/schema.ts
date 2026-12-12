@@ -33,6 +33,7 @@ export const USER_SOURCE_TABLES = [
   "deliverables",
   "sandboxes",
   "machines",
+  "model_endpoints",
   "usage_summary",
 ] as const;
 
@@ -78,6 +79,7 @@ export const PRIVATE_SERVER_TABLES = [
   "private_sheet_credentials",
   "private_sheet_events",
   "private_model_presets",
+  "private_model_endpoint_keys",
   "private_processed_ops",
   "private_fenced_environments",
   "private_outbox",
@@ -317,6 +319,23 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
       "last_verified_at_ms",
     ],
   },
+  /** Settings → Models: user-supplied OpenAI-compatible endpoints. The API key is never replicated. */
+  model_endpoints: {
+    pkColumn: "id",
+    columns: [
+      "id",
+      "name",
+      "base_url",
+      "models_json",
+      "context_window_tokens",
+      "has_api_key",
+      "last_checked_at_ms",
+      "last_check_status",
+      "last_check_message",
+      "created_at_ms",
+      "updated_at_ms",
+    ],
+  },
   usage_summary: {
     pkColumn: "period_key",
     columns: [
@@ -551,6 +570,20 @@ const REPLICATED_DDL_ALL = `
     runtime_version TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     last_verified_at_ms INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS model_endpoints (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    models_json TEXT NOT NULL DEFAULT '[]',
+    context_window_tokens INTEGER NOT NULL,
+    has_api_key INTEGER NOT NULL DEFAULT 0,
+    last_checked_at_ms INTEGER,
+    last_check_status TEXT,
+    last_check_message TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS usage_summary (

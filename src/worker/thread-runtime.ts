@@ -14,7 +14,9 @@ import {
 } from "../domain/ops.ts";
 import { createRandomIdGenerator, systemClock, type Clock, type ReasoningEffort } from "../domain/types.ts";
 import type { GitHubClient } from "../integrations/github/client.ts";
-import { runWorkersAiAgentTurn, type WorkersAiBinding } from "../integrations/workers-ai/agent.ts";
+import { endpointHost, parseEndpointModelRef } from "../domain/model-endpoints.ts";
+import { createModelEndpointBinding } from "../integrations/model-endpoint/client.ts";
+import { runWorkersAiAgentTurn, type ModelProvider, type WorkersAiBinding } from "../integrations/workers-ai/agent.ts";
 import { generateThreadTitle } from "../integrations/workers-ai/thread-title.ts";
 import { MUTATION_REGISTRY } from "../sync/mutations.ts";
 import type { SyncPatch, SyncServerMessage, SyncSnapshot } from "../sync/schema.ts";
@@ -22,6 +24,7 @@ import { createThreadToolRegistry } from "./agent-runtime.ts";
 import { SandboxSession } from "./sandbox-session.ts";
 import type { ObjectStorePort } from "./storage.ts";
 import { ThreadStore, type ThreadMeta } from "./thread-store.ts";
+import type { ModelEndpointResult, ResolvedModelEndpoint } from "./user-runtime.ts";
 
 /**
  * Operations whose result the caller needs immediately (a lease, a spend reservation, a denial).
@@ -49,6 +52,8 @@ export interface UserApi {
   applyThreadOp(op: ThreadToUserOp): Promise<ThreadToUserResult>;
   resolveSandboxTarget(sandboxId: string, generation?: number): Promise<(ExecutionTarget & { generation: number; access: MachineAccess | null }) | null>;
   inspectSheet(threadId:string,credentialId:string):Promise<unknown>;
+  /** Decrypts one of the owner's model endpoints for a run; failures come back as values. */
+  resolveModelEndpoint(endpointId: string): Promise<ModelEndpointResult<{ endpoint: ResolvedModelEndpoint }>>;
   getWorkspaceResources(threadId:string,resourceId?:string):Promise<import("../domain/workspace.ts").Resource[]>;
   getThreadResources(threadId: string): Promise<readonly import("../domain/resources.ts").ResourceAssociation[]>;
   getThreadMeta(threadId: string): Promise<{
@@ -75,6 +80,8 @@ export interface ThreadRuntimePorts {
   readonly user: (userId: string) => UserApi;
   readonly connect: (target: ExecutionTarget, access: MachineAccess | null) => ExecutionPort;
   readonly ai: WorkersAiBinding;
+  /** Replaces `fetch` for calls to users' model endpoints (tests). */
+  readonly modelEndpointFetch?: typeof fetch;
   readonly github: (userId: string) => Promise<GitHubClient>;
   readonly broadcast: (message: SyncServerMessage) => void;
   /** Schedules (or clears, with null) the single wake-up the runtime needs. */
@@ -206,9 +213,10 @@ export class ThreadRuntime {
       try {
         await this.#generateTitle(key);
       } catch (err) {
-        console.warn("thread title: regeneration failed", err instanceof Error ? err.message : String(err));
+        const reason = redactSecrets(err instanceof Error ? err.message : String(err));
+        console.warn("thread title: regeneration failed", reason);
         // This is a completed title attempt, not a transport failure to replay indefinitely.
-        return { deduplicated: false, patch: null, result: { error: "Couldn't regenerate the title. Please try again." } };
+        return { deduplicated: false, patch: null, result: { error: `Couldn't regenerate the title: ${reason}` } };
       }
       if (!this.#crashed) this.#store.markCommandProcessed(key);
       return { deduplicated: false, patch: null, result: {} };
@@ -577,6 +585,12 @@ export class ThreadRuntime {
     }
     if (denied) return this.#finish(run.runId, { status: "failed", errorCode: denied.code, errorMessage: denied.message });
 
+    // A model on the user's own endpoint: decrypt its key for this run only, and never fall back to
+    // Workers AI (that would bill this deployment and send the conversation somewhere else).
+    const model$ = await this.#modelFor(meta.ownerUserId, model);
+    const preflightFailure = model$.ok ? null : { code: model$.code, message: model$.message };
+    const { ai, provider, fallbackModels } = model$.ok ? model$ : { ai: this.#p.ai, provider: undefined, fallbackModels: undefined };
+
     const usage = { input: 0, cached: 0, output: 0 };
     // Per serving model: a run that falls back to another model is billed at that model's price.
     const usageByModel = new Map<string, { inputTokens: number; cachedInputTokens: number; outputTokens: number }>();
@@ -646,8 +660,11 @@ export class ThreadRuntime {
 
     let result: Awaited<ReturnType<typeof runWorkersAiAgentTurn>>;
     try {
+      if (preflightFailure) throw Object.assign(new Error(preflightFailure.message), { code: preflightFailure.code });
       result = await runWorkersAiAgentTurn({
-        ai: this.#p.ai,
+        ai,
+        provider,
+        fallbackModels,
         model,
         threadId: meta.threadId,
         effort,
@@ -683,7 +700,7 @@ export class ThreadRuntime {
               id: `ai_${run.runId}_${ev.callId ?? "retry"}`,
               runId: run.runId,
               kind: "recovery",
-              title: "Workers AI busy",
+              title: `${provider?.label ?? "Workers AI"} busy`,
               status: ev.ok === undefined ? "running" : ev.ok ? "completed" : "failed",
               summary: ev.summary,
             });
@@ -711,14 +728,15 @@ export class ThreadRuntime {
         },
       });
     } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
       result = {
         status: "failed",
         finalText: "",
         stepsExecuted: 0,
         compacted: false,
         usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
-        errorCode: "WORKERS_AI_ERROR",
-        errorMessage: err instanceof Error ? err.message : String(err),
+        errorCode: typeof code === "string" ? code : (provider?.errorCode ?? "WORKERS_AI_ERROR"),
+        errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
       };
     } finally {
       if (timer !== null) clearTimeout(timer);
@@ -764,8 +782,8 @@ export class ThreadRuntime {
       } else {
         next = this.#finishNow(run.runId, {
           status: "failed",
-          errorCode: result.errorCode ?? (result.status === "quota_exceeded" ? "RUN_TOKEN_BUDGET_EXCEEDED" : "WORKERS_AI_ERROR"),
-          errorMessage: result.errorMessage ?? "Workers AI execution failed",
+          errorCode: result.errorCode ?? (result.status === "quota_exceeded" ? "RUN_TOKEN_BUDGET_EXCEEDED" : (provider?.errorCode ?? "WORKERS_AI_ERROR")),
+          errorMessage: result.errorMessage ?? `${provider?.label ?? "Workers AI"} execution failed`,
         });
       }
       await this.#flushOutbox();
@@ -847,16 +865,50 @@ export class ThreadRuntime {
     }));
   }
 
+  /**
+   * The binding a model runs on: Workers AI, or the owner's endpoint for `endpoint:<id>/<model>`.
+   * Failures (endpoint removed, key unreadable, owner unreachable) come back with a code and a fix.
+   */
+  async #modelFor(
+    ownerUserId: string,
+    model: string,
+  ): Promise<
+    | { ok: true; ai: WorkersAiBinding; provider?: ModelProvider; fallbackModels?: readonly string[] }
+    | { ok: false; code: string; message: string }
+  > {
+    const ref = parseEndpointModelRef(model);
+    if (!ref) return { ok: true, ai: this.#p.ai };
+    let resolved: Awaited<ReturnType<UserApi["resolveModelEndpoint"]>>;
+    try {
+      resolved = await this.#p.user(ownerUserId).resolveModelEndpoint(ref.endpointId);
+    } catch {
+      return { ok: false, code: "CONTROL_PLANE_UNAVAILABLE", message: "Could not load this thread's model endpoint. Try again shortly." };
+    }
+    if (!resolved.ok) return { ok: false, code: resolved.code ?? "MODEL_ENDPOINT_ERROR", message: resolved.error };
+    const { baseUrl, apiKey } = resolved.endpoint;
+    return {
+      ok: true,
+      ai: createModelEndpointBinding({ baseUrl, apiKey, fetch: this.#p.modelEndpointFetch }),
+      provider: { label: endpointHost(baseUrl), errorCode: "MODEL_ENDPOINT_ERROR" },
+      fallbackModels: [],
+    };
+  }
+
   async #generateTitle(key: string): Promise<void> {
     const seq = ++this.#titleSeq;
     const meta = this.#store.getMeta();
     if (!meta) return;
-    const title = await generateThreadTitle({
-      ai: this.#p.ai,
-      model: this.#p.config.defaultModel,
-      conversation: this.#store.history(20),
-      threadId: meta.threadId,
-    });
+    // A thread on the user's own endpoint is titled by that endpoint too; Workers AI never sees it.
+    const target = await this.#modelFor(meta.ownerUserId, meta.model);
+    if (!target.ok) throw new Error(target.message);
+    const title = target.provider
+      ? await generateThreadTitle({ ai: target.ai, model: meta.model, conversation: this.#store.history(20), plainText: true })
+      : await generateThreadTitle({
+          ai: this.#p.ai,
+          model: this.#p.config.defaultModel,
+          conversation: this.#store.history(20),
+          threadId: meta.threadId,
+        });
     if (this.#crashed || seq !== this.#titleSeq) return;
     if (!title) throw new Error("The model returned an empty title. Please try again.");
     if (title === this.#store.getMeta()?.title) return;

@@ -1,6 +1,9 @@
 import { MessageReference, Reference } from "./Reference.tsx";
 import { parseMessageMentions } from "../../domain/mentions.ts";
-import { resolveWorkersAiModelSpec } from "../../domain/ai-config.ts";
+import { modelDisplayName, type ModelEndpointView } from "../../domain/model-endpoints.ts";
+import { getModelEndpoints } from "../../sync/queries.ts";
+import { useQuery } from "../../sync/react.tsx";
+
 import { parseUploadRef } from "../../domain/uploads.ts";
 import { useCallback, useEffect, useId, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import { Alert, Button, CloseButton } from "@heroui/react";
@@ -21,6 +24,9 @@ import { resourceLinkHandlers, useResourceOpener } from "../resource-opener.ts";
 import { humanizeToolName, ResourceStateGlyph, ResourceTypeIcon, SectionIcon } from "../ui/icons.tsx";
 import { A2uiBlock } from "./A2uiSurface.tsx";
 import { MessageMarkdown } from "./MessageMarkdown.tsx";
+
+const NO_QUERY_PARAMS: Record<string, never> = {};
+const NO_MODEL_ENDPOINTS: ModelEndpointView[] = [];
 
 const DISMISSED_KEY = "starling:dismissed-errors";
 const MAX_DISMISSED = 300;
@@ -144,6 +150,7 @@ function ResourceSources(props: { readonly resources: readonly ResourceAssociati
 
 function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMessage; readonly actor: EventActor }) {
   const { message: msg, thread, actor } = props;
+  const modelEndpoints = useQuery(getModelEndpoints, NO_QUERY_PARAMS, NO_MODEL_ENDPOINTS);
   const timestamp = new Date(msg.createdAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const inlineResources = (msg.inlineResourceIds ?? [])
     .map((id) => thread.resources.find((r) => r.id === id))
@@ -173,7 +180,7 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
         if (resource && !inlineResources.includes(resource)) inlineResources.push(resource);
         if (!resource) body.push(<Reference key={index} token={raw} />);
       } else if (kind === "model") {
-        body.push(resolveWorkersAiModelSpec(parseMessageMentions(raw).model).displayName);
+        body.push(modelDisplayName(parseMessageMentions(raw).model, modelEndpoints));
       } else if (kind === "upload") {
         body.push("@" + (parseUploadRef(value)?.name ?? "file"));
       } else body.push(raw);
