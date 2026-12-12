@@ -149,12 +149,13 @@ jobs:
           CLERK_JWT_KEY: ${{ secrets.CLERK_JWT_KEY }}
           GITHUB_WEBHOOK_SECRET: ${{ secrets.GH_WEBHOOK_SECRET }}
           PREVIEW_SIGNING_SECRET: ${{ secrets.PREVIEW_SIGNING_SECRET }}
+          STARLING_VAULT_KEY: ${{ secrets.STARLING_VAULT_KEY }}
           MACHINES_CF_API_TOKEN: ${{ secrets.MACHINES_CF_API_TOKEN }}
         run: |
           node -e '
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
-            const keys = ["CLERK_SECRET_KEY", "CLERK_JWT_KEY", "GITHUB_WEBHOOK_SECRET", "PREVIEW_SIGNING_SECRET", "MACHINES_CF_API_TOKEN"];
+            const keys = ["CLERK_SECRET_KEY", "CLERK_JWT_KEY", "GITHUB_WEBHOOK_SECRET", "PREVIEW_SIGNING_SECRET", "STARLING_VAULT_KEY", "MACHINES_CF_API_TOKEN"];
             const payload = {};
             for (const k of keys) if (process.env[k] && process.env[k].trim()) payload[k] = process.env[k].trim();
             // Access service token issued by the provisioning step (empty when it already existed).
