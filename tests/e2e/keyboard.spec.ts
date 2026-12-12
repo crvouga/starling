@@ -270,6 +270,8 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(menu).toBeHidden();
 
     await expect(snoozed).toHaveCount(before + 1);
+    // Snoozed threads fold away into a collapsed group at the bottom of the list.
+    await expect(threadsAside.locator('button[data-section="snoozed"]')).toHaveAttribute("aria-expanded", "false");
   });
 
   test("resources pane: add menu is keyboard operable and attaches a service without sending a message", async ({ page }) => {
