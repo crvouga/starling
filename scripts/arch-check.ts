@@ -839,6 +839,22 @@ function checkRuntimeHostAgnostic(): CheckResult {
   return { name: "Host-agnostic runtimes import no Cloudflare modules; User DO never runs agent loops", violations };
 }
 
+function checkSheetAccess(files: readonly string[]): CheckResult {
+  const violations: string[] = [];
+  for (const file of files) {
+    const name = rel(file);
+    const source = readFileSync(file, "utf8");
+    if (name !== "src/worker/sheets.ts" && source.includes("sheets.googleapis.com")) {
+      violations.push(name + " must access Sheets through the scoped broker");
+    }
+    if ((name.startsWith("src/sync/") || name.startsWith("src/integrations/agent/")) &&
+        /\b(?:STARLING_VAULT_KEY|accessToken|vaultKey)\b/.test(source)) {
+      violations.push(name + " must never transport Sheet credentials");
+    }
+  }
+  return { name: "Sheet provider access stays in the broker and credentials stay outside sync and agent inputs", violations };
+}
+
 function main(): void {
   const startedAt = performance.now();
   const srcFiles = walkFiles(SRC_DIR, new Set([".ts", ".tsx"]));
@@ -854,6 +870,7 @@ function main(): void {
     checkCanonicalVocabulary(),
     checkDurableObjectBudget(srcFiles),
     checkRuntimeHostAgnostic(),
+    checkSheetAccess(srcFiles),
   ];
 
   let totalViolations = 0;

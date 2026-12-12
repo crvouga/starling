@@ -1,3 +1,7 @@
+import { ReferenceContext } from "./components/Reference.tsx";
+import { Workspace, referenceTarget } from "../domain/workspace.ts";
+import { parseMessageMentions } from "../domain/mentions.ts";
+import { resolveResourceAction } from "../domain/resource-actions.ts";
 import { mayDiscardEdits } from "./file-edits.ts";
 import { buildThreadTree } from "../domain/thread-tree.ts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -42,7 +46,7 @@ import {
   removeResourceMutation,
   resolveApprovalMutation,
   sendMessageMutation,
-  setResourceRoleMutation,
+  updateResourceMutation,
   regenerateThreadTitleMutation,
   settleThreadMutation,
   snoozeThreadMutation,
@@ -53,6 +57,7 @@ import {
   getProfile,
   getThreadSnapshot,
   getThreads,
+  getWorkspaceResources,
   getUsageSummary,
   type ThreadsBySectionResult,
 } from "../sync/queries.ts";
@@ -114,13 +119,11 @@ const LEFT_DEFAULT_WIDTH = 288;
 const LEFT_MIN_WIDTH = 200;
 const LEFT_MAX_WIDTH = 440;
 const LEFT_STORAGE_KEY = "starling:left-sidebar-width";
-const LEFT_OPEN_STORAGE_KEY = "starling:left-sidebar-open";
 
 const RIGHT_DEFAULT_WIDTH = 296;
 const RIGHT_MIN_WIDTH = 200;
 const RIGHT_MAX_WIDTH = 880;
 const RIGHT_STORAGE_KEY = "starling:right-sidebar-width";
-const RIGHT_OPEN_STORAGE_KEY = "starling:right-sidebar-open";
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(Math.round(value), min), Math.max(min, max));
@@ -135,17 +138,6 @@ function readStoredWidth(key: string, fallback: number, min: number, max: number
     return clamp(parsed, min, max);
   } catch {
     return clamp(fallback, min, max);
-  }
-}
-
-function readStoredBool(key: string, fallback: boolean): boolean {
-  try {
-    const raw = localStorage.getItem(key);
-    if (raw === "true") return true;
-    if (raw === "false") return false;
-    return fallback;
-  } catch {
-    return fallback;
   }
 }
 
@@ -742,17 +734,8 @@ function WorkspaceShell(props: WorkspaceProps) {
   const [repoAuthError, setRepoAuthError] = useState<string | null>(props.githubAuthError ?? null);
   const [pendingSettleId, setPendingSettleId] = useState<string | null>(null);
   const [revealSeq, setRevealSeq] = useState(0);
-  const zenRestoreRef = useRef<{ left: boolean; right: boolean } | null>(null);
-
-  // Symmetric resizable left (Threads) & right (Resources) sidebars — both open by default on desktop, closed by default on mobile
-  const [leftSidebarOpen, setLeftSidebarOpen] = useState<boolean>(() =>
-    readStoredBool(LEFT_OPEN_STORAGE_KEY, true),
-  );
   const [leftWidth, setLeftWidth] = useState<number>(() =>
     readStoredWidth(LEFT_STORAGE_KEY, LEFT_DEFAULT_WIDTH, LEFT_MIN_WIDTH, LEFT_MAX_WIDTH),
-  );
-  const [rightSidebarOpen, setRightSidebarOpen] = useState<boolean>(() =>
-    readStoredBool(RIGHT_OPEN_STORAGE_KEY, true),
   );
   const [rightWidth, setRightWidth] = useState<number>(() =>
     readStoredWidth(RIGHT_STORAGE_KEY, RIGHT_DEFAULT_WIDTH, RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH),
@@ -781,6 +764,8 @@ function WorkspaceShell(props: WorkspaceProps) {
   const viewerTabs = viewer.tabsFor(selectedThreadId);
   /** The selected thread once it has loaded (never the thread just left). */
   const paneThread = activeThread && activeThread.id === selectedThreadId ? activeThread : null;
+  const nodes = useQuery(getWorkspaceResources,{threadId:selectedThreadId},[]);
+  const workspace = useMemo(()=>new Workspace(nodes,paneThread?.id,paneThread?.messages),[nodes,paneThread]);
   const threadResources = paneThread ? paneThread.resources : NO_RESOURCES;
   const viewerPages = useViewerPages(selectedThreadId, threadResources, viewerTabs);
   /** Whether a resource page is in front for view-specific keyboard commands. */
@@ -789,9 +774,6 @@ function WorkspaceShell(props: WorkspaceProps) {
   const resizeRight = viewing ? setViewerWidth : setRightWidth;
   const paneWidth = viewing ? viewerWidth : rightWidth;
   const minWidth = viewing ? 300 : RIGHT_MIN_WIDTH;
-  useEffect(() => {
-    if (viewing && isDesktopSidebars) setRightSidebarOpen(true);
-  }, [viewing, isDesktopSidebars, location.resourceId]);
   const changeViewerTabs = useCallback(
     (transition: (tabs: ViewerTabs) => ViewerTabs, focusView = true) => {
       if (!selectedThreadId) return;
@@ -799,9 +781,8 @@ function WorkspaceShell(props: WorkspaceProps) {
       const kept = new Set(next.tabs.map(currentResourceId));
       if (!mayDiscardEdits(viewerTabs.tabs.map(currentResourceId).filter(id => !kept.has(id)))) return;
       updateViewerTabs(selectedThreadId, () => next);
-      if (focusView && isDesktopSidebars) setRightSidebarOpen(true);
       if (focusView || !showConversation) navigate({ threadId: selectedThreadId, view: "resources", resourceId: activeResourceId(next) });
-    }, [selectedThreadId, viewerTabs, updateViewerTabs, navigate, showConversation, isDesktopSidebars],
+    }, [selectedThreadId, viewerTabs, updateViewerTabs, navigate, showConversation],
   );
   // Opening a shared URL, reloading, and browser Back/Forward restore the addressed view.
   useEffect(() => {
@@ -855,7 +836,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   const settleMut = useMutation(settleThreadMutation);
   const reactivateMut = useMutation(reactivateThreadMutation);
   const regenerateTitleMut = useMutation(regenerateThreadTitleMutation);
-  const setRoleMut = useMutation(setResourceRoleMutation);
+  const updateResourceMut = useMutation(updateResourceMutation);
   const removeResourceMut = useMutation(removeResourceMutation);
   const updatePrefsMut = useMutation(updatePreferencesMutation);
 
@@ -922,21 +903,9 @@ function WorkspaceShell(props: WorkspaceProps) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(LEFT_OPEN_STORAGE_KEY, String(leftSidebarOpen));
-    } catch {}
-  }, [leftSidebarOpen]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem(RIGHT_STORAGE_KEY, String(rightWidth));
     } catch {}
   }, [rightWidth]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(RIGHT_OPEN_STORAGE_KEY, String(rightSidebarOpen));
-    } catch {}
-  }, [rightSidebarOpen]);
 
   useEffect(() => {
     if (!activeDrag) return;
@@ -1021,24 +990,6 @@ function WorkspaceShell(props: WorkspaceProps) {
     setMobileThreadsOpen(false);
     setComposerFocusSeq((n) => n + 1);
   }, []);
-
-  const handleToggleThreadsSidebar = useCallback(() => {
-    if (isDesktopSidebars) {
-      setLeftSidebarOpen((prev) => !prev);
-    } else {
-      setMobileResourcesOpen(false);
-      setMobileThreadsOpen((prev) => !prev);
-    }
-  }, [isDesktopSidebars]);
-
-  const handleToggleResourcesSidebar = useCallback(() => {
-    if (isDesktopSidebars) {
-      setRightSidebarOpen((prev) => !prev);
-    } else {
-      setMobileThreadsOpen(false);
-      setMobileResourcesOpen((prev) => !prev);
-    }
-  }, [isDesktopSidebars]);
 
   const openCommandPalette = useCallback((initialQuery = "") => {
     setPaletteQuery(initialQuery);
@@ -1127,8 +1078,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   }, [threads.attention, selectedThreadId, navigateToThread]);
 
   const focusThreadsPane = useCallback(() => {
-    if (isDesktopSidebars) setLeftSidebarOpen(true);
-    else {
+    if (!isDesktopSidebars) {
       setMobileResourcesOpen(false);
       setMobileThreadsOpen(true);
     }
@@ -1137,7 +1087,6 @@ function WorkspaceShell(props: WorkspaceProps) {
 
   const focusResourcesPane = useCallback(() => {
     if (isDesktopSidebars) {
-      setRightSidebarOpen(true);
       if (viewing) navigate({ threadId: selectedThreadId, view: "conversation", resourceId: null });
     }
     else {
@@ -1155,7 +1104,6 @@ function WorkspaceShell(props: WorkspaceProps) {
   const openAddResourceMenu = useCallback(() => {
     // Target the visible sidebar, not the workspace index that can be mounted behind the conversation.
     if (isDesktopSidebars) {
-      setRightSidebarOpen(true);
       if (viewing) navigate({ threadId: selectedThreadId, view: "conversation", resourceId: null });
     }
     else {
@@ -1166,20 +1114,6 @@ function WorkspaceShell(props: WorkspaceProps) {
       document.querySelector<HTMLElement>('aside[aria-label="Resources"] [data-shortcut="resources.add"]')?.click(),
     );
   }, [isDesktopSidebars, viewing, selectedThreadId, navigate]);
-
-  const toggleZenMode = useCallback(() => {
-    if (!isDesktopSidebars) return;
-    if (leftSidebarOpen || rightSidebarOpen) {
-      zenRestoreRef.current = { left: leftSidebarOpen, right: rightSidebarOpen };
-      setLeftSidebarOpen(false);
-      setRightSidebarOpen(false);
-    } else {
-      const restore = zenRestoreRef.current ?? { left: true, right: true };
-      setLeftSidebarOpen(restore.left);
-      setRightSidebarOpen(restore.right);
-      zenRestoreRef.current = null;
-    }
-  }, [isDesktopSidebars, leftSidebarOpen, rightSidebarOpen]);
 
   const snoozeThread = useCallback(
     (threadId: string, rule: SnoozeRuleInput) => {
@@ -1238,26 +1172,12 @@ function WorkspaceShell(props: WorkspaceProps) {
 
   const viewMenuEntries = useCallback(
     (): MenuEntry[] => [
-      {
-        id: "toggle-threads",
-        label: "Toggle Threads sidebar",
-        shortcut: primaryShortcut("view.toggleThreads"),
-        onSelect: handleToggleThreadsSidebar,
-      },
-      {
-        id: "toggle-resources",
-        label: "Toggle Resources pane",
-        shortcut: primaryShortcut("view.toggleResources"),
-        onSelect: handleToggleResourcesSidebar,
-      },
-      { id: "zen", label: "Toggle Zen mode", shortcut: primaryShortcut("view.zen"), onSelect: toggleZenMode },
-      { id: "sep-view", type: "separator" },
       { id: "theme", label: "Toggle Light/Dark theme", shortcut: primaryShortcut("view.theme"), onSelect: handleToggleTheme },
       { id: "shortcuts", label: "Keyboard shortcuts", shortcut: primaryShortcut("app.shortcuts"), onSelect: () => keyboard.setSheetOpen(true) },
       { id: "usage", label: "Usage & limits", shortcut: primaryShortcut("app.usage"), onSelect: () => openSettings("usage") },
       { id: "settings", label: "Open Settings", shortcut: primaryShortcut("app.settings"), onSelect: () => openSettings("account") },
     ],
-    [handleToggleThreadsSidebar, handleToggleResourcesSidebar, toggleZenMode, handleToggleTheme, keyboard],
+    [handleToggleTheme, keyboard],
   );
 
   const activeSection: ThreadSection | null = activeThread
@@ -1409,9 +1329,6 @@ function WorkspaceShell(props: WorkspaceProps) {
       },
       enabled: tabsShown && pageInFront,
     },
-    "view.toggleThreads": { run: handleToggleThreadsSidebar },
-    "view.toggleResources": { run: handleToggleResourcesSidebar },
-    "view.zen": { run: toggleZenMode, enabled: isDesktopSidebars },
     "view.theme": { run: handleToggleTheme },
     "view.hints": { run: () => keyboard.setHintsPinned(!keyboard.hintsPinned) },
     "app.usage": {
@@ -1442,6 +1359,34 @@ function WorkspaceShell(props: WorkspaceProps) {
     },
     [activeDraftKey, focusComposer],
   );
+
+  const insertReference = (token:string) => {
+    const mentions=parseMessageMentions(draftContext).mentions;
+    const other=mentions.filter(item=>item.raw!==token && !(token.startsWith("@model:") && item.kind==="model"));
+    setDrafts(prev=>({...prev,[contextKey]:[...other.map(m=>m.raw),token].join(" ")}));
+    focusComposer();
+  };
+  const [jump,setJump]=useState<{threadId:string;id:string}>();
+  useEffect(()=>{
+    if (!jump || paneThread?.id!==jump.threadId) return;
+    const el=document.querySelector<HTMLElement>('[data-message-id="'+CSS.escape(jump.id)+'"]');
+    if (!el) return;
+    setJump(undefined);
+    requestAnimationFrame(()=>{
+      el.scrollIntoView({block:"center"});
+      el.animate([{backgroundColor:"color-mix(in srgb, var(--accent) 25%, transparent)"},{backgroundColor:"transparent"}],{duration:1500});
+    });
+  },[jump,paneThread]);
+  const openReference=(token:string)=>{
+    const target=referenceTarget(token);
+    if (!target) return insertReference(token);
+    if (target.kind==="attachment" && target.id) {
+      navigate({threadId:target.threadId,view:"resources",resourceId:target.id});
+      return;
+    }
+    navigateToThread(target.threadId);
+    if (target.kind==="message" && target.id) setJump({threadId:target.threadId,id:target.id});
+  };
 
   const handleSendMessage = async (
     mode: "send" | "queue" | "steer" = "send",
@@ -1501,7 +1446,10 @@ function WorkspaceShell(props: WorkspaceProps) {
   // Quick actions (see domain/resource-actions.ts): an instruction into the thread, or one of a few
   // direct things done to the resource itself.
   runQuickActionRef.current = async (resource, threadId, action) => {
-    const effect = action.effect;
+    const current = paneThread?.id === threadId && paneThread.resources.find(item => item.id === resource.id);
+    if (!current) return "Resource unavailable";
+    resource = current;
+    const effect = resolveResourceAction(current, action.id).effect;
     switch (effect.kind) {
       case "view":
         openResourceInBrowser(resource, threadId);
@@ -1530,7 +1478,7 @@ function WorkspaceShell(props: WorkspaceProps) {
           return "Could not copy link";
         }
       case "toggle_role":
-        await setRoleMut.mutate({
+        await updateResourceMut.mutate({
           threadId,
           resourceId: resource.id,
           role: resource.role === "blocking" ? "informational" : "blocking",
@@ -1609,6 +1557,7 @@ function WorkspaceShell(props: WorkspaceProps) {
   );
 
   return (
+    <ReferenceContext.Provider value={{workspace,open:openReference,insert:insertReference}}>
     <ResourceOpenerContext.Provider value={resourceOpener}>
       <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
         {/* GitHub authorization revoked, expired, or missing scopes — needs the user */}
@@ -1713,10 +1662,10 @@ function WorkspaceShell(props: WorkspaceProps) {
           )}
 
           {/* Pane 1: Threads (Desktop resizable column) */}
-          {isDesktopSidebars && leftSidebarOpen && (
+          {isDesktopSidebars && (
             <>
               <div
-                style={{ width: `${leftWidth}px` }}
+                style={{ width: leftWidth, maxWidth: "32vw" }}
                 className="flex h-full shrink-0 overflow-hidden"
               >
                 <ThreadsPane
@@ -1724,7 +1673,6 @@ function WorkspaceShell(props: WorkspaceProps) {
                   selectedThreadId={selectedThreadId}
                   onSelectThread={handleSelectThread}
                   onCreateThread={handleNewThread}
-                  onClose={() => setLeftSidebarOpen(false)}
                   onOpenThread={openThreadAndCompose}
                   getThreadMenu={getThreadMenu}
                   retitlingIds={retitling}
@@ -1784,9 +1732,7 @@ function WorkspaceShell(props: WorkspaceProps) {
             thread={paneThread} tabs={viewerTabs} pages={viewerPages.pages} conversation={showConversation || !paneThread}
             onConversation={() => navigate({ threadId: selectedThreadId, resourceId: null, view: "conversation" })}
             onChangeTabs={changeViewerTabs} onReload={id => { if (mayDiscardEdits([id])) viewerPages.reload(id); }}
-            focusSeq={composerFocusSeq}
-            resourcesOpen={isDesktopSidebars ? rightSidebarOpen : mobileResourcesOpen}
-            resourcesProps={{ thread: paneThread, onClose: () => setRightSidebarOpen(false), onSendIntent: (text) => { focusComposer(); void handleSendMessage("send", text); }, onAddMentionPrefix: handleAddMentionPrefix, emulatorMode: props.emulatorMode, onExit: focusComposer }}
+            resourcesProps={{ thread: paneThread, onSendIntent: (text) => { focusComposer(); void handleSendMessage("send", text); }, onAddMentionPrefix: handleAddMentionPrefix, emulatorMode: props.emulatorMode, onExit: focusComposer }}
           >
           <ThreadPane
             thread={paneThread}
@@ -1823,10 +1769,10 @@ function WorkspaceShell(props: WorkspaceProps) {
               if (!selectedThreadId) return;
               void reactivateMut.mutate({ threadId: selectedThreadId });
             }}
-            threadsPaneOpen={isDesktopSidebars ? leftSidebarOpen : mobileThreadsOpen}
-            onToggleThreadsPane={handleToggleThreadsSidebar}
-            resourcesPaneOpen={isDesktopSidebars ? rightSidebarOpen : mobileResourcesOpen}
-            onToggleResourcesPane={handleToggleResourcesSidebar}
+            threadsPaneOpen={mobileThreadsOpen}
+            onToggleThreadsPane={isDesktopSidebars ? undefined : () => setMobileThreadsOpen(true)}
+            resourcesPaneOpen={mobileResourcesOpen}
+            onToggleResourcesPane={isDesktopSidebars ? undefined : () => setMobileResourcesOpen(true)}
             settleRequestSeq={settleRequestSeq}
             composerFocusSeq={composerFocusSeq}
             onOpenUsage={() => openSettings("usage")}
@@ -1918,5 +1864,6 @@ function WorkspaceShell(props: WorkspaceProps) {
 
       </div>
     </ResourceOpenerContext.Provider>
+    </ReferenceContext.Provider>
   );
 }

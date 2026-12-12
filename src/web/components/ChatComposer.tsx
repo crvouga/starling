@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { ReferenceContext } from "./Reference.tsx";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { ListBox, Surface } from "@heroui/react";
 import { AtSign, CircleAlert, Cpu, Gauge, LoaderCircle, Paperclip, Pencil, Send, Square, X } from "lucide-react";
@@ -69,6 +71,7 @@ const MODEL_AND_EFFORT_SUGGESTIONS: readonly MentionSuggestion[] = [
 ];
 
 export function ChatComposer(props: ChatComposerProps) {
+  const {workspace}=useContext(ReferenceContext);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -147,7 +150,7 @@ export function ChatComposer(props: ChatComposerProps) {
     dragDepth.current = 0;
     setDragging(null);
     if (e.dataTransfer.files.length) attachFiles(Array.from(e.dataTransfer.files));
-    else insertContext(droppedText(e.dataTransfer, props.threads, props.resources));
+    else insertContext(droppedText(e.dataTransfer, props.threads, props.resources,workspace));
   };
   const onPasteCapture = (e: ClipboardEvent<HTMLDivElement>) => {
     const files = Array.from(e.clipboardData?.files ?? []);
@@ -157,8 +160,12 @@ export function ChatComposer(props: ChatComposerProps) {
   };
 
   const textarea = () => wrapperRef.current?.querySelector("textarea") ?? null;
+  // A drop can schedule focus just before the user types a new mention.
+  const focusGeneration = useRef(0);
   const focusAt = (pos?: number) => {
+    const generation = ++focusGeneration.current;
     requestAnimationFrame(() => {
+      if (generation !== focusGeneration.current) return;
       const ta = textarea();
       if (!ta) return;
       ta.focus();
@@ -192,9 +199,11 @@ export function ChatComposer(props: ChatComposerProps) {
     });
     const all: MentionSuggestion[] = [
       ...attached,
-      ...Array.from(props.threads.values(), thread => ({
-        token: "@thread:" + thread.id, kind: "thread" as const, detail: thread.title,
-      })),
+      ...workspace.query({text:activeMention.query,limit:100}).flatMap(node => {
+        if (node.resourceId && props.resources.some(item => item.id===node.resourceId)) return [];
+        const kind=parseMessageMentions(node.reference).mentions[0]?.kind;
+        return kind ? [{token:node.reference,kind,detail:node.displayName}] : [];
+      }),
       ...SERVICE_NAMES.map((name) => ({
         token: `@${activeMention.query.startsWith("emulator:") ? "emulator" : "service"}:${name}`,
         kind: "service" as const, detail: "Emulated service",
@@ -205,8 +214,8 @@ export function ChatComposer(props: ChatComposerProps) {
     const q = activeMention.query;
     const unique = Array.from(new Map(all.map((s) => [s.token, s])).values());
     if (unique.some((s) => s.token.toLowerCase() === "@" + q)) return [];
-    return unique.filter((s) => s.token.toLowerCase().includes(q) || s.detail.toLowerCase().includes(q) || s.kind.startsWith(q)).slice(0, 8);
-  }, [activeMention, props.availableRepos, props.resources, props.threads]);
+    return unique.filter((s) => s.token.toLowerCase().includes(q) || s.detail.toLowerCase().includes(q) || s.kind.startsWith(q) || workspace.resolve(s.token)?.type.startsWith(q)).slice(0, 8);
+  }, [activeMention, props.availableRepos, props.resources, workspace]);
 
   useEffect(() => setMentionIndex(0), [activeMention?.query]);
 
@@ -347,9 +356,9 @@ export function ChatComposer(props: ChatComposerProps) {
               >
                 <span className="inline-flex min-w-0 items-center gap-2.5">
                   <MentionKindIcon kind={s.kind} />
-                  <span className="truncate font-mono text-sm font-medium md:text-xs">{s.token}</span>
+                  <span className="truncate font-mono text-sm font-medium md:text-xs">{s.kind==="ref" || s.kind==="thread" ? s.detail : s.token}</span>
                 </span>
-                <span className="hidden shrink-0 text-xs text-muted sm:inline">{s.detail}</span>
+                <span className="hidden max-w-48 truncate text-xs text-muted sm:inline">{workspace.resolve(s.token)?.type ?? s.detail}</span>
               </ListBox.Item>
             ))}
           </ListBox>
@@ -373,6 +382,7 @@ export function ChatComposer(props: ChatComposerProps) {
           rows={2}
           value={props.draft}
           onChange={(e) => {
+            focusGeneration.current++;
             props.onDraftChange(e.currentTarget.value);
             setCursorPos(e.currentTarget.selectionStart);
             setMentionDismissed(false);
@@ -398,7 +408,7 @@ export function ChatComposer(props: ChatComposerProps) {
                     <MentionKindIcon kind={m.kind} />
                     <span className="max-w-40 truncate" title={m.raw}>{m.kind === "upload" ? (parseUploadRef(m.value)?.name ?? m.raw)
                       : m.kind === "thread" ? props.threads.get(m.value)?.title ?? m.raw
-                      : m.kind === "ref" ? props.resources.find(r => r.id === m.value)?.displayName ?? m.raw
+                      : m.kind === "ref" ? workspace.resolve(m.raw)?.displayName ?? props.resources.find(r => r.id === m.value)?.displayName ?? m.raw
                       : m.kind === "model" ? resolveWorkersAiModelSpec(parsedMentions.model).displayName : m.raw}</span>
                     <button aria-label={`Remove ${m.raw}`} className="!p-0.5" onClick={() => {
                       const start = props.draft.indexOf(m.raw);

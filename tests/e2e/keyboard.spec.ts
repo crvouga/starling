@@ -66,19 +66,6 @@ test.describe("Keyboard-first workspace (desktop)", () => {
   test("IDE shortcuts work from inside the composer", async ({ page }) => {
     await signIn(page);
     const composer = page.getByLabel("Message composer");
-    const threadsAside = page.locator('aside[aria-label="Threads"]');
-    const resourcesAside = page.locator('aside[aria-label="Resources"]');
-    await composer.click();
-
-    // ⌘B / ⌘⌥B (Ctrl elsewhere) toggle the sidebars, like VS Code.
-    await page.keyboard.press("Control+b");
-    await expect(threadsAside).toBeHidden();
-    await page.keyboard.press("Control+b");
-    await expect(threadsAside).toBeVisible();
-    await page.keyboard.press("Control+Alt+b");
-    await expect(resourcesAside).toBeHidden();
-    await page.keyboard.press("Control+Alt+b");
-    await expect(resourcesAside).toBeVisible();
 
     // ⌘⇧P opens the palette; ⌘, opens Settings; ⌘/ opens the cheat sheet.
     await composer.click();
@@ -314,17 +301,19 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(page.locator('aside[aria-label="Threads"]').locator(":focus")).toHaveCount(1);
   });
 
-  test("Zen mode hides both sidebars and restores them", async ({ page }) => {
+  test("desktop panes stay visible even with old hidden preferences", async ({page}) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("starling:left-sidebar-open","false");
+      localStorage.setItem("starling:right-sidebar-open","false");
+    });
     await signIn(page);
-    const threadsAside = page.locator('aside[aria-label="Threads"]');
-    const resourcesAside = page.locator('aside[aria-label="Resources"]');
-    await expect(threadsAside).toBeVisible();
-    await expect(resourcesAside).toBeVisible();
-    await page.keyboard.press("Control+\\");
-    await expect(threadsAside).toBeHidden();
-    await expect(resourcesAside).toBeHidden();
-    await page.keyboard.press("Control+\\");
-    await expect(threadsAside).toBeVisible();
-    await expect(resourcesAside).toBeVisible();
+    for (const width of [1440,1024]) {
+      await page.setViewportSize({width,height:800});
+      await page.keyboard.press("Control+b");
+      await page.keyboard.press("Control+Alt+b");
+      await page.keyboard.press("Control+\\");
+      for (const name of ["Threads","Resources"]) await expect(page.getByRole("complementary",{name})).toBeVisible();
+      await expect(page.getByLabel("Message composer")).toBeVisible();
+    }
   });
 });

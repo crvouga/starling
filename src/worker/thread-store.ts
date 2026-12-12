@@ -10,6 +10,7 @@ import {
 } from "../domain/types.ts";
 import { findQueuedMessageId, interpretUserMessage, MUTATION_REGISTRY } from "../sync/mutations.ts";
 import {
+  ensureMessageAttribution,
   REPLICATED_TABLE_SCHEMAS,
   sanitizeRowForReplication,
   SYNC_SCHEMA_VERSION,
@@ -137,6 +138,7 @@ export class ThreadStore {
     this.#ids = options?.ids ?? createRandomIdGenerator();
     this.#onPatch = options?.onPatch;
     this.#sql.exec(THREAD_SOURCE_DDL);
+    ensureMessageAttribution(this.#sql);
     this.#sql.exec(THREAD_PRIVATE_DDL);
   }
 
@@ -341,6 +343,7 @@ export class ThreadStore {
     effort?: ReasoningEffort;
     mode?: "send" | "queue" | "steer";
     attachments?: unknown;
+    delivery?: Pick<Extract<UserToThreadCommand, { kind: "deliver_message" }>, "origin" | "fromThreadId">;
   }): SendOutcome {
     const meta = this.getMeta();
     if (!meta) throw new Error("Thread is not initialized");
@@ -371,21 +374,28 @@ export class ThreadStore {
     let plan: SendPlan | null = null;
 
     const { patch } = this.#commit(params.mutationId, () => {
+      const active = this.#activeRun();
+      const newRunId = params.runId ?? `run_${params.mutationId}`;
+      const messageRunId = active && params.mode === "steer" ? active.id
+        : active || params.mode === "queue" ? null : newRunId;
       this.#sql.exec(
         `INSERT OR REPLACE INTO messages (
-          id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms
-        ) VALUES (?, ?, ?, 'user', ?, NULL, 0, ?, ?, ?)`,
+          id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms,
+          origin, from_thread_id
+        ) VALUES (?, ?, ?, 'user', ?, ?, 0, ?, ?, ?, ?, ?)`,
         params.messageId,
         meta.threadId,
         this.#nextSeq("messages"),
         parsed.safeText,
+        messageRunId,
         params.attachments ? JSON.stringify(params.attachments) : null,
         parsed.mentionResources.length > 0 ? JSON.stringify(parsed.mentionResources.map((r) => r.id)) : null,
         nowMs,
+        params.delivery?.origin ?? "user",
+        params.delivery?.fromThreadId ?? null,
       );
       this.#touch("messages", params.messageId);
 
-      const active = this.#activeRun();
       if (active && params.mode === "steer") {
         plan = { action: "steered", runId: active.id };
         const tlId = `tl_steer_${params.messageId}`;
@@ -420,12 +430,11 @@ export class ThreadStore {
         );
         this.#touch("queued_commands", qId);
       } else {
-        const runId = params.runId ?? `run_${params.mutationId}`;
-        plan = { action: "started_run", runId, effort: parsed.effort, model: parsed.model };
+        plan = { action: "started_run", runId: newRunId, effort: parsed.effort, model: parsed.model };
         if (parsed.model !== meta.model) {
           this.#sql.exec("UPDATE thread_meta SET model = ? WHERE id = 1", parsed.model);
         }
-        this.#startRunRow(runId, meta.threadId, nowMs);
+        this.#startRunRow(newRunId, meta.threadId, nowMs);
       }
     });
 
@@ -586,10 +595,10 @@ export class ThreadStore {
     return this.#sql.exec<{ status: string }>("SELECT status FROM runs WHERE id = ?", runId).toArray()[0]?.status ?? null;
   }
 
-  recentMessages(offset: number) {
-    return this.#sql.exec<{ role: string; content: string; truncated: number }>(
-      `SELECT role, substr(text,1,1500) AS content, length(text) > 1500 AS truncated FROM messages
-       WHERE role IN ('user','assistant') ORDER BY seq DESC LIMIT 20 OFFSET ?`, offset,
+  recentMessages(offset: number, messageId?:string) {
+    return this.#sql.exec<{ id:string; origin?:import("../domain/thread.ts").ThreadMessage["origin"]; fromThreadId?:string; role: "assistant" | "user"; content: string; truncated: number }>(
+      `SELECT id, role, origin, from_thread_id AS fromThreadId, substr(text,1,1500) AS content, length(text) > 1500 AS truncated FROM messages
+       WHERE role IN ('user','assistant') AND (? IS NULL OR id = ?) ORDER BY seq DESC LIMIT 20 OFFSET ?`, messageId ?? null, messageId ?? null, offset,
     ).toArray().reverse();
   }
 
@@ -603,19 +612,20 @@ export class ThreadStore {
       .map((m) => ({ role: m.role, content: m.text }));
   }
 
-  appendAssistantMessage(params: { runId: string; messageId: string; text: string }): SyncPatch | null {
+  appendAssistantMessage(params: { runId: string; messageId: string; text: string; resourceIds?:string[] }): SyncPatch | null {
     const meta = this.getMeta()!;
     const nowMs = this.#clock.now();
     const { patch } = this.#commit(undefined, () => {
       this.#sql.exec(
         `INSERT OR REPLACE INTO messages (
           id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms
-        ) VALUES (?, ?, ?, 'assistant', ?, ?, 0, NULL, NULL, ?)`,
+        ) VALUES (?, ?, ?, 'assistant', ?, ?, 0, NULL, ?, ?)`,
         params.messageId,
         meta.threadId,
         this.#nextSeq("messages"),
         redactSecrets(params.text),
         params.runId,
+        params.resourceIds?.length ? JSON.stringify(params.resourceIds) : null,
         nowMs,
       );
       this.#touch("messages", params.messageId);
@@ -812,6 +822,7 @@ export class ThreadStore {
     return this.sendMessage({
       mutationId: command.opId,
       messageId: command.messageId,
+      delivery: command,
       text: command.text,
       effort: command.effort,
       mode: "send",

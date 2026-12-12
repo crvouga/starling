@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { ReferenceContext } from "./Reference.tsx";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button, Chip, Kbd, Modal, ScrollShadow } from "@heroui/react";
 import {
@@ -10,7 +12,6 @@ import {
   Gauge,
   Keyboard,
   Layers,
-  Maximize2,
   MessageSquare,
   Moon,
   PanelLeft,
@@ -146,9 +147,6 @@ const ACTION_ICONS: Readonly<Record<string, ReactNode>> = {
   "approval.approve": <ThumbsUp className="size-5 shrink-0 text-success md:size-4" />,
   "approval.deny": <ThumbsDown className="size-5 shrink-0 text-danger md:size-4" />,
   "resources.add": <Plus className={ICON} />,
-  "view.toggleThreads": <PanelLeft className={ICON} />,
-  "view.toggleResources": <Layers className={ICON} />,
-  "view.zen": <Maximize2 className={ICON} />,
   "view.hints": <Pin className={ICON} />,
   "app.usage": <Gauge className={ICON} />,
   "app.settings": <Settings className={ICON} />,
@@ -161,8 +159,6 @@ const ACTION_KEYWORDS: Readonly<Record<string, string>> = {
   "thread.reopen": "reopen reactivate resume settled thread",
   "thread.wake": "wake unsnooze resume thread",
   "thread.snooze": "snooze defer later hold",
-  "view.toggleThreads": "toggle sidebar threads left panel collapse expand",
-  "view.toggleResources": "toggle resources right pane panel",
   "view.theme": "theme light dark appearance mode color",
   "app.usage": "usage cost spend budget limit billing cloudflare workers ai sandbox tokens models r2",
   "app.settings": "settings preferences usage limits workers ai github",
@@ -174,6 +170,7 @@ const ACTION_KEYWORDS: Readonly<Record<string, string>> = {
 };
 
 export function CommandPalette(props: CommandPaletteProps) {
+  const {workspace,open}=useContext(ReferenceContext);
   const platform = usePlatform();
   const opener = useResourceOpener();
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -270,6 +267,16 @@ export function CommandPalette(props: CommandPaletteProps) {
       }
     }
 
+    if (includeResources && terms) {
+      for (const node of workspace.query({text:terms,limit:30})) {
+        if (node.type==="thread" || (node.resourceId && node.threadId===props.activeThread?.id)) continue;
+        const parent = node.threadId && workspace.resolve("@thread:"+node.threadId);
+        results.push({id:node.reference,group:"Resources",title:node.displayName,
+          subtitle:node.type+(parent ? " · "+parent.displayName : " · Add to message"),
+          keywords:node.reference,icon:<Layers className={ICON}/>,onSelect:()=>open(node.reference)});
+      }
+    }
+
     if (includeActions) {
       const catalogItems: PaletteItem[] = [];
       for (const def of ACTIONS) {
@@ -363,7 +370,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     }
 
     return results;
-  }, [parsed, props, opener]);
+  }, [parsed, props, opener, workspace, open]);
 
   useEffect(() => {
     setActiveIndex(0);

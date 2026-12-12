@@ -20,7 +20,7 @@ interface ThreadsPaneProps {
   readonly selectedThreadId: string | null;
   readonly onSelectThread: (threadId: string) => void;
   readonly onCreateThread: () => void;
-  readonly onClose: () => void;
+  readonly onClose?: () => void;
   /** Select the thread and move keyboard focus to the composer (Enter on a row). */
   readonly onOpenThread: (threadId: string) => void;
   /** Context-menu entries for a thread row (right-click, Menu key, or `M`). */
@@ -181,7 +181,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
             tooltip={`New thread (${newThreadShortcut})`}
             onPress={props.onCreateThread}
           />
-          <IconButton label="Close threads pane" icon={ChevronLeft} onPress={props.onClose} />
+          {props.onClose && <IconButton label="Close threads pane" icon={ChevronLeft} onPress={props.onClose} />}
         </div>
       </div>
 

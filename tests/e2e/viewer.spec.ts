@@ -55,9 +55,6 @@ test("resources open beside the thread on desktop and fill the workspace on mobi
     await expect(main.getByLabel("Message composer")).toBeVisible();
     const bounds = (await main.boundingBox())!;
     expect((await page.locator("#workspace-resource-view").boundingBox())!.x).toBeGreaterThanOrEqual(bounds.x + bounds.width);
-    await page.getByRole("button", { name: "Expand resource" }).click();
-    await expect(main).toBeHidden();
-    await page.getByRole("button", { name: "Show thread alongside" }).click();
     await expect(main).toBeVisible();
   }
   const frame = page.frameLocator('iframe[title="Workspace"]');
@@ -199,6 +196,11 @@ test("attach and reuse resources without starting a run or losing the draft", as
   await expect(pane.getByRole("link", { name: /Board meeting/ })).toBeVisible();
   await expect(composer).toHaveValue("Compare these");
   await expect(log).not.toContainText("orders.csv");
+  await pane.getByRole("link", { name: /Board meeting/ }).click();
+  const quick = pane.getByRole("group", { name: "Quick actions" });
+  await expect(quick.locator("[data-a2ui-surface]").getByRole("button", { name: "Add to message" })).toBeVisible();
+  await expect(pane.locator("iframe")).toHaveCount(0);
+  await pane.getByRole("tab", { name: "Resources", exact: true }).click();
   await pane.getByRole("link", { name: /orders.csv/ }).click();
   await expect(page.getByRole("cell", { name: "321" })).toBeVisible();
   await page.getByRole("button", { name: "Actions for orders.csv" }).click();

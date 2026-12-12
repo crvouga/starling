@@ -10,7 +10,9 @@ A workspace for working with agents on documents, data, software and other tasks
 
 1. **Sign in with GitHub** — Single sign-in via Clerk (`app_3NDv5ePG46m06SIFWzAEdUqx9oY`) authenticates your session and authorizes GitHub access (`repo`, `workflow`, `read:org`, `read:user`, `user:email`). Zero API keys to paste.
 2. **Create a thread** with **+** or `⌘N` (`⌘⇧O` in a browser tab). Describe the work in the middle pane. Drop in a file, paste it, or use the paperclip. No repository is required.
-3. **Work with resources** on the right. Choose **Add resource** to attach something to an existing thread without starting a run. In a new thread, attachments go into the first message. Open an item beside the conversation, expand it for more room, or use **Add to message** to reference it again.
+3. **Work with resources** on the right. Choose **Add resource** to attach something to an existing thread without starting a run. In a new thread, attachments go into the first message. Open an item beside the conversation, resize the pane for more room, or use **Add to message** to reference it again.
+
+At 1024 CSS pixels and wider, Threads and Resources stay visible beside Chat. Drag a divider to resize a pane. On smaller screens, use the buttons in Chat to open either drawer. Resource tabs live in Resources.
 
 ### Working across threads
 
@@ -28,6 +30,21 @@ A workspace for working with agents on documents, data, software and other tasks
 - Attach workspace folders, files, processes, repositories, pull requests, issues and links. The **Other resource** option saves a named reference. Use the search fields to find threads and resources.
 - Service references such as `@service:postgres` and `@service:stripe` report the local emulator fleet. They do not authorize access to live accounts. Folder contents and process logs require an awake workspace.
 - Inline references also work, including `@pr:owner/repo#42`, `@folder:"Weekly reports"`, `@file:notes.md` and `@process:dev`.
+
+### Reviewing work and running Sheet scripts
+
+Ask for evidence with the task. An agent can publish a diagram, screenshot, recording or report from the workspace with `publish_file`. Open the linked file beside the reply. Published copies remain available after the sandbox is destroyed. A file demonstrates what it contains, so ask the agent to include the outcome and how it was checked.
+
+In the local simulator, try the following workflow with scripted replies and an in-memory Sheet.
+
+1. Send “Render a PNG diagram of how a file moves from sandbox to Resources to chat”. Open the image from Chat, then return to the Resources list.
+2. Choose **Add resource → Google Sheet → Attach Google Sheet**. Open the simulated sheet and choose **Inspect range**.
+3. Send “Set West revenue to 28000 in the connected sheet”. Inspect the saved script and target. Choose **Approve and run**. Compare the before and current values, then reload to review history or approve another run.
+4. Choose **Revoke access** to remove the stored credential. Revoke before deleting the thread.
+
+For live Sheets, configure the Worker secret `STARLING_VAULT_KEY` with 32 cryptographically random bytes encoded as base64. Keep the key stable. Enter a short-lived Google OAuth access token only in the connection form. Grant the least access needed. The broker enforces the thread, spreadsheet and tab-qualified range (up to 1,000 cells). Google may grant broader permissions to the token itself. Revocation in Starling removes its encrypted copy. Revoke at Google separately if needed.
+
+The agent can inspect the connected range and publish a reusable `.sheet.json` resource. Each write requires human approval of a saved script. For example, `{"version":1,"steps":[{"action":"set","cell":"B2","value":28000}]}` sets one cell. The broker accepts up to 100 distinct cell assignments, sends raw values and reads back the result. Scripts cannot evaluate code, issue network requests or access the credential. A failed verification can follow a successful write. Inspect the range before retrying. History shows the last 100 operations without tokens or cell contents.
 
 
 ---
@@ -68,7 +85,6 @@ Every workspace action is reachable without a mouse, with the shortcuts you alre
 | `⌘N` (`⌘⇧O` in a browser tab) | New thread |
 | `⌘⇧D` · `⌘⇧H` | Settle or reopen · snooze or wake |
 | `⌘.` · `⌘⇧↵` / `⌘⇧⌫` | Stop run · approve / deny the pending request |
-| `⌘B` · `⌘⌥B` · `⌘\` | Toggle Threads · Resources · Zen mode (hide both) |
 | `⌘,` · `⌘⇧U` · `⌘⇧L` | Settings · Usage · light/dark theme |
 | `Enter` / `⌘Enter` / `Esc` (composer) | Send or queue · steer · leave composer for the conversation |
 | `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists (`Enter` opens a resource in a tab, `⌘Enter` in a new tab) |

@@ -18,7 +18,6 @@ import { useThreadSubscription } from "../../sync/react.tsx";
 import { ChatComposer } from "./ChatComposer.tsx";
 import { ConversationFeed } from "./ConversationFeed.tsx";
 import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
-import { useActionShortcut } from "../keyboard/keyboard-context.ts";
 import { ICON_BUTTON_CLASS, IconButton } from "../ui/icons.tsx";
 import { Swap } from "../ui/motion.tsx";
 
@@ -40,9 +39,9 @@ interface ThreadPaneProps {
   readonly onSettle: (acknowledgedObligations: readonly string[]) => void;
   readonly onReactivate: () => void;
   readonly threadsPaneOpen: boolean;
-  readonly onToggleThreadsPane: () => void;
+  readonly onToggleThreadsPane?: () => void;
   readonly resourcesPaneOpen: boolean;
-  readonly onToggleResourcesPane: () => void;
+  readonly onToggleResourcesPane?: () => void;
   readonly settleRequestSeq?: number;
   readonly composerFocusSeq?: number;
   readonly onOpenUsage?: () => void;
@@ -77,8 +76,6 @@ export function ThreadPane(props: ThreadPaneProps) {
     label: `Usage · ${formatUsd(thread.usage.totalUsd, { compact: true })} · ${formatCompactTokens(thread.usage.inputTokens + thread.usage.outputTokens)} tok`,
   });
   const heading = thread?.title ?? (props.emptyState === "loading" ? "Loading thread…" : props.emptyState === "unavailable" ? "Thread unavailable" : "New thread");
-  const toggleThreadsShortcut = useActionShortcut("view.toggleThreads");
-  const toggleResourcesShortcut = useActionShortcut("view.toggleResources");
   // Opening a thread loads ONLY this conversation (cached rows show instantly) and keeps it live
   // while mounted; switching away closes its socket. Token streaming arrives as an in-memory overlay.
   const conversation = useThreadSubscription(thread?.id ?? null);
@@ -86,7 +83,7 @@ export function ThreadPane(props: ThreadPaneProps) {
     thread !== null && !conversation.synced && !conversation.cached && !conversation.error;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [following, setFollowing] = useState(true);
-  const lastUser = thread?.messages.findLast((message) => message.role === "user")?.id;
+  const lastUser = thread?.messages.findLast((message) => message.role === "user" && (!message.origin || message.origin === "user"))?.id;
   useEffect(() => { setFollowing(true); }, [thread?.id, lastUser]);
   useEffect(() => {
     const log = scrollRef.current;
@@ -134,14 +131,12 @@ export function ThreadPane(props: ThreadPaneProps) {
   return (
     <main aria-label="Thread" data-zone="thread" className="flex h-full min-w-0 flex-1 flex-col bg-background">
       <header className="flex h-14 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 md:h-12">
-        <IconButton
+        {props.onToggleThreadsPane && <IconButton
           label="Toggle threads sidebar"
-          shortcutId="view.toggleThreads"
           icon={PanelLeft}
-          tooltip={`Threads (${toggleThreadsShortcut})`}
           active={props.threadsPaneOpen}
           onPress={props.onToggleThreadsPane}
-        />
+        />}
 
         <div className="flex min-w-0 flex-1 items-center gap-2.5 px-1">
           {thread?.parentThreadId && (
@@ -177,15 +172,13 @@ export function ThreadPane(props: ThreadPaneProps) {
             <IconButton label="Reopen" shortcutId="thread.reopen" icon={RotateCcw} onPress={props.onReactivate} />
           ) : null}
 
-          <IconButton
+          {props.onToggleResourcesPane && <IconButton
             label="Toggle resources pane"
-            shortcutId="view.toggleResources"
             icon={Layers}
-            tooltip={`Resources (${toggleResourcesShortcut})`}
             active={props.resourcesPaneOpen}
             badge={thread?.resources.length}
             onPress={props.onToggleResourcesPane}
-          />
+          />}
         </div>
       </header>
 
@@ -218,7 +211,7 @@ export function ThreadPane(props: ThreadPaneProps) {
         className="min-h-0 flex-1 overflow-y-auto px-4 py-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50 md:px-6"
       >
         <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-5">
-          {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
+          {!thread || (thread.messages.length === 0 && thread.timeline.length === 0 && !thread.approvals.length && !thread.providerFailure && !thread.executionFailure && !thread.runs.some(run => run.status === "failed")) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
               {loadingConversation || props.emptyState === "loading" ? (
                 <span role="status" className="animate-pulse text-sm text-muted">Loading conversation…</span>

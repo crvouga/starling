@@ -96,6 +96,10 @@ export class World {
   readonly objects = new InMemoryObjectStore();
   readonly ai: WorkersAiBinding;
   readonly #ids: () => IdGenerator;
+  readonly #sheets = {
+    vaultKey: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))),
+    fixture: new Map<string, string | number | boolean>(),
+  };
   readonly #users = new Map<string, UserNode>();
   readonly #threads = new Map<string, ThreadNode>();
   readonly #alarms = new Map<string, Alarm>();
@@ -154,6 +158,7 @@ export class World {
     });
     node.runtime = new UserRuntime({
       store: node.store,
+      sheets: this.#sheets,
       threads: (uid, threadId) => ({
         applyCommand: async (p) => {
           const command = p.command as { kind: string; opId: string };
@@ -196,14 +201,16 @@ export class World {
     node.runtime = holder.rt = new ThreadRuntime({
       store: node.store,
       objects: this.objects,
-      readMessages: (uid, id, offset) => this.thread(uid, id).readMessages(uid, id, offset),
+      readMessages: (uid, id, offset, messageId) => this.thread(uid, id).readMessages(uid, id, offset, messageId),
       user: (uid) => ({
         applyThreadOp: async (op) => {
           if (this.faults.threadToUser?.(op)) throw new Error("injected: thread→user delivery failed");
           this.opLog.push(op);
           return this.#userNode(uid).runtime.applyThreadOp(op);
         },
-        getThreadResources: async (id) => this.#userNode(uid).runtime.getThreadResources(id),
+        inspectSheet: (id,credentialId) => this.#userNode(uid).runtime.inspectSheet(id,credentialId),
+        getWorkspaceResources: async (id, resourceId) => this.#userNode(uid).runtime.getWorkspaceResources(id,resourceId),
+          getThreadResources: async (id) => this.#userNode(uid).runtime.getThreadResources(id),
         getThreadMeta: async (id) => this.#userNode(uid).runtime.getThreadMeta(id),
         resolveSandboxTarget: async (id, generation) => this.#userNode(uid).runtime.resolveSandboxTarget(id, generation),
       }),

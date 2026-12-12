@@ -23,12 +23,14 @@ export class Thread extends DurableObject<StarlingWorkerEnv> {
     });
     this.#runtime = new ThreadRuntime({
       store,
-      readMessages: (uid, id, offset) => env.THREADS.getByName(threadObjectName(uid, id)).readMessages(uid, id, offset),
+      readMessages: (uid, id, offset, messageId) => env.THREADS.getByName(threadObjectName(uid, id)).readMessages(uid, id, offset, messageId),
       objects: wrapCloudflareR2(env.STORAGE),
       user: (userId) => {
         const stub = env.USERS.getByName(userId);
         return {
           applyThreadOp: async (op) => (await stub.applyThreadOp(op)) as never,
+          inspectSheet: (id,credentialId) => stub.inspectSheet(id,credentialId),
+        getWorkspaceResources: async (id, resourceId) => stub.getWorkspaceResources(id,resourceId),
           getThreadResources: (id) => stub.getThreadResources(id),
           getThreadMeta: (threadId) => stub.getThreadMeta(threadId),
           resolveSandboxTarget: (sandboxId, generation) => stub.resolveSandboxTarget(sandboxId, generation),
@@ -58,8 +60,8 @@ export class Thread extends DurableObject<StarlingWorkerEnv> {
     void ctx.blockConcurrencyWhile(() => this.#runtime.recoverOnStart());
   }
 
-  readMessages(uid: string, id: string, offset: number) {
-    return this.#runtime.readMessages(uid, id, offset);
+  readMessages(uid: string, id: string, offset: number, messageId?:string) {
+    return this.#runtime.readMessages(uid, id, offset, messageId);
   }
   getSnapshot(params: { userId: string; threadId: string }) {
     return this.#runtime.getSnapshot(params);

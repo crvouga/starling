@@ -1,3 +1,4 @@
+import { workspaceResources, type Resource } from "../domain/workspace.ts";
 import { WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
 import {
   clampMonthlyBudgetUsd,
@@ -26,7 +27,7 @@ import {
   type ThreadSection,
   type TrackedDeliverable,
 } from "../domain/lifecycle.ts";
-import type { ResourceAction, ResourceAssociation, ResourceMetadata } from "../domain/resources.ts";
+import type { ProviderActionHint, ResourceAssociation, ResourceMetadata } from "../domain/resources.ts";
 import type {
   ApprovalRequest,
   MessageAttachment,
@@ -118,6 +119,8 @@ interface MessageRow {
   streaming: number;
   attachments_json: string | null;
   inline_resource_ids_json: string | null;
+  origin?: ThreadMessage["origin"] | null;
+  from_thread_id?: string | null;
   created_at_ms: number;
 }
 
@@ -231,7 +234,7 @@ export function mapResourceRow(row: ResourceRow): ResourceAssociation {
     role: row.role,
     source: row.source,
     url: row.url ?? undefined,
-    availableActions: safeJsonParse<ResourceAction[]>(row.available_actions_json, []),
+    availableActions: safeJsonParse<ProviderActionHint[]>(row.available_actions_json, []),
     metadata: safeJsonParse<ResourceMetadata>(row.metadata_json, {}),
     lastSyncedAtMs: row.last_synced_at_ms,
     staleAfterMs: row.stale_after_ms,
@@ -247,6 +250,8 @@ export function mapMessageRow(row: MessageRow): ThreadMessage {
     text: row.text,
     createdAtMs: row.created_at_ms,
     runId: row.run_id ?? undefined,
+    origin: row.origin ?? undefined,
+    fromThreadId: row.from_thread_id ?? undefined,
     streaming: row.streaming === 1 ? true : undefined,
     attachments: row.attachments_json
       ? safeJsonParse<MessageAttachment[]>(row.attachments_json, [])
@@ -988,5 +993,28 @@ export const getUsageSummary = defineQuery<
       },
       updatedAtMs: row?.updated_at_ms ?? 0,
     };
+  },
+});
+
+/** Both the replica and the agent use the same tenant-local projection. No second resource table. */
+export const getWorkspaceResources = defineQuery<{threadId?:string | null; resourceId?:string}, Resource[]>({
+  name:"getWorkspaceResources",
+  tables:["user_profile","threads","resources"],
+  run(sql,{threadId,resourceId}) {
+    const owner = getProfile.run(sql,{});
+    if (!owner) return [];
+    const threads = sql.exec<ThreadRow>(
+      `SELECT id,title,parent_thread_id,section,model,agent_run_status FROM threads
+       WHERE user_id = ? AND deleted_at_ms IS NULL
+       ORDER BY (id = ?) DESC, updated_at_ms DESC, id LIMIT 500`,owner.userId,threadId ?? ""
+    ).toArray().map(r=>({id:r.id,title:r.title,parentThreadId:r.parent_thread_id,model:r.model,
+      section:r.section,agentState:r.agent_run_status}));
+    const attachments = sql.exec<ResourceRow>(
+      `SELECT r.* FROM resources r JOIN threads t ON t.id = r.thread_id
+       WHERE t.user_id = ? AND t.deleted_at_ms IS NULL
+       ORDER BY (r.thread_id = ?) DESC, (r.id = ?) DESC, r.last_synced_at_ms DESC, r.id LIMIT 1000`,
+      owner.userId,threadId ?? "", resourceId ?? ""
+    ).toArray().map(r=>({threadId:r.thread_id,resource:mapResourceRow(r)}));
+    return workspaceResources({owner,threads,attachments});
   },
 });

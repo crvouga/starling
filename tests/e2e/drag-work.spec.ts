@@ -55,3 +55,30 @@ test("threads, attached resources and models can be dragged into a draft and ope
     if (proof) await page.video()?.saveAs(proof + "/navigate.webm");
   }
 });
+
+test("drag a message into chat and find another thread’s file from the composer",async({page,isMobile})=>{
+  test.skip(isMobile,"Pointer drag on desktop");
+  await page.request.post("/auth/local",{data:{login:"refs-"+Date.now()}});
+  await page.goto("/");
+  const input=page.getByLabel("Message composer");
+  const send=async(text:string)=>{
+    await input.fill(text);
+    await page.getByRole("button",{name:"Send",exact:true}).click();
+    await expect(page.getByRole("log")).toContainText("Simulated reply");
+  };
+  await send("Launch budget");
+  await page.getByLabel("Upload to resources").setInputFiles({name:"Estimates.csv",mimeType:"text/csv",buffer:Buffer.from("Cost\n42000")});
+  await expect(page.getByRole("link",{name:/Estimates.csv/})).toBeVisible();
+  await page.getByRole("button",{name:"New thread",exact:true}).click();
+  await send("Review vendor proposals");
+  await page.getByRole("button",{name:"Reference message"}).first().dragTo(input);
+  await expect(page.getByRole("button",{name:/^Remove @ref:message/})).toBeVisible();
+  await input.fill("Compare with @Estimates");
+  await page.getByRole("option",{name:/Estimates.csv/}).click();
+  await page.getByRole("button",{name:"Send",exact:true}).click();
+  const log=page.getByRole("log");
+  await expect(log.getByRole("button",{name:/Message · Review vendor/})).toBeVisible();
+  await log.getByRole("button",{name:"Estimates.csv",exact:true}).click();
+  await expect(page.getByRole("cell",{name:"42000"})).toBeVisible();
+  await expect(page.getByRole("heading",{name:"Launch budget"})).toBeVisible();
+});

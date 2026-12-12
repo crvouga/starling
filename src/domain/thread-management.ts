@@ -16,10 +16,4 @@ export const ThreadManagementSchema = z.strictObject({
   }
 });
 
-export const ResourceUpdateSchema = z.strictObject({
-  resourceId: z.string().min(1),
-  targetThreadId: threadId.optional(),
-  displayName: z.string().trim().min(1).max(256).optional(),
-  subtitle: z.string().max(512).optional(),
-  role: z.enum(["blocking", "informational"]).optional(),
-});
+export { ResourceUpdateSchema } from "./resource-actions.ts";

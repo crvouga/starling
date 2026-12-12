@@ -79,6 +79,7 @@ export interface PreviewTarget {
  * reads/writes go to that thread's own Durable Object.
  */
 export interface StarlingControlPlane {
+  sheetAction(userId:string, input:import("../domain/sheets.ts").SheetRequest):Promise<import("../domain/sheets.ts").SheetResult>;
   readonly appOrigin: string;
   /** Extra trusted browser origins (CSRF + Clerk authorized parties), e.g. workers.dev. */
   readonly additionalOrigins?: readonly string[];

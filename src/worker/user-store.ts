@@ -1,3 +1,5 @@
+import type { SheetEvent } from "../domain/sheets.ts";
+import { getWorkspaceResources } from "../sync/queries.ts";
 import { WORKERS_AI_EVALUATED_CANDIDATES, WORKERS_AI_RUN_LIMITS, DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import {
   addModelUsage,
@@ -63,6 +65,8 @@ import {
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
 import {
   MUTATION_REGISTRY,
+  applyResourceMutationInSql,
+  ResourceActionError,
   recomputeThreadLifecycleInSql,
   upsertResourceRowInSql,
   type SyncMutationName,
@@ -207,6 +211,14 @@ const SERVER_PRIVATE_DDL = `
     expires_at_ms INTEGER NOT NULL,
     used_at_ms INTEGER
   );
+  CREATE TABLE IF NOT EXISTS private_sheet_credentials (
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, scope TEXT NOT NULL, token TEXT
+  );
+  CREATE TABLE IF NOT EXISTS private_sheet_events (
+    seq INTEGER PRIMARY KEY, credential_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+    user_id TEXT NOT NULL, action TEXT NOT NULL, script_id TEXT, at_ms INTEGER NOT NULL, success INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS sheet_history ON private_sheet_events(credential_id, seq);
   CREATE TABLE IF NOT EXISTS private_automation_credentials (
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
@@ -328,6 +340,7 @@ export class UserStore {
         if (!have.has(column)) this.#sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
       }
     };
+    addColumns("private_sheet_events", { actor: "TEXT NOT NULL DEFAULT 'user'" });
     addColumns("user_profile", { compute_preference: "TEXT NOT NULL DEFAULT 'automatic'" });
     addColumns("threads", {
       deleted_at_ms: "INTEGER",
@@ -1207,6 +1220,8 @@ export class UserStore {
       .filter((r): r is string => r !== null);
   }
 
+  getWorkspaceResources(threadId:string, resourceId?:string) { return getWorkspaceResources.run(this.#sql,{threadId,resourceId}); }
+
   getThreadResources(threadId: string): readonly ResourceAssociation[] {
     return this.#loadThreadResources(threadId);
   }
@@ -1267,7 +1282,10 @@ export class UserStore {
     return { threadId: params.threadId, patch };
   }
 
-  applyWebhookEffect(threadId: string, effect: ParsedWebhookEffect): { changed: boolean; patch: SyncPatch | null } {
+  applyWebhookEffect(
+    effect: Pick<ParsedWebhookEffect, "resourceUpdates" | "wakeEventType"> & { threadId: string },
+  ): { changed: boolean; patch: SyncPatch | null } {
+    const { threadId } = effect;
     const nowMs = this.#clock.now();
     let changed = false;
     const { patch } = this.#commit({}, () => {
@@ -1332,17 +1350,25 @@ export class UserStore {
     switch (op.kind) {
       case "thread_manage":
         return this.#manageThread(op, nowMs);
+      case "associate_resource":
+      case "remove_resource":
       case "resource_update": {
-        const { resourceId, targetThreadId = op.threadId, ...changes } = op.request;
-        const source = this.getThreadMeta(op.threadId);
-        const target = this.getThreadMeta(targetThreadId);
-        if (!source || source.userId !== target?.userId) return deny("THREAD_NOT_FOUND", "Unknown thread");
-        const resource = this.#loadThreadResources(targetThreadId).find(r => r.id === resourceId);
-        if (!resource) return deny("RESOURCE_NOT_FOUND", "Unknown resource");
-        const updated = { ...resource, ...changes, version: Math.max(resource.version + 1, nowMs) };
-        upsertResourceRowInSql(this.#sql, targetThreadId, updated);
-        recomputeThreadLifecycleInSql(this.#sql, targetThreadId, nowMs);
-        return { status: "ok", value: updated };
+        const update = op.kind === "resource_update";
+        const threadId = update ? op.request.targetThreadId ?? op.threadId : op.threadId;
+        const sourceThreadId = update ? op.threadId : op.sourceThreadId ?? op.threadId;
+        try {
+          const resource = applyResourceMutationInSql(this.#sql, threadId,
+            update ? { kind: "update", ...op.request }
+              : op.kind === "associate_resource" ? { kind: "associate", resource: op.resource }
+              : { kind: "remove", resourceId: op.resourceId },
+            { userId: this.getProfile().userId, sourceThreadId, nowMs },
+          );
+          this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
+          return update && resource ? { status: "ok", value: { ...resource } } : { status: "ok" };
+        } catch (error) {
+          if (error instanceof ResourceActionError) return deny(error.code, error.message);
+          throw error;
+        }
       }
       case "model_manage":
         return this.#manageModel(op, nowMs);
@@ -1396,28 +1422,6 @@ export class UserStore {
       case "set_title": {
         if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
         this.#sql.exec("UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?", op.title, nowMs, op.threadId);
-        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
-        return { status: "ok" };
-      }
-      case "associate_resource": {
-        if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
-        const current = this.#loadThreadResources(op.threadId);
-        // Re-mentioning a resource must preserve observations, ownership of the association and role.
-        if (op.resource.source === "user" && current.some((r) => r.id === op.resource.id)) return { status: "ok" };
-        const merged = upsertResourceAssociation(current, op.resource);
-        if (merged.changed) {
-          const stored = merged.resources.find((r) => r.id === op.resource.id)!;
-          upsertResourceRowInSql(this.#sql, op.threadId, stored);
-          this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, op.threadId);
-          recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
-        }
-        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
-        return { status: "ok" };
-      }
-      case "remove_resource": {
-        if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
-        this.#sql.exec("DELETE FROM resources WHERE id = ? AND thread_id = ?", op.resourceId, op.threadId);
-        recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
         this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
@@ -1517,6 +1521,8 @@ export class UserStore {
         }
         this.#sql.exec("UPDATE threads SET parent_thread_id = ?, updated_at_ms = ? WHERE id = ?", parentThreadId ?? null, nowMs, id);
       } else if (action === "delete") {
+        if (this.#sql.exec("SELECT 1 FROM private_sheet_credentials WHERE thread_id = ? AND token IS NOT NULL LIMIT 1",id).toArray().length)
+          return deny("THREAD_BUSY","Revoke connected sheet access before deleting this thread.");
         if (id === op.threadId || this.#sql.exec(
           `SELECT 1 FROM threads WHERE id = ? AND (has_active_agent OR has_pending_approval OR queued_count OR
             EXISTS (SELECT 1 FROM threads WHERE parent_thread_id = ?) OR
@@ -1670,6 +1676,7 @@ export class UserStore {
     if (op.runStatus === "failed") {
       if (op.providerFailureKind) {
         const f: ProviderFailureState = {
+          runId: op.runId ?? undefined,
           code: op.errorCode ?? "WORKERS_AI_ERROR",
           message: redactSecrets(op.errorMessage ?? "Inference failed"),
           kind: op.providerFailureKind,
@@ -1679,6 +1686,7 @@ export class UserStore {
         providerFailure = JSON.stringify(f);
       } else {
         executionFailure = JSON.stringify({
+          runId: op.runId ?? undefined,
           code: op.errorCode ?? "RUN_FAILED",
           message: redactSecrets(op.errorMessage ?? "Agent run failed"),
           recovered: false,
@@ -2373,6 +2381,65 @@ export class UserStore {
   }
 
   // ===========================================================================
+  // Sheet records are private and never enter the sync revision log.
+  sheetOwner(threadId: string): string {
+    const { userId } = this.getProfile();
+    if (!this.#sql.exec("SELECT 1 FROM threads WHERE id = ? AND user_id = ? AND deleted_at_ms IS NULL", threadId, userId).toArray().length) {
+      throw new Error("Sheet unavailable");
+    }
+    return userId;
+  }
+
+  saveSheet(threadId: string, id: string, scope: string, token: string,
+    metadata: {spreadsheetId:string;range:string;simulated:boolean}): void {
+    this.sheetOwner(threadId);
+    this.#commit({}, () => {
+      this.#sql.exec("INSERT INTO private_sheet_credentials (id, thread_id, scope, token) VALUES (?, ?, ?, ?)", id, threadId, scope, token);
+      const now = this.#clock.now();
+      for (const credential of [false,true]) {
+        upsertResourceRowInSql(this.#sql,threadId,{
+          id: (credential ? "credential:" : "sheets:")+id, type: credential ? "custom" : "service",
+          displayName: (credential ? "Sheet access · " : "Google Sheet · ")+metadata.spreadsheetId,
+          subtitle:(metadata.simulated ? "Simulated · " : "")+metadata.range,
+          role:"informational",state:"connected",resolution:"resolved",source:"system",
+          metadata:{credentialId:id,spreadsheetId:metadata.spreadsheetId,range:metadata.range,simulated:metadata.simulated},
+          version:now,lastSyncedAtMs:now,staleAfterMs:null,availableActions:[],
+        });
+      }
+    });
+  }
+
+  sheetCredential(threadId: string, id: string) {
+    this.sheetOwner(threadId);
+    return this.#sql.exec<{ scope: string; token: string | null }>(
+      "SELECT scope, token FROM private_sheet_credentials WHERE id = ? AND thread_id = ?", id, threadId,
+    ).one();
+  }
+
+  revokeSheet(threadId: string, id: string): void {
+    this.sheetOwner(threadId);
+    this.#commit({}, () => {
+      this.#sql.exec("UPDATE private_sheet_credentials SET token = NULL WHERE id = ? AND thread_id = ?", id, threadId);
+      this.#sql.exec("UPDATE resources SET state = 'revoked', version = version + 1, last_synced_at_ms = ? WHERE thread_id = ? AND id IN (?, ?)",
+        this.#clock.now(),threadId,"credential:"+id,"sheets:"+id);
+    });
+  }
+
+  auditSheet(threadId: string, id: string, event: Omit<SheetEvent, "atMs">): void {
+    this.#sql.exec(
+      "INSERT INTO private_sheet_events (credential_id, thread_id, user_id, action, script_id, at_ms, success, actor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      id, threadId, event.userId, event.action, event.scriptId, this.#clock.now(), Number(event.success), event.actor ?? "user",
+    );
+  }
+
+  sheetHistory(threadId: string, id: string): SheetEvent[] {
+    const userId = this.sheetOwner(threadId);
+    return this.#sql.exec<Omit<SheetEvent, "success"> & { success: number }>(
+      `SELECT action, actor, script_id AS scriptId, at_ms AS atMs, user_id AS userId, success FROM private_sheet_events
+       WHERE credential_id = ? AND thread_id = ? AND user_id = ? ORDER BY seq DESC LIMIT 100`, id, threadId, userId,
+    ).toArray().map((row) => ({ ...row, success: !!row.success }));
+  }
+
   // Automation credentials (external systems trigger threads through the API)
   // ===========================================================================
 

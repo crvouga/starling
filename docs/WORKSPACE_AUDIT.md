@@ -1,15 +1,18 @@
 # Agentic workspace audit
 
-Reviewed December 10, 2026. Scope: product navigation, conversation and agent controls, resource actions, sync and recovery, GitHub tools, execution and persistence, authorization boundaries, and verification/deployment coverage.
+Reviewed December 11, 2026. Scope: product navigation, conversation and agent controls, resource actions, sync and recovery, GitHub tools, execution and persistence, authorization boundaries, and verification/deployment coverage.
 
-The product still has two work concepts: **Threads** and **Resources**. Tabs are views, not another persisted work object. Instructions and approvals belong to the conversation; resources are links with actions. No separate editor, task board, project hierarchy, or agent-management dashboard is needed for this model.
+Threads form a tree on the left. Chat shows the selected thread’s events in the center. Resources and their tabs open on the right. Desktop keeps all three visible and small screens use drawers.
+
+A resource has an identity and relationships. The workspace query projects addressable items from existing stores, including threads, messages, models, files and services. Actions validate input and authority at execution. The feed derives events from loaded thread records and live progress. Views expose actions through shared controls, A2UI and specialized editors. Parallel agents work in related child threads.
 
 ## Gaps closed in this change
 
 | Gap | Result |
 | --- | --- |
-| Resource views consumed and expanded the right sidebar. | The central workspace switches between the Thread, Resources index, and URL views. The right sidebar remains a compact list of links, state icons, and actions. Mobile links open the workspace and dismiss the drawer. |
-| View controls depended heavily on shortcuts. | Visible Back, Forward, Reload, address, external-open, and action controls accompany the tab strip. Close, close others, reopen, keyboard selection, background opening, and per-tab history remain available. Sidebar controls remain accessible from a resource view. |
+| Opening a resource displaced the conversation. | The Resources pane owns the tab strip, viewers and editors. Desktop resizing reserves room for Chat. Mobile viewers have a return to Chat control. |
+| Published results could be hard to find after a run. | Chat links saved uploads to the producing reply and Resources keeps the files after compute shuts down. |
+| Sheet edits required sharing credentials with scripts. | A broker holds the encrypted grant, enforces the range and verifies approved saved scripts. The local walkthrough uses a simulated sheet. |
 | Internal resource views only showed raw metadata. | Attached text files now show their contents; workspace views show the last 20 saved command results, including while compute is asleep. Reads are bounded, escaped, and confined to the owning workspace. |
 | No searchable resource index in the main workspace. | A permanent Resources tab filters the thread's resources. Resource actions return to the conversation or prefill its composer. |
 | Unavailable thread links looked like a new conversation. | Missing/inaccessible threads show an explicit state and cannot accept messages. |
@@ -40,20 +43,22 @@ These are existing implementations, not new features claimed by this change. The
 
 ## Validation and remaining boundaries
 
-`npm run verify` passes: architecture checks, TypeScript, **490 tests**, and the production build. **41 browser tests pass**, with 17 intentional desktop-only skips in the mobile project. The browser suite validates desktop Chromium and a mobile viewport with touch input; it uses the local simulated agent and services. The bounded file-reader checks were rerun after adding protection against option-like filenames; TypeScript was rechecked as well. Desktop and mobile resource-view screenshots were inspected.
+The current local suite covers architecture, TypeScript, unit tests, a production build, desktop Chromium and a touch-enabled mobile viewport. The review walkthrough uses scripted replies and a simulated Sheet. It verifies an uploaded diagram after reload, approval of a saved script, readback, a second run after reload and revocation. No live Google access was tested.
+
+Workspace discovery loads up to 500 threads and 1,000 associations. Chat history reflects loaded records. References never grant access. The Sheets broker handles one scoped range per credential and requires a separate approval for every run. Other providers need their own access controls.
 
 The live service follow-up below exercised Clerk, the existing GitHub OAuth grants, Workers AI, managed containers, R2 checkpoints, and a real Docker/OpenSandbox machine behind Cloudflare Access. The hostname follow-up below removes the preview TLS blocker using the existing Universal certificate. See [deployment limitations](DEPLOYMENT.md#7-limitations-read-before-enabling-own-machine-compute) for the remaining boundaries.
 
 Browser-reserved shortcuts cannot all be intercepted by a web app. The shortcut catalog provides Alt alternatives for new/close/reopen tabs, and the visible controls remain available. Cross-origin frames handle their own keys. Sites that disallow framing open through an explicit external link and retain contextual resource actions.
 
-File views currently display text (up to 256 KiB) from an active workspace; binary content is not rendered. Sleeping file views explain how to resume work, while saved command output remains available without compute. Files are served as escaped text with a restrictive CSP and no-store caching, and are never executed as page content.
+Active sandbox file paths show up to 256 KiB of text. Publish files for persistent, specialized views including spreadsheets, Office text, PDFs and media. Sleeping file views explain how to resume work, while saved command output remains available without compute. Files are served as escaped text with a restrictive CSP and no-store caching, and are never executed as page content.
 
 The build still reports its existing large-chunk and CSS sourcemap warnings. The browser suite also reports the existing HeroUI/React Aria PressResponder warning. These do not fail verification, but bundle splitting and that dependency warning remain polish opportunities.
 
 
-## Live service validation
+## Earlier live service validation
 
-Run December 10, 2026 (Phoenix; December 11 UTC). Staging was absent: its custom domain returned 522 and its workers.dev URL returned 404. Created the staging R2 bucket and deployed this checkout to `https://staging.starling.codes`, with its workers.dev fallback included in the allowed app origins. Production application code was not deployed over the existing main build.
+Run December 11, 2026 (Phoenix; December 11 UTC). Staging was absent: its custom domain returned 522 and its workers.dev URL returned 404. Created the staging R2 bucket and deployed this checkout to `https://staging.starling.codes`, with its workers.dev fallback included in the allowed app origins. Production application code was not deployed over the existing main build.
 
 | Check | Live result |
 | --- | --- |

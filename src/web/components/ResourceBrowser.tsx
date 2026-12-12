@@ -1,16 +1,16 @@
 import { dragResource } from "../workspace-drag.ts";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Maximize2, Minimize2, ExternalLink, MoreHorizontal, ChevronRight, RotateCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, ExternalLink, MoreHorizontal, RotateCw, X } from "lucide-react";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 
 import { canGoBack, canGoForward, closeOtherTabs, closeTab, currentResourceId, goBack, goForward, reopenClosedTab, selectTab, showIndex, type ViewerTabs } from "../../domain/viewer-tabs.ts";
 import { useResourceOpener } from "../resource-opener.ts";
-import { ICON_BUTTON_CLASS, IconButton, ResourceTypeIcon } from "../ui/icons.tsx";
+import { ICON_BUTTON_CLASS, IconButton } from "../ui/icons.tsx";
 import type { ViewerPageLoad } from "../viewer-state.ts";
 import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
 import { buildResourceMenu } from "./resource-menu.tsx";
 import { ResourceViewer } from "./ResourceViewer.tsx";
-import { ResourcesPane, type ResourcesPaneProps } from "./ResourcesPane.tsx";
+import { ResourcesPane, ResourceViewIcon, type ResourcesPaneProps } from "./ResourcesPane.tsx";
 
 /** Desktop keeps the conversation mounted beside the resource. Small screens use the same tabs one at a time. */
 export function ResourceBrowser(props: {
@@ -23,17 +23,12 @@ export function ResourceBrowser(props: {
   readonly conversation: boolean;
   readonly onConversation: () => void;
   readonly onChangeTabs: (transition: (tabs: ViewerTabs) => ViewerTabs, focusView?: boolean) => void;
-  readonly focusSeq: number;
-  readonly resourcesOpen: boolean;
   readonly onReload: (id: string) => void;
   readonly resourcesProps: ResourcesPaneProps;
   readonly children: ReactNode;
 }) {
   const { tabs, thread } = props;
-  const [expanded, setExpanded] = useState(false);
-  useEffect(() => { setExpanded(false); }, [thread?.id, props.conversation, props.resourcesOpen, props.focusSeq]);
-  const showPane = props.desktop ? props.resourcesOpen : !props.conversation;
-  const split = props.desktop && !(expanded && showPane && !props.conversation);
+  const showPane = props.desktop || !props.conversation;
   const menu = useMenu();
   const opener = useResourceOpener();
   const stripRef = useRef<HTMLDivElement>(null);
@@ -86,23 +81,23 @@ export function ResourceBrowser(props: {
 
   return (
     <section aria-label="Workspace" className="flex h-full min-w-0 flex-1 overflow-hidden bg-background">
-      <div id="workspace-conversation" hidden={!split && !props.conversation} className="min-h-0 min-w-0 flex-1 [&:not([hidden])]:flex">{props.children}</div>
-      {split && showPane && props.divider}
-      <div hidden={!showPane} style={split ? { width: props.width, maxWidth: "58%" } : undefined}
-        className={split ? "min-w-0 shrink-0" : "min-w-0 flex-1"}>
+      <div id="workspace-conversation" hidden={!props.desktop && !props.conversation} className="min-h-0 min-w-0 flex-1 [&:not([hidden])]:flex">{props.children}</div>
+      {props.desktop && props.divider}
+      <div hidden={!showPane} style={props.desktop ? { width: props.width, maxWidth: "min(58%, calc(100% - 340px))" } : undefined}
+        className={props.desktop ? "min-w-0 shrink-0" : "min-w-0 flex-1"}>
       {!hasStrip && showPane && <ResourcesPane {...props.resourcesProps} />}
       {hasStrip && <aside aria-label="Resources" data-zone="resources" className="flex h-full min-w-0 flex-col bg-surface">
         <div className="flex h-14 shrink-0 items-center border-b border-border/60 px-1 md:h-12">
           {!props.desktop && <IconButton label="Back to chat" icon={ArrowLeft} onPress={props.onConversation} />}
-          <div ref={stripRef} role="tablist" aria-label="Resource tabs" onKeyDown={onKeyDown} className="flex min-w-0 flex-1 items-center overflow-x-auto [scrollbar-width:none]">
-            <button role="tab" id="workspace-tab-index" aria-controls="workspace-resource-view" aria-selected={selected === "index"} tabIndex={selected === "index" ? 0 : -1} data-tab-id="index" onClick={() => select("index")} className={`${tabClass("index")} shrink-0`}>Resources</button>
+          <div ref={stripRef} role="tablist" aria-label="Resource tabs" onKeyDown={onKeyDown} className="flex min-w-0 flex-1 items-center overflow-x-auto scroll-pl-24 [scrollbar-width:none]">
+            <button role="tab" id="workspace-tab-index" aria-controls="workspace-resource-view" aria-selected={selected === "index"} tabIndex={selected === "index" ? 0 : -1} data-tab-id="index" onClick={() => select("index")} className={`${tabClass("index")} sticky left-0 z-10 shrink-0 ${selected === "index" ? "" : "bg-surface"}`}>Resources</button>
             {tabs.tabs.map((tab) => {
               const item = byId.get(currentResourceId(tab));
               const title = item?.displayName ?? "Resource";
               return (
-                <div key={tab.id} className="flex shrink-0 items-center" onContextMenu={(e) => menu.openFromEvent(e, tabMenu(tab.id), `Tab ${title}`)} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); props.onChangeTabs((t) => closeTab(t, tab.id), false); } }}>
+                <div key={tab.id} className="flex min-w-28 items-center" onContextMenu={(e) => menu.openFromEvent(e, tabMenu(tab.id), `Tab ${title}`)} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); props.onChangeTabs((t) => closeTab(t, tab.id), false); } }}>
                   <button role="tab" id={`workspace-tab-${tab.id}`} aria-controls="workspace-resource-view" aria-selected={selected === tab.id} tabIndex={selected === tab.id ? 0 : -1} data-tab-id={tab.id} draggable={!!item} onDragStart={(e) => item && dragResource(e.dataTransfer, item)} title={title} onClick={() => select(tab.id)} className={`${tabClass(tab.id)} max-w-56`}>
-                    <ResourceTypeIcon type={item?.type ?? "url"} className="size-4" /><span className="truncate">{title}</span>
+                    <ResourceViewIcon resource={item} className="size-4" /><span className="truncate">{title}</span>
                   </button>
                   <button aria-label={`Close ${title}`} title={`Close ${title}`} onClick={() => props.onChangeTabs((t) => closeTab(t, tab.id), false)} className={`${ICON_BUTTON_CLASS} shrink-0`}><X /></button>
                 </div>
@@ -110,7 +105,6 @@ export function ResourceBrowser(props: {
             })}
           </div>
           {selected !== "index" && active && resource && thread && <>
-            {props.desktop && <IconButton label={expanded ? "Show thread alongside" : "Expand resource"} icon={expanded ? Minimize2 : Maximize2} onPress={() => setExpanded(!expanded)} />}
             <button aria-label={`Actions for ${resource.displayName}`} className={ICON_BUTTON_CLASS} aria-haspopup="menu"
               onClick={(e) => menu.openAtElement(e.currentTarget, [
                 { id: "back", label: "Back", icon: <ArrowLeft />, disabled: !canGoBack(tabs), onSelect: () => props.onChangeTabs(goBack) },
@@ -121,7 +115,6 @@ export function ResourceBrowser(props: {
                 ...tabMenu(active.id),
               ], `Actions for ${resource.displayName}`, "end")}><MoreHorizontal /></button>
           </>}
-          {props.desktop && selected === "index" && <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.resourcesProps.onClose} />}
         </div>
       <div id="workspace-resource-view" role="tabpanel" aria-labelledby={`workspace-tab-${selected}`} className="flex min-h-0 flex-1 flex-col">
         {notice && <p role="status" className="px-3 py-2 text-sm text-muted">{notice}</p>}

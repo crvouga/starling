@@ -1,7 +1,7 @@
+import { actionView, resourceView, type View } from "../domain/views.ts";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   isKnownUnframeableUrl,
-  resolveResourceDestinationUrl,
   type ResourceAssociation,
 } from "../domain/resources.ts";
 import {
@@ -85,18 +85,32 @@ export function useViewerTabs(): ViewerTabsStore {
 // ---------------------------------------------------------------------------
 
 export interface ViewerPageLoad {
-  /** The destination this was worked out for; a resource whose address changes is worked out again. */
-  readonly href: string;
-  /** The page for the frame: null while it is prepared, or when it cannot be framed. */
-  readonly src: string | null;
-  readonly status: "preparing" | "ready" | "blocked";
-  /** Why the page cannot be shown here (some blocked pages). */
-  readonly message?: string;
-  /** Grows on every reload so the frame starts over. */
+  readonly target: string;
   readonly reloads: number;
+  readonly frame?: Resolved;
 }
 
-type Resolved = Pick<ViewerPageLoad, "src" | "status" | "message">;
+type Resolved =
+  | { readonly src: string; readonly status: "ready" }
+  | { readonly src: null; readonly status: "blocked"; readonly message?: string };
+
+function viewTarget(resource: ResourceAssociation, view: View): string {
+  if (view.kind === "upload") return view.url;
+  if (view.kind === "sheet") return JSON.stringify(view);
+  if (view.kind === "actions") return view.kind;
+  return isSignedPreview(resource) ? `preview:${resource.metadata.sandboxId}:${resource.metadata.port}` : view.href;
+}
+
+/** Cache only the frame check or signed URL. Actions always reflect the latest association. */
+export function loadedView(resource: ResourceAssociation, threadId: string, load: ViewerPageLoad): View | null {
+  const view = resourceView(resource, threadId);
+  if (load.target !== viewTarget(resource, view)) return null;
+  if (view.kind !== "frame") return view;
+  if (!load.frame) return null;
+  return load.frame.status === "ready"
+    ? { kind: "frame", href: load.frame.src }
+    : actionView(resource, load.frame.message);
+}
 
 /**
  * Works out what to show for a resource: a signed preview address is minted, pages on our own origin
@@ -150,31 +164,33 @@ export function useViewerPages(
   const loadSeq = useRef(new Map<string, number>());
 
   const load = useCallback((thread: string, resource: ResourceAssociation, reloads: number) => {
-    const href = resolveResourceDestinationUrl(resource, thread);
+    const view = resourceView(resource, thread);
+    const target = viewTarget(resource, view);
     const key = `${thread}\n${resource.id}`;
     const seq = (loadSeq.current.get(key) ?? 0) + 1;
     loadSeq.current.set(key, seq);
     const put = (page: ViewerPageLoad) =>
       setByThread((prev) => ({ ...prev, [thread]: { ...prev[thread], [resource.id]: page } }));
-    put({ href, src: null, status: "preparing", reloads });
-    void resolvePage(resource, thread, href).then((resolved) => {
-      if (loadSeq.current.get(key) === seq) put({ href, reloads, ...resolved });
+    put({ target, reloads });
+    if (view.kind !== "frame") return;
+    void resolvePage(resource, thread, view.href).then((frame) => {
+      if (loadSeq.current.get(key) === seq) put({ target, reloads, frame });
     });
   }, []);
 
   const wanted = activeResourceId(tabs);
   const resource = wanted ? resources.find((r) => r.id === wanted) : undefined;
-  const href = threadId && resource ? resolveResourceDestinationUrl(resource, threadId) : null;
+  const target = threadId && resource ? viewTarget(resource, resourceView(resource, threadId)) : null;
   const resourceRef = useRef(resource);
   resourceRef.current = resource;
 
   useEffect(() => {
     const current = resourceRef.current;
-    if (!threadId || !current || href === null) return;
+    if (!threadId || !current || target === null) return;
     const page = stateRef.current[threadId]?.[current.id];
-    if (page?.href === href) return;
+    if (page?.target === target) return;
     load(threadId, current, page?.reloads ?? 0);
-  }, [threadId, resource?.id, href, load]);
+  }, [threadId, resource?.id, target, load]);
 
   const resourcesRef = useRef(resources);
   resourcesRef.current = resources;

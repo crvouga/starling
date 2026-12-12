@@ -1,3 +1,4 @@
+import { SheetClientRequestSchema } from "../domain/sheets.ts";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { isDnsHostname, resourceHostname } from "../domain/hostnames.ts";
@@ -491,6 +492,34 @@ export function createStarlingApp(cp: StarlingControlPlane) {
 
   // ---------- Uploads: files dropped into the chat input ----------
   // Stored in R2 under the signed-in user's own tenant prefix; the key never comes from the request.
+
+  // The only browser write path accepts a saved immutable script reference, never inline code.
+  app.post("/api/sheets", async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const auth = await authed(c);
+    if (!auth) return c.json({error:"Unauthorized"},401);
+    if (!/^application\/json(?:;|$)/i.test(c.req.header("content-type") ?? "") ||
+        Number(c.req.header("content-length") ?? 0) > 16384) return c.json({error:"Invalid request"},400);
+    const parsed = SheetClientRequestSchema.safeParse(await c.req.json().catch(()=>null));
+    if (!parsed.success) return c.json({error:"Check the spreadsheet, range and credential details."},400);
+    const input = parsed.data;
+    try {
+      if (input.action !== "run") return c.json(await cp.sheetAction(auth.userId,input));
+      const file = await cp.getThreadResource(auth.userId,input.threadId,input.scriptId);
+      const key = file?.metadata.artifactKey;
+      if (file?.type !== "artifact" || !key?.startsWith("upload:") || file.id !== "artifact:"+key)
+        return c.json({error:"Select a saved script attached to this thread."},404);
+      const upload = await cp.readUpload(auth.userId,key.slice(7));
+      if (!upload || upload.record.size > 32768 || !/\.sheet\.json$/i.test(upload.record.name))
+        return c.json({error:"Select a saved .sheet.json file under 32 KiB."},400);
+      const script = new TextDecoder("utf-8",{fatal:true}).decode(upload.body);
+      return c.json(await cp.sheetAction(auth.userId,{...input,script}));
+    } catch {
+      return c.json({error:input.action === "run"
+        ? "Could not verify the change. Inspect the range and history before retrying."
+        : "Sheet unavailable. Check the connection and authorized range."},400);
+    }
+  });
 
   app.post("/api/uploads", async (c) => {
     const auth = await cp.authenticateRequest(c.req.raw);

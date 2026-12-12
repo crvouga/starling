@@ -1,6 +1,12 @@
 import { WORKERS_AI_EVALUATED_CANDIDATES } from "../domain/ai-config.ts";
 import { formatReference } from "../domain/mentions.ts";
-import { resourceMention } from "../domain/resource-actions.ts";
+import { attachmentReference, type Workspace } from "../domain/workspace.ts";
+const REFERENCE = "application/x-starling-reference";
+export function dragReference(data:DataTransfer, token:string) {
+  data.setData(REFERENCE,token);
+  data.setData("text/plain",token);
+  data.effectAllowed="copy";
+}
 import type { ResourceAssociation } from "../domain/resources.ts";
 
 const THREAD = "application/x-starling-thread";
@@ -14,7 +20,7 @@ export function dragResource(data: DataTransfer, resource: ResourceAssociation) 
 }
 
 export function referenceFor(resource: ResourceAssociation) {
-  return resourceMention(resource) ?? formatReference("ref", resource.id);
+  return attachmentReference(resource);
 }
 
 export function dragModel(data: DataTransfer, id: string) {
@@ -24,11 +30,13 @@ export function dragModel(data: DataTransfer, id: string) {
 }
 
 export function acceptsDrop(data: DataTransfer) {
-  return Array.from(data.types).some(type => [THREAD, RESOURCE, MODEL, "Files", "text/plain", "text/uri-list"].includes(type));
+  return Array.from(data.types).some(type => [REFERENCE, THREAD, RESOURCE, MODEL, "Files", "text/plain", "text/uri-list"].includes(type));
 }
 
 // Resolve internal objects against the signed-in workspace, never trust serialized metadata.
-export function droppedText(data: Pick<DataTransfer, "getData">, threads: ReadonlyMap<string, unknown>, resources: readonly ResourceAssociation[]) {
+export function droppedText(data: Pick<DataTransfer, "getData">, threads: ReadonlyMap<string, unknown>, resources: readonly ResourceAssociation[], workspace?:Workspace) {
+  const reference = data.getData(REFERENCE);
+  if (reference) return workspace?.resolve(reference)?.reference ?? "";
   const thread = data.getData(THREAD);
   if (thread) return threads.has(thread) ? formatReference("thread", thread) : "";
   const id = data.getData(RESOURCE);

@@ -1,3 +1,4 @@
+import { MessageReference, Reference } from "./Reference.tsx";
 import { parseMessageMentions } from "../../domain/mentions.ts";
 import { resolveWorkersAiModelSpec } from "../../domain/ai-config.ts";
 import { parseUploadRef } from "../../domain/uploads.ts";
@@ -8,10 +9,11 @@ import { formatUserActionMessage, parseUserActionMessage, splitA2uiSegments } fr
 import {
   buildConversationFeed,
   childThreadIdFromStep,
-  parseSubAgentResult,
+  deliveredSubAgentResult,
   type FeedEntry,
   type SubAgentResult,
 } from "../../domain/conversation-feed.ts";
+import type { EventActor } from "../../domain/events.ts";
 import { formatDurationSeconds } from "../../domain/cost.ts";
 import { resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
 import type { ApprovalRequest, ThreadMessage, ThreadSnapshot, ThreadSummary, TimelineItem } from "../../domain/thread.ts";
@@ -113,7 +115,7 @@ function FeedRow(props: ConversationFeedProps & { readonly entry: FeedEntry; rea
         </Alert>
       );
     case "message":
-      return <MessageRow message={entry.message} {...props} />;
+      return <MessageRow actor={entry.actor} message={entry.message} {...props} />;
   }
 }
 
@@ -140,8 +142,8 @@ function ResourceSources(props: { readonly resources: readonly ResourceAssociati
   );
 }
 
-function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMessage }) {
-  const { message: msg, thread } = props;
+function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMessage; readonly actor: EventActor }) {
+  const { message: msg, thread, actor } = props;
   const timestamp = new Date(msg.createdAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const inlineResources = (msg.inlineResourceIds ?? [])
     .map((id) => thread.resources.find((r) => r.id === id))
@@ -149,11 +151,13 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
   const onContextMenu = (e: MouseEvent<HTMLElement>) => props.onMessageContextMenu?.(e, msg);
 
   if (msg.role === "user") {
-    const sub = parseSubAgentResult(msg.text);
+    const sub = deliveredSubAgentResult(msg);
     if (sub) {
       return <SubAgentResultTool result={sub} summary={props.threadsById.get(sub.threadId)} onSelectThread={props.onSelectThread} />;
     }
-    const action = parseUserActionMessage(msg.text);
+    const sender = actor.kind === "agent" ? props.threadsById.get(actor.threadId)?.title ?? "Another thread"
+      : actor.kind === "automation" ? "Automation" : actor.kind === "webhook" ? "Webhook" : undefined;
+    const action = sender ? null : parseUserActionMessage(msg.text);
     const body: ReactNode[] = [];
     let cursor = 0;
     for (const mention of parseMessageMentions(msg.text).mentions) {
@@ -163,16 +167,11 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
       body.push(msg.text.slice(cursor, index));
       cursor = index + raw.length;
       if (kind === "thread" && props.threadsById.has(value)) {
-        body.push(<button key={index} type="button" className="font-medium underline underline-offset-2"
-          draggable onDragStart={event => {
-            event.dataTransfer.setData("application/x-starling-thread", value);
-            event.dataTransfer.setData("text/plain", raw);
-          }}
-          onClick={() => props.onSelectThread?.(value)}>{props.threadsById.get(value)?.title}</button>);
+        body.push(<Reference key={index} token={raw} />);
       } else if (kind === "ref") {
         const resource = thread.resources.find(r => r.id === value);
         if (resource && !inlineResources.includes(resource)) inlineResources.push(resource);
-        if (!resource) body.push("Unavailable resource");
+        if (!resource) body.push(<Reference key={index} token={raw} />);
       } else if (kind === "model") {
         body.push(resolveWorkersAiModelSpec(parseMessageMentions(raw).model).displayName);
       } else if (kind === "upload") {
@@ -181,7 +180,8 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
     }
     body.push(msg.text.slice(cursor));
     return (
-      <article className="ml-auto flex max-w-[85%] flex-col items-end" data-message-id={msg.id} title={timestamp} onContextMenu={onContextMenu}>
+      <article className="ml-auto flex max-w-[85%] flex-col items-end" data-message-id={msg.id} data-actor={actor.kind} title={timestamp} onContextMenu={onContextMenu}>
+        {sender && <span className="mb-1 max-w-full truncate text-xs text-muted">{sender}</span>}
         <div className="max-w-full rounded-2xl bg-default px-4 py-2.5 text-sm">
           <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">
             {action ? (
@@ -202,11 +202,11 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
           </div>
         </div>
         <ResourceSources resources={inlineResources} threadId={thread.id} />
+        <MessageReference threadId={thread.id} id={msg.id} />
       </article>
     );
   }
 
-  // Assistant (and system) turns: no persona, no byline — the text is the message.
   const segments = splitA2uiSegments(msg.text);
   const text = segments
     .map((s) => (s.kind === "markdown" ? s.text : ""))
@@ -214,7 +214,8 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
     .join("\n\n");
   const hasText = text.trim().length > 0;
   return (
-    <article className="w-full min-w-0" data-message-id={msg.id} title={timestamp} onContextMenu={onContextMenu}>
+    <article className="w-full min-w-0" data-message-id={msg.id} data-actor={actor.kind} title={timestamp} onContextMenu={onContextMenu}>
+      {actor.kind === "system" && <span className="text-xs text-muted">System</span>}
       <div aria-busy={msg.streaming || undefined}>
         {!segments.length && msg.streaming && <span className="text-sm text-muted motion-safe:animate-pulse">Thinking…</span>}
         {segments.map((segment, index) => segment.kind === "markdown"
@@ -223,7 +224,8 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
               onAction={(action) => props.onSendText(formatUserActionMessage(action))} />)}
       </div>
       <ResourceSources resources={inlineResources} threadId={thread.id} />
-      {!msg.streaming && hasText && <CopyMessage text={text} />}
+      {!msg.streaming && hasText && <div className="flex items-center gap-1"><CopyMessage text={text} />
+        <MessageReference threadId={thread.id} id={msg.id} /></div>}
     </article>
   );
 }

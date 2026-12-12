@@ -1,3 +1,4 @@
+import { publicationFixture } from "./publication-fixtures.ts";
 import type { WorkersAiBinding, WorkersAiRunInput } from "../integrations/workers-ai/agent.ts";
 import { THREAD_TITLE_SCHEMA_NAME } from "../integrations/workers-ai/thread-title.ts";
 
@@ -108,13 +109,15 @@ const SAMPLE_A2UI = [
 export function createSimulatedAi(): ScriptedAi {
   return createScriptedAi((input) => {
     const last = input.messages[input.messages.length - 1];
+    const lastUser = [...input.messages].reverse().find((m) => m.role === "user");
+    const text = typeof lastUser?.content === "string" ? lastUser.content : "";
+    const trimmed = text.trim();
+    const fixture = publicationFixture(input, trimmed);
+    if (fixture) return fixture;
     if (last?.role === "tool") {
       if (last.name === "thread_create_child") return { text: "Delegated to a sub-agent. I will continue when it reports back." };
       return { text: `Command finished.\n\n${String(last.content).slice(0, 2_000)}` };
     }
-    const lastUser = [...input.messages].reverse().find((m) => m.role === "user");
-    const text = typeof lastUser?.content === "string" ? lastUser.content : "";
-    const trimmed = text.trim();
     const exec = /^\/exec\s+(.+)$/s.exec(trimmed);
     const pr = /^\/pr\s+([\w.-]+)\/([\w.-]+)#(\d+)\b/.exec(trimmed);
     const delegate = /^\/delegate\s+(.+)$/s.exec(trimmed);

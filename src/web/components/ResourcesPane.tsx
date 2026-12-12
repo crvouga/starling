@@ -3,6 +3,7 @@ import { ScrollShadow } from "@heroui/react";
 import { ChevronRight, CircleAlert, CircleCheck, GitMerge, MoreHorizontal, Plus, Terminal, Paperclip, Sheet } from "lucide-react";
 import { composeIntentInstruction } from "../../domain/intents.ts";
 import { dedupeResourcesForDisplay, describeResource, groupResourcesBySection, resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
+import { uploadFormat } from "../../domain/views.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { useMutation } from "../../sync/react.tsx";
 import { attachResourceMutation } from "../../sync/mutations.ts";
@@ -14,11 +15,12 @@ import { resourceLinkHandlers, useResourceOpener } from "../resource-opener.ts";
 import { ICON_BUTTON_CLASS, IconButton, ResourceStateGlyph, ResourceTypeIcon } from "../ui/icons.tsx";
 import { FlipLayer } from "../ui/motion.tsx";
 import { findHotkeyItem, useMenu, type MenuEntry } from "./ContextMenu.tsx";
+import { SheetAttachment } from "./SheetAttachment.tsx";
 import { buildResourceMenu } from "./resource-menu.tsx";
 
 export interface ResourcesPaneProps {
   readonly thread: ThreadSnapshot | null;
-  readonly onClose: () => void;
+  readonly onClose?: () => void;
   readonly onSendIntent: (text: string) => void;
   readonly onAddMentionPrefix: (prefix: string) => void;
   readonly emulatorMode?: boolean;
@@ -48,6 +50,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
   const save = useFileResources();
   const attach = useMutation(attachResourceMutation);
   const [adding, setAdding] = useState<ReferenceType | null>(null);
+  const [sheetThread, setSheetThread] = useState<string | null>(null);
   const [value, setValue] = useState("");
   const picker = useRef<HTMLInputElement>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -56,7 +59,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  useEffect(() => { setQuery(""); setAdding(null); setNotice(null); }, [threadId]);
+  useEffect(() => { setQuery(""); setSheetThread(null); setAdding(null); setNotice(null); }, [threadId]);
   useEffect(() => {
     if (adding) requestAnimationFrame(() => field.current?.focus());
   }, [adding]);
@@ -210,9 +213,13 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         }
       },
     },
+    ...(threadId ? [{
+      id: "sheet", label: "Google Sheet", icon: <Sheet />,
+      onSelect: () => { setAdding(null); setNotice(null); setSheetThread(threadId); },
+    }] : []),
     ...referenceTypes.filter(entry => threadId || entry[0] !== "new").map((entry) => ({
       id: "mention:" + entry[0], label: entry[1], hotkey: entry[4], icon: <ResourceTypeIcon type={entry[2]} />,
-      onSelect: () => { setValue(""); setNotice(null); setAdding(entry); },
+      onSelect: () => { setSheetThread(null); setValue(""); setNotice(null); setAdding(entry); },
     })),
     { id: "sep_intents", type: "separator" },
     {
@@ -299,9 +306,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   {...(threadId ? resourceLinkHandlers(opener, resource, threadId) : {})}
                   className="flex min-h-11 min-w-0 flex-1 items-center gap-2 py-2 text-left"
                 >
-                  {resource.type === "artifact" && /\.(xlsx|csv|tsv)$/i.test(resource.displayName)
-                    ? <Sheet className="size-5 shrink-0 text-muted md:size-4" />
-                    : <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />}
+                  <ResourceViewIcon resource={resource} className="size-5 md:size-4" />
                   <span className="min-w-0 flex-1">
                     <span
                       className={`block truncate text-base leading-snug md:text-sm ${
@@ -362,12 +367,15 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       className="safe-top flex h-full w-full flex-col bg-surface text-foreground">
       {!props.embedded && <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/60 px-3 md:h-12">
         <h2 data-shortcut="pane.focusResources" className="flex-1 text-sm font-semibold">Resources <span className="ml-1 text-xs font-normal text-muted">{resources.length}</span></h2>
-        {!props.embedded && <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />}
+        {!props.embedded && props.onClose && <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />}
       </header>}
       {(props.embedded || resources.length > 5 || !!query) && <input aria-label="Find a resource" type="search" placeholder="Find a resource…" value={query} onChange={(e) => setQuery(e.target.value)} className="m-3 rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-accent" />}
       {threadId && <input ref={picker} hidden type="file" multiple aria-label="Upload to resources"
         onChange={(e) => { void attachFiles(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ""; }} />}
       {busy && <p role="status" className="px-3 py-2 text-sm text-muted">Working…</p>}
+      {threadId && sheetThread === threadId && <SheetAttachment key={threadId} threadId={threadId}
+        emulatorMode={!!props.emulatorMode} onCancel={() => setSheetThread(null)}
+        onAttached={() => { setSheetThread(null); setQuery(""); setNotice("Google Sheet attached. Open it to inspect the range."); }} />}
       {adding && <form onSubmit={(e) => { e.preventDefault(); void addReference(); }}
         onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Escape") setAdding(null); }}
         className="space-y-2 border-b border-border p-3 text-sm">
@@ -387,4 +395,13 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       <div className="relative min-h-0 flex-1">{index}</div>
     </Root>
   );
+}
+
+/** Resource rows and tabs use the same file format hints as the Viewer. */
+export function ResourceViewIcon({ resource, className }: { resource?: ResourceAssociation; className: string }) {
+  if ((resource?.type === "service" && resource.metadata.credentialId) ||
+      (resource?.type === "artifact" && uploadFormat(resource.displayName, resource.metadata.mimeType).kind === "spreadsheet")) {
+    return <Sheet className={`shrink-0 text-muted ${className}`} />;
+  }
+  return <ResourceTypeIcon type={resource?.type ?? "url"} className={className} />;
 }

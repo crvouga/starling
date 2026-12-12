@@ -30,27 +30,19 @@ export type ResourceResolution =
 
 export type ResourceSource = "user" | "agent_tool" | "webhook" | "system";
 
-export type ResourceActionKind =
-  | "open_external"
-  | "open_preview"
-  | "enable_automerge"
-  | "rerun_checks"
-  | "toggle_role"
-  | "wake_sandbox"
-  | "sleep_sandbox"
-  | "checkpoint_sandbox"
-  | "reset_fleet"
-  | "export_fleet_snapshot"
-  | "remove_association";
-
-export interface ResourceAction {
-  readonly kind: ResourceActionKind;
+/** Persisted provider hints, never an authority for invoking an action. */
+export interface ProviderActionHint {
+  readonly kind: string;
   readonly label: string;
   readonly destructive?: boolean;
   readonly requiresApproval?: boolean;
 }
 
 export interface ResourceMetadata {
+  readonly credentialId?: string;
+  readonly spreadsheetId?: string;
+  readonly range?: string;
+  readonly simulated?: boolean;
   readonly owner?: string;
   readonly repo?: string;
   readonly branch?: string;
@@ -92,7 +84,7 @@ export interface ResourceAssociation {
   readonly role: ResourceRole;
   readonly source: ResourceSource;
   readonly url?: string;
-  readonly availableActions: readonly ResourceAction[];
+  readonly availableActions: readonly ProviderActionHint[];
   readonly metadata: ResourceMetadata;
   readonly lastSyncedAtMs: number;
   readonly staleAfterMs: number | null;

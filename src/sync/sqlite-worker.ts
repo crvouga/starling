@@ -12,6 +12,7 @@ import {
   getThreadSandbox,
   getThreadSnapshot,
   getThreads,
+  getWorkspaceResources,
   getUsageSummary,
 } from "./queries.ts";
 import type { SyncPatch, SyncSnapshot, SyncSource } from "./schema.ts";
@@ -19,6 +20,7 @@ import type { SyncPatch, SyncSnapshot, SyncSource } from "./schema.ts";
 export type WorkerQueryName =
   | "getProfile"
   | "getThreads"
+  | "getWorkspaceResources"
   | "getMessages"
   | "getResources"
   | "getThreadSnapshot"
@@ -30,6 +32,7 @@ export type WorkerQueryName =
 const QUERY_MAP = {
   getProfile,
   getThreads,
+  getWorkspaceResources,
   getMessages,
   getResources,
   getThreadSnapshot,

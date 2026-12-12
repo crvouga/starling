@@ -73,12 +73,17 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     await expect(page.locator('header[aria-label="Workspace"]')).toHaveCount(0);
     await expect(page.getByText("Starling", { exact: true })).toHaveCount(0);
 
-    // Thread header: Threads toggle left, Resources toggle right; header, timeline, composer only.
+    // Only mobile needs drawer controls.
     const threadsToggle = centerHeader.getByRole("button", { name: "Toggle threads sidebar" });
     const resourcesToggle = centerHeader.getByRole("button", { name: "Toggle resources pane" });
-    await expect(threadsToggle).toBeVisible();
-    await expect(resourcesToggle).toBeVisible();
-    expect((await threadsToggle.boundingBox())!.x).toBeLessThan((await resourcesToggle.boundingBox())!.x);
+    if (isMobile) {
+      await expect(threadsToggle).toBeVisible();
+      await expect(resourcesToggle).toBeVisible();
+    } else {
+      await expect(threadsToggle).toHaveCount(0);
+      await expect(resourcesToggle).toHaveCount(0);
+      await expect(page.getByRole("button",{name:/Close (threads|resources) pane/i})).toHaveCount(0);
+    }
     await expect(mainPane.locator("> *")).toHaveCount(3);
 
     // No legacy composer pickers, no embedded viewers, and no infrastructure vocabulary.
@@ -106,7 +111,7 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
         expect(box.y).toBeGreaterThan(threadsBox2.y + threadsBox2.height - 80);
       }
 
-      // The sidebar is a compact link list; resource tabs belong to the central workspace.
+      // The sidebar is a compact link list; tabs appear only after a resource opens.
       await expect(resourcesAside.getByRole("tab")).toHaveCount(0);
       await expect(resourcesAside.getByRole("heading", { name: /^Resources/ })).toBeVisible();
       await expect(resourcesAside.getByText(/^(Attention|Working|Snoozed|Settled)$/)).toHaveCount(0);

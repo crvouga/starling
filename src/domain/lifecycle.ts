@@ -86,6 +86,7 @@ export interface ManualSettlement {
 }
 
 export interface ProviderFailureState {
+  readonly runId?: string;
   readonly code: string;
   readonly message: string;
   readonly kind: "auth" | "rate_limit" | "quota" | "provider_error";
@@ -94,6 +95,7 @@ export interface ProviderFailureState {
 }
 
 export interface ExecutionFailureState {
+  readonly runId?: string;
   readonly code: string;
   readonly message: string;
   readonly recovered: boolean;
