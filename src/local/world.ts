@@ -49,6 +49,10 @@ export interface WorldOptions {
   readonly realTimers?: boolean;
   /** Origin embedded in enrollment commands and webhook config (default: a fake https origin). */
   readonly appOrigin?: string;
+  /** Replaces `fetch` for users' model endpoints (tests); the default is the real network. */
+  readonly modelEndpointFetch?: typeof fetch;
+  /** Accept loopback model endpoints (development host: a model server on this machine). */
+  readonly allowLoopbackModelEndpoints?: boolean;
 }
 
 interface Alarm {
@@ -159,6 +163,11 @@ export class World {
     node.runtime = new UserRuntime({
       store: node.store,
       sheets: this.#sheets,
+      modelEndpoints: {
+        vaultKey: this.#sheets.vaultKey,
+        fetch: this.#options.modelEndpointFetch,
+        allowLoopback: this.#options.allowLoopbackModelEndpoints,
+      },
       threads: (uid, threadId) => ({
         applyCommand: async (p) => {
           const command = p.command as { kind: string; opId: string };
@@ -209,6 +218,7 @@ export class World {
           return this.#userNode(uid).runtime.applyThreadOp(op);
         },
         inspectSheet: (id,credentialId) => this.#userNode(uid).runtime.inspectSheet(id,credentialId),
+        resolveModelEndpoint: (endpointId) => this.#userNode(uid).runtime.resolveModelEndpoint(endpointId),
         getWorkspaceResources: async (id, resourceId) => this.#userNode(uid).runtime.getWorkspaceResources(id,resourceId),
           getThreadResources: async (id) => this.#userNode(uid).runtime.getThreadResources(id),
         getThreadMeta: async (id) => this.#userNode(uid).runtime.getThreadMeta(id),
@@ -216,6 +226,7 @@ export class World {
       }),
       connect: (target, access) => this.connect(target, access),
       ai: this.ai,
+      modelEndpointFetch: this.#options.modelEndpointFetch,
       github: async () => {
         if (!this.#options.github) throw new Error("GitHub is not available in this world");
         return this.#options.github();

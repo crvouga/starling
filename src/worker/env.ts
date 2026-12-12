@@ -32,8 +32,10 @@ export interface StarlingWorkerEnv {
   GITHUB_WEBHOOK_SECRET?: string;
   /** Comma-separated address spellings to register for HTTPS egress interception (`host`, `host:443`); default both. */
   HTTPS_INTERCEPT_ADDRESS_FORMATS?: string;
-  /** Base64 encoded 32-byte AES key, configured as a Worker secret. */
+  /** Base64 encoded 32-byte AES key, configured as a Worker secret. Seals Sheet grants and model endpoint API keys. */
   STARLING_VAULT_KEY?: string;
+  /** Development only: "true" lets users add model endpoints on localhost (a model server on the dev machine). */
+  MODEL_ENDPOINTS_ALLOW_LOOPBACK?: string;
   PREVIEW_SIGNING_SECRET?: string;
   ALLOW_LOCAL_DEV_LOGIN?: string;
 

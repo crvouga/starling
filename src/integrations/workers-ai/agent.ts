@@ -9,6 +9,7 @@ import {
   workersAiModelChain,
 } from "../../domain/ai-config.ts";
 import type { QuotaDecision } from "../../domain/cost.ts";
+import { parseEndpointModelRef } from "../../domain/model-endpoints.ts";
 import { redactSecrets } from "../../domain/security.ts";
 import type { ReasoningEffort } from "../../domain/types.ts";
 import {
@@ -79,6 +80,8 @@ export interface WorkersAiRunInput {
 
 export interface WorkersAiRunOptions {
   readonly extraHeaders?: Record<string, string>;
+  /** Cancels the call (Stop). Workers AI's `env.AI.run` and model endpoint bindings both honor it. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -519,14 +522,28 @@ const TRANSIENT_WORKERS_AI_ERROR =
 
 const UNAVAILABLE_WORKERS_AI_MODEL_ERROR = /\b5028\b|\b5007\b|was deprecated|no such model|model (?:was )?not found/i;
 
+/**
+ * Errors that already know whether a retry can help (model endpoint errors carry `transient`).
+ * Their verdict wins over message matching, which only suits Workers AI's own error strings.
+ */
+function classifiedTransient(err: unknown): boolean | null {
+  if (err instanceof Error && typeof (err as { transient?: unknown }).transient === "boolean") {
+    return (err as unknown as { transient: boolean }).transient;
+  }
+  return null;
+}
+
 /** The model itself is gone (retired or unknown): don't retry it, move to the next model right away. */
 export function isUnavailableWorkersAiModelError(err: unknown): boolean {
+  if (classifiedTransient(err) !== null) return false;
   const message = err instanceof Error ? err.message : String(err);
   return UNAVAILABLE_WORKERS_AI_MODEL_ERROR.test(message);
 }
 
 /** Errors worth retrying: Workers AI capacity limits, rate limits and gateway hiccups. */
 export function isTransientWorkersAiError(err: unknown): boolean {
+  const classified = classifiedTransient(err);
+  if (classified !== null) return classified;
   const message = err instanceof Error ? err.message : String(err);
   return TRANSIENT_WORKERS_AI_ERROR.test(message);
 }
@@ -649,7 +666,13 @@ export async function runWorkersAiAgentTurn(params: {
   retryDelaysMs?: readonly number[];
   /** Override how long any one tool call may take before the agent stops waiting for it (tests). */
   toolDeadlineMs?: number;
+  /**
+   * Who serves the model, for messages and error codes: Workers AI by default, or a user's model
+   * endpoint (`{ label: "api.example.com", errorCode: "MODEL_ENDPOINT_ERROR" }`).
+   */
+  provider?: ModelProvider;
 }): Promise<WorkersAiAgentTurnResult> {
+  const provider = params.provider ?? WORKERS_AI_PROVIDER;
   const model = params.model ?? DEFAULT_WORKERS_AI_MODEL;
   const models = params.fallbackModels
     ? [currentWorkersAiModel(model), ...params.fallbackModels.filter((m) => m !== currentWorkersAiModel(model))]
@@ -778,6 +801,7 @@ export async function runWorkersAiAgentTurn(params: {
     let stepResult: ParsedModelStepResult;
     try {
       const served = await runModelStepWithFallback({
+        provider,
         models,
         startIndex: modelIndex,
         retryDelaysMs: params.retryDelaysMs,
@@ -800,6 +824,7 @@ export async function runWorkersAiAgentTurn(params: {
               extraHeaders: {
                 "x-session-affinity": params.threadId,
               },
+              signal: params.signal,
             },
           );
           return consumeWorkersAiResponse(rawResponse, { signal: params.signal, onTextDelta });
@@ -832,7 +857,7 @@ export async function runWorkersAiAgentTurn(params: {
           cachedInputTokens: totalCachedInputTokens,
           outputTokens: totalOutputTokens,
         },
-        errorCode: "WORKERS_AI_ERROR",
+        errorCode: provider.errorCode,
         errorMessage: redactSecrets(err instanceof Error ? err.message : String(err)),
       };
     }
@@ -1027,7 +1052,18 @@ async function untilDone<T>(
   }
 }
 
+export interface ModelProvider {
+  /** Names the service in messages: "Workers AI", or the endpoint's host. */
+  readonly label: string;
+  /** The run's error code when a model call fails. */
+  readonly errorCode: string;
+}
+
+export const WORKERS_AI_PROVIDER: ModelProvider = { label: "Workers AI", errorCode: "WORKERS_AI_ERROR" };
+
 function modelName(model: string): string {
+  const endpoint = parseEndpointModelRef(model);
+  if (endpoint) return endpoint.model;
   const spec = resolveWorkersAiModelSpec(model);
   return spec.id === model ? spec.displayName.replace(/\s*\(Workers AI\)$/, "") : model;
 }
@@ -1038,6 +1074,7 @@ function modelName(model: string): string {
  * retried if it failed before streaming any text, so a retry never repeats output the user already saw.
  */
 async function runModelStepWithFallback(params: {
+  provider?: ModelProvider;
   models: readonly string[];
   startIndex: number;
   /** Overrides the per-model waits (tests); otherwise quick retries, and a long backoff on the last model. */
@@ -1103,7 +1140,7 @@ async function runModelStepWithFallback(params: {
           const tried = params.models.slice(params.startIndex).map(modelName).join(", ");
           params.onStepEvent?.({ kind: "retrying", callId, ok: false, summary: `Every model stayed busy (${tried})` });
           const message = err instanceof Error ? err.message : String(err);
-          throw new Error(`${message} (Workers AI stayed busy on ${tried}; try again shortly)`);
+          throw new Error(`${message} (${(params.provider ?? WORKERS_AI_PROVIDER).label} stayed busy on ${tried}; try again shortly)`);
         }
         const wait = Math.round(delay * (0.8 + Math.random() * 0.4));
         params.onStepEvent?.({
@@ -1116,7 +1153,7 @@ async function runModelStepWithFallback(params: {
       }
     }
   }
-  throw new Error("No Workers AI model available");
+  throw new Error(`No ${(params.provider ?? WORKERS_AI_PROVIDER).label} model available`);
 }
 
 /**

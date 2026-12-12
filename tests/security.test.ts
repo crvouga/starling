@@ -135,6 +135,12 @@ function createTestControlPlane(options?: {
       return { fetch: async (port, request) => (previewCalls.push({ port, url: request.url }), new Response(`proxied:${sandboxId}:${port}`)) };
     },
 
+    listModelEndpoints: async (userId) => w.user(userId).listModelEndpoints(),
+    discoverModelEndpointModels: async (userId, input) => w.user(userId).discoverModelEndpointModels(input),
+    createModelEndpoint: async (userId, input) => w.user(userId).createModelEndpoint(input),
+    updateModelEndpoint: async (userId, id, input) => w.user(userId).updateModelEndpoint(id, input),
+    testModelEndpoint: async (userId, id, input) => w.user(userId).testModelEndpoint(id, input),
+    deleteModelEndpoint: async (userId, id) => w.user(userId).deleteModelEndpoint(id),
     async createAutomationCredential(userId, label) {
       return w.user(userId).createAutomationCredential({ label });
     },

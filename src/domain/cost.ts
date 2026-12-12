@@ -3,6 +3,7 @@ import {
   WORKERS_AI_DEFAULT_MODEL_SPEC,
   workersAiModelChain,
 } from "./ai-config.ts";
+import { parseEndpointModelRef } from "./model-endpoints.ts";
 
 export const MIN_MONTHLY_BUDGET_USD = 1;
 export const DEFAULT_MONTHLY_BUDGET_USD = 10;
@@ -200,6 +201,7 @@ export function addModelUsage(
   },
 ): UsageCounters {
   const spec = resolveWorkersAiModelSpec(delta.model);
+  const endpoint = parseEndpointModelRef(delta.model);
   const runs = Math.max(0, delta.runs ?? 0);
   const steps = Math.max(0, delta.steps ?? 0);
   const inputTokens = Math.max(0, delta.inputTokens ?? 0);
@@ -211,7 +213,9 @@ export function addModelUsage(
   const nextOutput = (prev?.outputTokens ?? 0) + outputTokens;
   const entry: ModelUsageCounters = {
     model: delta.model,
-    displayName: prev?.displayName ?? (delta.model === spec.id ? spec.displayName : delta.model),
+    displayName:
+      prev?.displayName ??
+      (endpoint ? `${endpoint.model} (your endpoint)` : delta.model === spec.id ? spec.displayName : delta.model),
     runs: (prev?.runs ?? 0) + runs,
     steps: (prev?.steps ?? 0) + steps,
     inputTokens: nextInput,
@@ -246,6 +250,8 @@ export function estimateWorkersAiInferenceUsd(params: {
   outputTokens: number;
   model?: string;
 }): number {
+  // A user's own endpoint bills the user's provider account, not this deployment.
+  if (parseEndpointModelRef(params.model)) return 0;
   const spec = resolveWorkersAiModelSpec(params.model);
   const cached = Math.min(Math.max(0, params.cachedInputTokens ?? 0), Math.max(0, params.inputTokens));
   const uncachedInput = Math.max(0, params.inputTokens - cached);
@@ -428,6 +434,7 @@ export function roundUsd(value: number): number {
 
 /** Upper bound on one agent run's inference cost, reserved before the run starts. */
 export function estimateRunReservationUsd(maxTokens: number, model?: string): number {
+  if (parseEndpointModelRef(model)) return 0;
   // A run may fall back to another model when its own is out of capacity: reserve for the priciest.
   const perToken = Math.max(
     ...workersAiModelChain(resolveWorkersAiModelSpec(model).id).map((id) => {

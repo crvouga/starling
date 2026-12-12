@@ -30,6 +30,7 @@ export class Thread extends DurableObject<StarlingWorkerEnv> {
         return {
           applyThreadOp: async (op) => (await stub.applyThreadOp(op)) as never,
           inspectSheet: (id,credentialId) => stub.inspectSheet(id,credentialId),
+          resolveModelEndpoint: (endpointId) => stub.resolveModelEndpoint(endpointId),
         getWorkspaceResources: async (id, resourceId) => stub.getWorkspaceResources(id,resourceId),
           getThreadResources: (id) => stub.getThreadResources(id),
           getThreadMeta: (threadId) => stub.getThreadMeta(threadId),

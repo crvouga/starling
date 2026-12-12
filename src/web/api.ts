@@ -4,6 +4,7 @@ import type {
   LocalWebhookSimulationInput,
   LocalWebhookSimulationResult,
 } from "../worker/control-plane.ts";
+import type { ModelEndpointView } from "../domain/model-endpoints.ts";
 import type { UserProfile, UserUsageReport } from "../worker/user-store.ts";
 
 export interface MeResponse {
@@ -43,7 +44,15 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     headers,
   });
   const text = await res.text();
-  const data = text ? (JSON.parse(text) as unknown) : {};
+  let data: unknown = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as unknown;
+    } catch {
+      // A proxy or platform error page instead of our JSON: report the status, not a parse error.
+      throw new Error(res.ok ? "The server sent an unreadable response." : `Request failed (${res.status} ${res.statusText}).`);
+    }
+  }
   if (!res.ok) {
     const errMsg =
       typeof data === "object" && data && "error" in data
@@ -160,6 +169,33 @@ export const api = {
   /** Whether a web page allows being shown in the resource viewer (its frame headers, checked server-side). */
   frameCheck: (url: string) =>
     requestJson<{ embeddable: boolean; reason?: string }>(`/api/frame-check?url=${encodeURIComponent(url)}`),
+
+  // ---- Model endpoints (Settings → Models). Keys are sent, never received. ----
+  discoverModelEndpointModels: (params: { baseUrl: string; apiKey?: string | null; endpointId?: string }) =>
+    requestJson<{ ok: true; baseUrl: string; models: string[]; listed: boolean; message?: string }>("/api/model-endpoints/discover", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  createModelEndpoint: (params: { name: string; baseUrl: string; apiKey?: string | null; models: string[]; contextWindowTokens?: number }) =>
+    requestJson<{ ok: true; endpoint: ModelEndpointView }>("/api/model-endpoints", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+  updateModelEndpoint: (
+    id: string,
+    params: { name?: string; baseUrl?: string; apiKey?: string | null; models?: string[]; contextWindowTokens?: number },
+  ) =>
+    requestJson<{ ok: true; endpoint: ModelEndpointView }>(`/api/model-endpoints/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(params),
+    }),
+  testModelEndpoint: (id: string, model: string) =>
+    requestJson<{ ok: true; check: { status: "ok" | "warning" | "failed"; message: string } }>(
+      `/api/model-endpoints/${encodeURIComponent(id)}/test`,
+      { method: "POST", body: JSON.stringify({ model }) },
+    ),
+  deleteModelEndpoint: (id: string) =>
+    requestJson<{ ok: true }>(`/api/model-endpoints/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   // ---- External automation ----
   listAutomationCredentials: () =>

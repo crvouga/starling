@@ -2,6 +2,15 @@ import type { SheetEvent } from "../domain/sheets.ts";
 import { getWorkspaceResources } from "../sync/queries.ts";
 import { WORKERS_AI_EVALUATED_CANDIDATES, WORKERS_AI_RUN_LIMITS, DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import {
+  endpointModelLabel,
+  endpointModelRef,
+  isEndpointModelRef,
+  MAX_MODEL_ENDPOINTS,
+  parseEndpointModelRef,
+  type ModelEndpointCheckStatus,
+  type ModelEndpointView,
+} from "../domain/model-endpoints.ts";
+import {
   addModelUsage,
   addSandboxUsage,
   checkComputeQuota,
@@ -225,6 +234,10 @@ const SERVER_PRIVATE_DDL = `
     secret_hash TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL,
     revoked_at_ms INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS private_model_endpoint_keys (
+    endpoint_id TEXT PRIMARY KEY,
+    sealed_key TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS private_model_presets (
     name TEXT PRIMARY KEY COLLATE NOCASE,
@@ -1543,8 +1556,16 @@ export class UserStore {
     type Preset = { name: string; model: string; effort: typeof target.effort };
     if (action === "list") {
       const presets = this.#sql.exec<Preset>("SELECT name, model, effort FROM private_model_presets ORDER BY name").toArray();
+      const endpointModels = this.listModelEndpoints().flatMap((endpoint) =>
+        endpoint.models.map((m) => ({
+          id: endpointModelRef(endpoint.id, m),
+          displayName: endpointModelLabel(endpoint.name, m),
+          contextWindowTokens: endpoint.contextWindowTokens,
+          provider: "model_endpoint" as const,
+        })),
+      );
       return { status: "ok", value: {
-        models: WORKERS_AI_EVALUATED_CANDIDATES,
+        models: [...WORKERS_AI_EVALUATED_CANDIDATES, ...endpointModels],
         presets,
         selected: { threadId: target.id, model: target.model, effort: target.effort },
       } };
@@ -1558,7 +1579,10 @@ export class UserStore {
       return { status: "ok", value: { deleted: name } };
     }
     const chosen = model ?? preset!.model;
-    if (!WORKERS_AI_EVALUATED_CANDIDATES.some(({ id }) => id === chosen)) {
+    if (isEndpointModelRef(chosen)) {
+      const problem = this.#endpointModelProblem(chosen);
+      if (problem) return deny(problem.code, problem.message);
+    } else if (!WORKERS_AI_EVALUATED_CANDIDATES.some(({ id }) => id === chosen)) {
       return deny("UNSUPPORTED_MODEL", "This model is no longer supported. Update the preset first.");
     }
     if (action === "select") {
@@ -1576,10 +1600,135 @@ export class UserStore {
     return { status: "ok", value: { preset: { name: preset?.name ?? name, model: chosen, effort: level } } };
   }
 
+  #endpointModelProblem(model: string): { code: string; message: string } | null {
+    const ref = parseEndpointModelRef(model);
+    if (!ref) return { code: "UNSUPPORTED_MODEL", message: `"${model.slice(0, 120)}" is not a valid model reference.` };
+    const endpoint = this.getModelEndpoint(ref.endpointId);
+    if (!endpoint) {
+      return {
+        code: "MODEL_ENDPOINT_NOT_FOUND",
+        message: "This thread's model endpoint was removed. Choose another model in the composer, or add the endpoint again in Settings → Models.",
+      };
+    }
+    if (!endpoint.models.includes(ref.model)) {
+      return {
+        code: "MODEL_ENDPOINT_MODEL_DISABLED",
+        message: `${ref.model} is not enabled on "${endpoint.name}". Enable it in Settings → Models or choose another model.`,
+      };
+    }
+    return null;
+  }
+
+  // ===========================================================================
+  // Model endpoints (Settings → Models). Keys are sealed by the runtime before they reach here.
+  // ===========================================================================
+
+  listModelEndpoints(): ModelEndpointView[] {
+    return this.#sql
+      .exec<Row>("SELECT * FROM model_endpoints ORDER BY created_at_ms, id")
+      .toArray()
+      .map(modelEndpointView);
+  }
+
+  getModelEndpoint(id: string): ModelEndpointView | null {
+    const row = this.#sql.exec<Row>("SELECT * FROM model_endpoints WHERE id = ?", id).toArray()[0];
+    return row ? modelEndpointView(row) : null;
+  }
+
+  /** The sealed (encrypted) API key, or null for an endpoint without a key. Server-only. */
+  getModelEndpointSealedKey(id: string): string | null {
+    return (
+      this.#sql.exec<{ sealed_key: string }>("SELECT sealed_key FROM private_model_endpoint_keys WHERE endpoint_id = ?", id).toArray()[0]
+        ?.sealed_key ?? null
+    );
+  }
+
+  /**
+   * Creates or replaces an endpoint. `sealedKey`: a new sealed key, null to remove the key, or
+   * undefined to keep the stored one. The caller has already validated and checked the endpoint.
+   */
+  saveModelEndpoint(params: {
+    id: string;
+    name: string;
+    baseUrl: string;
+    models: readonly string[];
+    contextWindowTokens: number;
+    sealedKey: string | null | undefined;
+    check: { status: ModelEndpointCheckStatus; message: string } | null;
+  }): ModelEndpointView {
+    const nowMs = this.#clock.now();
+    this.#commit({}, () => {
+      const existing = this.getModelEndpoint(params.id);
+      if (!existing && this.listModelEndpoints().length >= MAX_MODEL_ENDPOINTS) {
+        throw new Error(`You can add at most ${MAX_MODEL_ENDPOINTS} model endpoints. Remove one first.`);
+      }
+      if (params.sealedKey === null) {
+        this.#sql.exec("DELETE FROM private_model_endpoint_keys WHERE endpoint_id = ?", params.id);
+      } else if (params.sealedKey !== undefined) {
+        this.#sql.exec(
+          `INSERT INTO private_model_endpoint_keys (endpoint_id, sealed_key) VALUES (?, ?)
+           ON CONFLICT(endpoint_id) DO UPDATE SET sealed_key = excluded.sealed_key`,
+          params.id,
+          params.sealedKey,
+        );
+      }
+      const hasKey = this.getModelEndpointSealedKey(params.id) !== null ? 1 : 0;
+      this.#sql.exec(
+        `INSERT INTO model_endpoints (id, name, base_url, models_json, context_window_tokens, has_api_key,
+           last_checked_at_ms, last_check_status, last_check_message, created_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, base_url = excluded.base_url,
+           models_json = excluded.models_json, context_window_tokens = excluded.context_window_tokens,
+           has_api_key = excluded.has_api_key, last_checked_at_ms = excluded.last_checked_at_ms,
+           last_check_status = excluded.last_check_status, last_check_message = excluded.last_check_message,
+           updated_at_ms = excluded.updated_at_ms`,
+        params.id,
+        params.name,
+        params.baseUrl,
+        JSON.stringify(params.models),
+        params.contextWindowTokens,
+        hasKey,
+        params.check ? nowMs : (existing?.lastCheckedAtMs ?? null),
+        params.check ? params.check.status : (existing?.lastCheckStatus ?? null),
+        params.check ? params.check.message.slice(0, 600) : (existing?.lastCheckMessage ?? null),
+        existing?.createdAtMs ?? nowMs,
+        nowMs,
+      );
+    });
+    return this.getModelEndpoint(params.id)!;
+  }
+
+  recordModelEndpointCheck(id: string, check: { status: ModelEndpointCheckStatus; message: string }): void {
+    const nowMs = this.#clock.now();
+    this.#commit({}, () => {
+      this.#sql.exec(
+        `UPDATE model_endpoints SET last_checked_at_ms = ?, last_check_status = ?, last_check_message = ? WHERE id = ?`,
+        nowMs,
+        check.status,
+        check.message.slice(0, 600),
+        id,
+      );
+    });
+  }
+
+  /** Removes the endpoint and its key. Threads and presets that use it fail their next run with a fix. */
+  deleteModelEndpoint(id: string): boolean {
+    let removed = false;
+    this.#commit({}, () => {
+      removed = this.getModelEndpoint(id) !== null;
+      this.#sql.exec("DELETE FROM private_model_endpoint_keys WHERE endpoint_id = ?", id);
+      this.#sql.exec("DELETE FROM model_endpoints WHERE id = ?", id);
+    });
+    return removed;
+  }
+
   #reserveRun(op: Extract<ThreadToUserOp, { kind: "reserve_run" }>, nowMs: number): ThreadToUserResult {
     const thread = this.getThreadMeta(op.threadId);
     if (!thread) return deny("THREAD_NOT_FOUND", "Unknown thread");
     const model = op.model ?? thread.model;
+    // An endpoint model must still exist and be enabled: fail here with a fix, not mid-run.
+    const endpointProblem = isEndpointModelRef(model) ? this.#endpointModelProblem(model) : null;
+    if (endpointProblem) return deny(endpointProblem.code, endpointProblem.message);
     const profile = this.getProfile();
     const budgetCap = this.#effectiveMonthlyBudgetUsd(profile);
     const maxTokens = Math.min(op.maxTokens, WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun * 4);
@@ -2677,6 +2826,30 @@ export class UserStore {
         .toArray()[0]?.sandbox_id ?? null
     );
   }
+}
+
+function modelEndpointView(row: Row): ModelEndpointView {
+  let models: string[] = [];
+  try {
+    const parsed = JSON.parse(String(row.models_json ?? "[]"));
+    if (Array.isArray(parsed)) models = parsed.filter((m): m is string => typeof m === "string");
+  } catch {
+    models = [];
+  }
+  const status = row.last_check_status;
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    baseUrl: String(row.base_url),
+    models,
+    contextWindowTokens: Number(row.context_window_tokens),
+    hasApiKey: Number(row.has_api_key) === 1,
+    lastCheckedAtMs: row.last_checked_at_ms === null || row.last_checked_at_ms === undefined ? null : Number(row.last_checked_at_ms),
+    lastCheckStatus: status === "ok" || status === "warning" || status === "failed" ? status : null,
+    lastCheckMessage: typeof row.last_check_message === "string" ? row.last_check_message : null,
+    createdAtMs: Number(row.created_at_ms),
+    updatedAtMs: Number(row.updated_at_ms),
+  };
 }
 
 function deny(code: string, message: string): ThreadToUserResult {

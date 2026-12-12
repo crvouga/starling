@@ -151,6 +151,12 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
       return { fetch: (p, request) => port.fetchPort(p, request) };
     },
 
+    listModelEndpoints: async (userId) => user(userId).listModelEndpoints(),
+    discoverModelEndpointModels: async (userId, input) => user(userId).discoverModelEndpointModels(input),
+    createModelEndpoint: async (userId, input) => user(userId).createModelEndpoint(input),
+    updateModelEndpoint: async (userId, id, input) => user(userId).updateModelEndpoint(id, input),
+    testModelEndpoint: async (userId, id, input) => user(userId).testModelEndpoint(id, input),
+    deleteModelEndpoint: async (userId, id) => user(userId).deleteModelEndpoint(id),
     createAutomationCredential: async (userId, label) => user(userId).createAutomationCredential({ label }),
     listAutomationCredentials: async (userId) => user(userId).listAutomationCredentials(),
     revokeAutomationCredential: async (userId, id) => user(userId).revokeAutomationCredential(id),

@@ -7,7 +7,11 @@ import { findActiveMentionAtCursor, parseMessageMentions, type MentionKind } fro
 import type { QueuedCommand } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { formatUploadRef, parseUploadRef } from "../../domain/uploads.ts";
-import { WORKERS_AI_EVALUATED_CANDIDATES, resolveWorkersAiModelSpec } from "../../domain/ai-config.ts";
+import { WORKERS_AI_EVALUATED_CANDIDATES } from "../../domain/ai-config.ts";
+import { endpointModelLabel, endpointModelRef, modelDisplayName, type ModelEndpointView } from "../../domain/model-endpoints.ts";
+import { formatReference } from "../../domain/mentions.ts";
+import { getModelEndpoints } from "../../sync/queries.ts";
+import { useQuery } from "../../sync/react.tsx";
 import { acceptsDrop, dragModel, droppedText, referenceFor } from "../workspace-drag.ts";
 import type { ThreadSummary } from "../../domain/thread.ts";
 import { describeResource, type ResourceAssociation } from "../../domain/resources.ts";
@@ -70,6 +74,15 @@ const MODEL_AND_EFFORT_SUGGESTIONS: readonly MentionSuggestion[] = [
   { token: "@effort:xhigh", kind: "effort", detail: "Maximum reasoning" },
 ];
 
+const NO_QUERY_PARAMS: Record<string, never> = {};
+const NO_MODEL_ENDPOINTS: ModelEndpointView[] = [];
+
+/** The model button's short label: the first word of a Workers AI name, or an endpoint model's id. */
+function shortModelName(model: string | undefined, endpoints: readonly ModelEndpointView[]): string {
+  const name = modelDisplayName(model, endpoints);
+  return name.includes(" · ") ? name.slice(name.indexOf(" · ") + 3) : name.split(" ")[0]!;
+}
+
 export function ChatComposer(props: ChatComposerProps) {
   const {workspace}=useContext(ReferenceContext);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -78,6 +91,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [dragging, setDragging] = useState<"files" | "context" | null>(null);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const modelEndpoints = useQuery(getModelEndpoints, NO_QUERY_PARAMS, NO_MODEL_ENDPOINTS);
   const [uploads, setUploads] = useState<readonly UploadState[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepth = useRef(0);
@@ -333,6 +347,21 @@ export function ChatComposer(props: ChatComposerProps) {
               {model.displayName}<span className="text-xs text-muted">{Math.round(model.contextWindowTokens / 1024)}K</span>
             </button>
           ))}
+          {modelEndpoints.length > 0 && <p className="px-2 pt-2 pb-1 text-xs text-muted">Your endpoints</p>}
+          {modelEndpoints.flatMap(endpoint => endpoint.models.map(model => {
+            const id = endpointModelRef(endpoint.id, model);
+            return (
+              <button key={id} draggable onDragStart={e => dragModel(e.dataTransfer, id)}
+                onClick={() => insertContext(formatReference("model", id))}
+                title={endpoint.lastCheckStatus === "failed" ? `Last check failed: ${endpoint.lastCheckMessage ?? ""}` : endpoint.baseUrl}
+                className="flex w-full items-center justify-between gap-2 rounded-lg p-2 text-left text-sm hover:bg-default">
+                <span className="truncate">{endpointModelLabel(endpoint.name, model)}</span>
+                <span className={`shrink-0 text-xs ${endpoint.lastCheckStatus === "failed" ? "text-danger" : "text-muted"}`}>
+                  {endpoint.lastCheckStatus === "failed" ? "failing" : `${Math.round(endpoint.contextWindowTokens / 1024)}K`}
+                </span>
+              </button>
+            );
+          }))}
         </div>
       )}
       {!modelsOpen && suggestions.length > 0 && (
@@ -395,9 +424,9 @@ export function ChatComposer(props: ChatComposerProps) {
         <div className="flex items-center gap-1">
           <button aria-label="Attach files" title="Attach files or drop them here" onClick={() => fileInputRef.current?.click()}><Paperclip /></button>
           <button aria-label="Add mention" title="Mention a resource, model, or effort" onClick={insertMentionTrigger}><AtSign /></button>
-          <button aria-label="Choose model" aria-expanded={modelsOpen} title={resolveWorkersAiModelSpec(parsedMentions.model ?? props.model).displayName}
+          <button aria-label="Choose model" aria-expanded={modelsOpen} title={modelDisplayName(parsedMentions.model ?? props.model, modelEndpoints)}
             onClick={() => setModelsOpen(!modelsOpen)} className="flex items-center gap-1 text-xs text-muted">
-            <Cpu /><span className="hidden lg:inline">{resolveWorkersAiModelSpec(parsedMentions.model ?? props.model).displayName.split(" ")[0]}</span>
+            <Cpu /><span className="hidden max-w-40 truncate lg:inline">{shortModelName(parsedMentions.model ?? props.model, modelEndpoints)}</span>
           </button>
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {parsedMentions.mentions.map((m, idx) => (
@@ -409,7 +438,7 @@ export function ChatComposer(props: ChatComposerProps) {
                     <span className="max-w-40 truncate" title={m.raw}>{m.kind === "upload" ? (parseUploadRef(m.value)?.name ?? m.raw)
                       : m.kind === "thread" ? props.threads.get(m.value)?.title ?? m.raw
                       : m.kind === "ref" ? workspace.resolve(m.raw)?.displayName ?? props.resources.find(r => r.id === m.value)?.displayName ?? m.raw
-                      : m.kind === "model" ? resolveWorkersAiModelSpec(parsedMentions.model).displayName : m.raw}</span>
+                      : m.kind === "model" ? modelDisplayName(parsedMentions.model, modelEndpoints) : m.raw}</span>
                     <button aria-label={`Remove ${m.raw}`} className="!p-0.5" onClick={() => {
                       const start = props.draft.indexOf(m.raw);
                       if (start >= 0) props.onDraftChange(props.draft.slice(0, start) + props.draft.slice(start + m.raw.length).replace(/^ /, ""));
