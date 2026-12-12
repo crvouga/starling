@@ -1,6 +1,6 @@
 # Starling Architecture
 
-Starling is a thread-first, agent-native IDE on Cloudflare. The product model is three panes (**Threads | Workspace | Resources**), where the workspace switches between the thread conversation and resource views. Threads have four statuses (**Attention, Working, Snoozed, Settled**). Everything below the UI is built from the smallest set of primitives that satisfies it:
+Starling is a workspace for agents on Cloudflare. Desktop keeps three panes visible (**Threads | Thread | Resources**). Resource views can expand to fill the workspace. Small screens switch between the conversation and resource views. Threads have four statuses (**Attention, Working, Snoozed, Settled**). Everything below the UI is built from the smallest set of primitives that satisfies it:
 
 - **Two app-owned Durable Object types**: `User` (the per-user relational database) and `Thread` (one conversation each). A third class, `ComputeHost`, is the Cloudflare Containers host for managed sandboxes; it owns no application data.
 - **One browser database**: a reactive SQLite (WASM, OPFS) replica per user, fed by one sync protocol with independent per-source revisions.
@@ -64,7 +64,7 @@ There is one deployment: a single Worker (`starling`, plus `starling-staging`) w
 
 ## Browser navigation and continuity
 
-Threads and Resources remain the only work concepts. The workspace is presentation: its Thread tab holds the conversation and its resource tabs hold URL-based views. The right sidebar always holds a compact link/action list. `ResourceBrowser` owns tab chrome, `ResourcesPane` owns the list, and `ResourceViewer` remains the only iframe boundary. Authenticated standalone resources render attached text files or persisted command output. File reads use the owning user’s existing compute assignment, enforce the workspace boundary, and cap output at 256 KiB; browsing never acquires a lease. Untrusted content is escaped under a restrictive CSP.
+Threads and Resources remain the only work concepts. The right pane shows associated resources or the open item. The agent can list and inspect the current thread’s associations. Uploaded and published files use tenant-scoped R2 storage. Spreadsheet previews run in a dedicated worker. `ResourceBrowser` owns tab chrome, `ResourcesPane` owns the list, and `ResourceViewer` remains the only iframe boundary. Authenticated standalone resources render workspace folders and text files, supervised process logs, emulator status or persisted command output. File reads use the owning user’s existing compute assignment, enforce the workspace boundary, and cap output at 256 KiB; browsing never acquires a lease. Untrusted content is escaped under a restrictive CSP.
 
 `workspace-location.ts` defines shareable thread/resource URLs; the React hook mirrors browser history without fetching domain data outside the replica. `workspace-state.ts` stores unsent drafts per user in local storage; send mutations retain the existing durable SQLite queue. Startup disables submission until the replica is ready. Reconnect restores previously unopened conversations, including revision-zero empty threads, and clears their stale offline errors.
 

@@ -1,3 +1,4 @@
+import { inspectWorkspace } from "../compute/workspace-view.ts";
 import { readWorkspaceText } from "../compute/workspace-file.ts";
 import { connectCompute } from "../compute/connect.ts";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
@@ -9,7 +10,6 @@ import {
   resolveClerkUserIdentity,
 } from "../integrations/clerk/auth.ts";
 import { classifyGitHubError, GitHubClient } from "../integrations/github/client.ts";
-import { isAuthorizedIssueAutomation } from "../integrations/github/webhooks.ts";
 import { mutationTarget } from "../sync/mutations.ts";
 import { createStarlingApp, handlePreviewRequest, parsePreviewHost, readLocalDevCookie } from "./app.ts";
 import { ComputeHost, Outbound } from "./compute-host.ts";
@@ -41,6 +41,17 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     headers.set("x-starling-thread", threadId);
     return new Request(request, { headers });
   };
+
+  async function existingWorkspace(userId: string, threadId: string) {
+    const sandboxId = await user(userId).sandboxIdForThread(threadId);
+    if (!sandboxId) return null;
+    const assignment = await user(userId).resolveSandboxTarget(sandboxId);
+    if (!assignment) return null;
+    const port = connectCompute(
+      env,
+      { backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+    return port;
+  }
 
   return {
     appOrigin,
@@ -157,16 +168,16 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
       user(userId).createAutomatedThread({ ...params, origin: "automation" }),
 
     saveUpload: (userId, params) => storeUpload(wrapCloudflareR2(env.STORAGE), userId, params),
+    sheetAction: (uid, input) => user(uid).sheetAction(input),
     readUpload: (userId, uploadId) => loadUpload(wrapCloudflareR2(env.STORAGE), userId, uploadId),
 
+    async inspectThreadWorkspace(userId, threadId, target) {
+      const port = await existingWorkspace(userId, threadId);
+      return port && inspectWorkspace(port, target);
+    },
     async readThreadFile(userId, threadId, path) {
-      const sandboxId = await user(userId).sandboxIdForThread(threadId);
-      if (!sandboxId) return null;
-      const assignment = await user(userId).resolveSandboxTarget(sandboxId);
-      if (!assignment) return null;
-      const port = connectCompute(
-        env,
-        { backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+      const port = await existingWorkspace(userId, threadId);
+      if (!port) return null;
       return readWorkspaceText(port, path);
     },
     getThreadResource: async (userId, threadId, resourceId) => user(userId).getThreadResource(threadId, resourceId),
@@ -174,34 +185,8 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     async handleGitHubWebhook(params) {
       const ownerUserId = params.targetUserId ?? null;
       if (!ownerUserId) return { deliveredThreads: 0, deduplicated: false };
-      const stub = user(ownerUserId);
-      if (!(await stub.recordWebhookDeliveryIfNew(params.deliveryId))) return { deliveredThreads: 0, deduplicated: true };
-
-      const applied = await stub.applyGitHubWebhook(params.effect);
-      let automatedThreadId: string | undefined;
-      const candidate = params.effect.automatedIssueCandidate;
-      if (candidate) {
-        const profile = await stub.getProfile(ownerUserId);
-        if (
-          isAuthorizedIssueAutomation({
-            repoFullName: candidate.repoFullName,
-            authorLogin: candidate.authorLogin,
-            enabledRepos: profile.preferences.issueAutomationRepos,
-            trustedActors: profile.preferences.issueAutomationTrustedActors,
-          })
-        ) {
-          automatedThreadId = (
-            await stub.createAutomatedThread({
-              opId: `wh_${params.deliveryId}`,
-              title: `${candidate.repoFullName}#${candidate.issueNumber}: ${candidate.title}`,
-              prompt: `Investigate and resolve this issue:\n\n${candidate.untrustedPromptEnvelope}`,
-              origin: "webhook",
-              resource: candidate.issueResource,
-            })
-          ).threadId;
-        }
-      }
-      return { deliveredThreads: applied.deliveredThreads, deduplicated: false, automatedThreadId };
+      const { deliveredThreads, deduplicated, automatedThreadId } = await user(ownerUserId).applyGitHubWebhook(params.effect);
+      return { deliveredThreads, deduplicated, automatedThreadId };
     },
 
     async listGitHubRepos(userId) {

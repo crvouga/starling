@@ -1,6 +1,9 @@
+import { Workspace, referenceTarget } from "../domain/workspace.ts";
 import type { ExecutionPort } from "../compute/port.ts";
 import { DEFAULT_WORKERS_AI_MODEL, WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
 import type { ExecutionTarget, MachineAccess } from "../domain/compute.ts";
+import { parseMessageMentions } from "../domain/mentions.ts";
+import { redactSecrets } from "../domain/security.ts";
 import type { QuotaDecision } from "../domain/cost.ts";
 import {
   MAX_OUTBOX_ATTEMPTS,
@@ -30,6 +33,9 @@ const DIRECT_OPS = new Set<ThreadToUserOp["kind"]>([
   "renew_lease",
   "commit_checkpoint",
   "reserve_run",
+  "model_manage",
+  "thread_manage",
+  "resource_update",
   "send_to_thread",
   "create_child_thread",
 ]);
@@ -42,6 +48,9 @@ const WATCHDOG_MS = 60_000;
 export interface UserApi {
   applyThreadOp(op: ThreadToUserOp): Promise<ThreadToUserResult>;
   resolveSandboxTarget(sandboxId: string, generation?: number): Promise<(ExecutionTarget & { generation: number; access: MachineAccess | null }) | null>;
+  inspectSheet(threadId:string,credentialId:string):Promise<unknown>;
+  getWorkspaceResources(threadId:string,resourceId?:string):Promise<import("../domain/workspace.ts").Resource[]>;
+  getThreadResources(threadId: string): Promise<readonly import("../domain/resources.ts").ResourceAssociation[]>;
   getThreadMeta(threadId: string): Promise<{
     id: string;
     userId: string;
@@ -59,6 +68,7 @@ export interface UserApi {
  * development host and the simulation tests each supply these; the logic itself is identical.
  */
 export interface ThreadRuntimePorts {
+  readonly readMessages: (userId: string, threadId: string, offset: number, messageId?:string) => Promise<ReturnType<ThreadStore["recentMessages"]>>;
   readonly store: ThreadStore;
   readonly objects: ObjectStorePort;
   /** The owning user's authoritative object (typed operations in, tenant verification out). */
@@ -83,8 +93,15 @@ export interface ThreadRuntimePorts {
 
 interface RunNext {
   readonly runId: string;
-  readonly effort: ReasoningEffort;
+  readonly effort?: ReasoningEffort;
   readonly model?: string;
+}
+
+// Keep explicit message overrides separate from cached defaults. The User DO resolves the
+// current selection atomically with the reservation, including for already-open threads.
+function nextRun(runId: string, text: string, effort?: ReasoningEffort): RunNext {
+  const directives = parseMessageMentions(redactSecrets(text.trim()));
+  return { runId, model: directives.model, effort: directives.effort ?? effort };
 }
 
 /**
@@ -178,6 +195,7 @@ export class ThreadRuntime {
     input: unknown;
   }): Promise<{ deduplicated: boolean; patch: SyncPatch | null; result: Record<string, unknown> }> {
     const meta = await this.#ensureInit(params.actorUserId, params.threadId);
+    if (!await this.#p.user(params.actorUserId).getThreadMeta(params.threadId)) throw new Error("Thread not found");
     // Wait for explicit regeneration so the UI knows when it finishes, even if the title is
     // unchanged. Do not hold transcript broadcasts while the model is answering.
     if (params.name === "regenerateThreadTitle") {
@@ -211,7 +229,7 @@ export class ThreadRuntime {
             attachments: input.attachments,
           });
           if (!out.deduplicated && out.plan?.action === "started_run") {
-            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort, model: out.plan.model });
+            this.#startRunner(nextRun(out.plan.runId, input.text, input.effort));
           }
           await this.#flushOutbox();
           if (out.enqueuedOps.some((op) => op.kind === "set_title")) this.#titleInBackground(`auto:${params.mutationId}`);
@@ -255,7 +273,7 @@ export class ThreadRuntime {
         case "deliver_message": {
           const out = this.#store.deliverMessage(command);
           if (!out.deduplicated && out.plan?.action === "started_run") {
-            this.#startRunner({ runId: out.plan.runId, effort: out.plan.effort, model: out.plan.model });
+            this.#startRunner(nextRun(out.plan.runId, command.text, command.effort));
           }
           if (out.enqueuedOps.some((op) => op.kind === "set_title")) this.#titleInBackground(`auto:${command.opId}`);
           break;
@@ -348,6 +366,11 @@ export class ThreadRuntime {
   // ---------------------------------------------------------------------------
   // Initialization (tenant verification against the User DO, once)
   // ---------------------------------------------------------------------------
+
+  async readMessages(userId: string, threadId: string, offset: number, messageId?:string) {
+    await this.#ensureInit(userId, threadId);
+    return this.#store.recentMessages(offset,messageId);
+  }
 
   async #ensureInit(userId: string, threadId: string): Promise<ThreadMeta> {
     const existing = this.#store.getMeta();
@@ -481,7 +504,7 @@ export class ThreadRuntime {
         });
       }
     }
-    if (next) this.#startRunner({ runId: next.runId, effort: next.effort });
+    if (next) this.#startRunner(nextRun(next.runId, next.text, next.effort));
   }
 
   #startRunner(first: RunNext): void {
@@ -520,7 +543,8 @@ export class ThreadRuntime {
     const meta = this.#store.getMeta()!;
     const abort = new AbortController();
     this.#abort = abort;
-    const model = run.model || meta.model || this.#p.config.defaultModel || DEFAULT_WORKERS_AI_MODEL;
+    let effort = run.effort ?? meta.effort;
+    let model = run.model || meta.model || this.#p.config.defaultModel || DEFAULT_WORKERS_AI_MODEL;
     const maxSteps = this.#p.config.maxAgentSteps ?? WORKERS_AI_RUN_LIMITS.maxStepsPerRun;
     const maxTokens = this.#p.config.maxRunTokens ?? WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun;
     const runStartedAtMs = this.#clock.now();
@@ -533,10 +557,21 @@ export class ThreadRuntime {
         opId: `reserve:${run.runId}`,
         threadId: meta.threadId,
         runId: run.runId,
-        model,
+        model: run.model,
         maxTokens,
       });
       if (res.status === "denied") denied = { code: res.code, message: res.message };
+      if (res.status === "ok" && typeof res.value?.model === "string") {
+        model = res.value.model;
+        const level = res.value.effort;
+        if (level === "low" || level === "medium" || level === "high" || level === "xhigh") {
+          effort = run.effort ?? level;
+          const cached = this.#store.getMeta();
+          if (cached && (cached.model !== model || cached.effort !== level)) {
+            this.#store.cacheUserMeta({ title: cached.title, model, effort: level });
+          }
+        }
+      }
     } catch {
       denied = { code: "CONTROL_PLANE_UNAVAILABLE", message: "Could not reserve spend with the control plane. Try again shortly." };
     }
@@ -564,17 +599,43 @@ export class ThreadRuntime {
     };
 
     const session = this.#getSession();
+    const published = new Set<string>();
     const registry = createThreadToolRegistry({
+      onPublished: id => published.add(id),
       userId: meta.ownerUserId,
       threadId: meta.threadId,
       session,
       objects: this.#p.objects,
       callUser: (op) => this.#callUser(op),
-      threadStatus: async (threadId) => {
+      inspectSheet: credentialId => this.#p.user(meta.ownerUserId).inspectSheet(meta.threadId,credentialId),
+      queryResources: async (query, targetThreadId) => {
+        const target = query.reference ? referenceTarget(query.reference) : undefined;
+        const id = target?.threadId ?? targetThreadId ?? meta.threadId;
+        const user = this.#p.user(meta.ownerUserId);
+        if ((await user.getThreadMeta(id))?.userId !== meta.ownerUserId) throw new Error("Unknown thread");
+        const nodes = await user.getWorkspaceResources(id,target?.kind === "attachment" ? target.id : undefined);
+        const messageId = target?.kind === "message" ? target.id : undefined;
+        const messages = messageId || query.type === "message" || query.depth
+          ? id === meta.threadId ? this.#store.recentMessages(0,messageId)
+            : await this.#p.readMessages(meta.ownerUserId,id,0,messageId)
+          : [];
+        const workspace = new Workspace(nodes,id,messages.map(m=>({...m,text:m.content})));
+        return workspace.query(query).map(node => ({...node, relationships:node.relationships.slice(0,50),
+          relationshipCount:node.relationships.length}));
+      },
+      resources: async (id = meta.threadId) => {
+        const user = this.#p.user(meta.ownerUserId);
+        if (id !== meta.threadId && (await user.getThreadMeta(id))?.userId !== meta.ownerUserId) throw new Error("Unknown thread");
+        return user.getThreadResources(id);
+      },
+      threadStatus: async (threadId, includeMessages, offset = 0) => {
         const target = await this.#p.user(meta.ownerUserId).getThreadMeta(threadId);
-        return target
-          ? { threadId: target.id, section: target.section, statusLabel: target.reasonCode }
-          : { threadId, status: "not_found" as const };
+        if (target?.userId !== meta.ownerUserId) return { threadId, status: "not_found" as const };
+        const messages = !includeMessages ? undefined : threadId === meta.threadId
+          ? this.#store.recentMessages(offset)
+          : await this.#p.readMessages(meta.ownerUserId, threadId, offset);
+        return { threadId, title: target.title, parentThreadId: target.parentThreadId, model: target.model,
+          section: target.section, statusLabel: target.reasonCode, messages };
       },
       github: () => this.#p.github(meta.ownerUserId),
       newId: (prefix) => this.#ids.next(prefix),
@@ -589,7 +650,7 @@ export class ThreadRuntime {
         ai: this.#p.ai,
         model,
         threadId: meta.threadId,
-        effort: run.effort,
+        effort,
         history: this.#store.history(),
         toolRegistry: registry,
         toolContext: { actorUserId: meta.ownerUserId, threadId: meta.threadId, threadOwnerUserId: meta.ownerUserId },
@@ -695,6 +756,7 @@ export class ThreadRuntime {
           runId: run.runId,
           messageId: assistantMessageId,
           text: result.finalText || accumulated || "Done.",
+          resourceIds: [...published],
         });
         next = this.#finishNow(run.runId, { status: "completed" });
       } else if (result.status === "cancelled") {
@@ -759,7 +821,7 @@ export class ThreadRuntime {
 
   #finishNow(runId: string, outcome: { status: "completed" | "failed"; errorCode?: string; errorMessage?: string }): RunNext | null {
     const out = this.#store.finishRun({ runId, ...outcome });
-    return out.next ? { runId: out.next.runId, effort: out.next.effort } : null;
+    return out.next ? nextRun(out.next.runId, out.next.text, out.next.effort) : null;
   }
 
   async #finish(runId: string, outcome: { status: "failed"; errorCode: string; errorMessage: string }): Promise<RunNext | null> {

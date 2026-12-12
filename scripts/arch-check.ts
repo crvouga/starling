@@ -686,29 +686,10 @@ function checkCanonicalVocabulary(): CheckResult {
     }
   }
 
-  // 8c. UI sidebar sections in ThreadsPane.tsx must be strictly Attention, Working, Snoozed, Settled.
-  const threadsPanePath = path.join(SRC_DIR, "web", "components", "ThreadsPane.tsx");
-  if (!existsSync(threadsPanePath)) {
-    violations.push("src/web/components/ThreadsPane.tsx is missing");
-  } else {
-    const paneText = readFileSync(threadsPanePath, "utf8");
-    const sectionsBlock = paneText.match(/const\s+SECTIONS[\s\S]*?=\s*\[([\s\S]*?)\];/);
-    if (!sectionsBlock?.[1]) {
-      violations.push("src/web/components/ThreadsPane.tsx: missing SECTIONS constant");
-    } else {
-      const labels = Array.from(sectionsBlock[1].matchAll(/label:\s*["']([^"']+)["']/g)).map(
-        (m) => m[1],
-      );
-      const expectedLabels = ["Attention", "Working", "Snoozed", "Settled"];
-      if (
-        labels.length !== expectedLabels.length ||
-        expectedLabels.some((lbl, idx) => labels[idx] !== lbl)
-      ) {
-        violations.push(
-          `src/web/components/ThreadsPane.tsx: sidebar sections must be strictly [${expectedLabels.join(", ")}], found [${labels.join(", ")}]`,
-        );
-      }
-    }
+  // Every lifecycle status belongs in the same navigable thread tree.
+  const pane = readFileSync(path.join(SRC_DIR, "web", "components", "ThreadsPane.tsx"), "utf8");
+  for (const section of ["attention", "working", "snoozed", "settled"]) {
+    if (!pane.includes("props.threads." + section)) violations.push("Thread tree omits " + section);
   }
 
   return { name: "Canonical product vocabulary & glossary", violations };
@@ -858,6 +839,22 @@ function checkRuntimeHostAgnostic(): CheckResult {
   return { name: "Host-agnostic runtimes import no Cloudflare modules; User DO never runs agent loops", violations };
 }
 
+function checkSheetAccess(files: readonly string[]): CheckResult {
+  const violations: string[] = [];
+  for (const file of files) {
+    const name = rel(file);
+    const source = readFileSync(file, "utf8");
+    if (name !== "src/worker/sheets.ts" && source.includes("sheets.googleapis.com")) {
+      violations.push(name + " must access Sheets through the scoped broker");
+    }
+    if ((name.startsWith("src/sync/") || name.startsWith("src/integrations/agent/")) &&
+        /\b(?:STARLING_VAULT_KEY|accessToken|vaultKey)\b/.test(source)) {
+      violations.push(name + " must never transport Sheet credentials");
+    }
+  }
+  return { name: "Sheet provider access stays in the broker and credentials stay outside sync and agent inputs", violations };
+}
+
 function main(): void {
   const startedAt = performance.now();
   const srcFiles = walkFiles(SRC_DIR, new Set([".ts", ".tsx"]));
@@ -873,6 +870,7 @@ function main(): void {
     checkCanonicalVocabulary(),
     checkDurableObjectBudget(srcFiles),
     checkRuntimeHostAgnostic(),
+    checkSheetAccess(srcFiles),
   ];
 
   let totalViolations = 0;

@@ -1,6 +1,6 @@
 # Starling
 
-Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **Cloudflare Workers AI**, **SQLite Durable Objects** (`User`, `Thread`), **Local SQLite WASM (OPFS)** reactive sync, **Cloudflare Sandboxes or your own machines (OpenSandbox)**, **Cloudflare R2**, **Clerk + GitHub OAuth**, and **Mockingbird Emulators**.
+A workspace for working with agents on documents, data, software and other tasks. Built on **Cloudflare Workers**, **Cloudflare Workers AI**, **SQLite Durable Objects** (`User`, `Thread`), **Local SQLite WASM (OPFS)** reactive sync, **Cloudflare Sandboxes or your own machines (OpenSandbox)**, **Cloudflare R2**, **Clerk + GitHub OAuth**, and **Mockingbird Emulators**.
 
 > **Threads are where work happens. Resources are what work involves.**
 
@@ -9,8 +9,43 @@ Cloud-native, thread-first, agent-native IDE built on **Cloudflare Workers**, **
 ## 3-Step Onboarding
 
 1. **Sign in with GitHub** — Single sign-in via Clerk (`app_3NDv5ePG46m06SIFWzAEdUqx9oY`) authenticates your session and authorizes GitHub access (`repo`, `workflow`, `read:org`, `read:user`, `user:email`). Zero API keys to paste.
-2. **Create a thread** — Click **+** (or press `⌘N`; `⌘⇧O` in a browser tab) and optionally attach stateful resources inline (`@repo:owner/name`, `@pr:owner/name#12`, `@issue:owner/name#7`, `@file:src/app.ts`, `@emulator:postgres`, `@url:https://...`).
-3. **Send a message** — Built-in **Cloudflare Workers AI** (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`) begins working immediately with live streaming, deterministic thread status tracking, and resources that open in full-width workspace tabs while the right sidebar remains a simple link list (⌘-click for a background tab).
+2. **Create a thread** with **+** or `⌘N` (`⌘⇧O` in a browser tab). Describe the work in the middle pane. Drop in a file, paste it, or use the paperclip. No repository is required.
+3. **Work with resources** on the right. Choose **Add resource** to attach something to an existing thread without starting a run. In a new thread, attachments go into the first message. Open an item beside the conversation, resize the pane for more room, or use **Add to message** to reference it again.
+
+At 1024 CSS pixels and wider, Threads and Resources stay visible beside Chat. Drag a divider to resize a pane. On smaller screens, use the buttons in Chat to open either drawer. Resource tabs live in Resources.
+
+### Working across threads
+
+- Drag a thread, resource or model into the composer. Review the labels before sending, or remove one with its × button. Use `@` to search by name from the keyboard. Select a thread reference in a sent message to open it.
+- In **Thread actions**, choose **New child thread** to start a related conversation. Ask the agent to split independent work across child threads to run it in parallel. Open a child on the left to steer it. Results return to the parent.
+- Ask the agent to read a referenced thread, organize threads under a parent, rename a resource or change its blocking role. Only idle threads without children can go to trash. Ask for the trash list to find and restore one. Removing a resource detaches it from the thread.
+- Ask for available models, save a named model and effort preset, or apply a preset to a thread. Presets are personal. Changing a preset leaves previous thread selections unchanged.
+
+### Working with files and services
+
+- In an existing thread, choose **Add resource → New file** and enter a name ending in .xlsx, .csv, .tsv, .md, .txt or .json. Save edits as a separate resource and drag the copy into chat. The original stays available.
+- Paste ranges, select cells for totals, sort or filter the view, and edit formulas in Excel workbooks. Arithmetic, percentages, SUM, COUNT, MIN, MAX, AVERAGE, PRODUCT, MEDIAN, ROUND, ABS, INT and SQRT recalculate locally on the current sheet. Other formulas may show cached values. CSV and TSV formulas are text. Partial sheets are read-only. The grid displays up to 500 rows and 64 columns, with up to 1,024 characters per cell.
+- Edit text in DOCX, PPTX, ODT and ODP files. The text view omits graphics and page layout. Open Markdown, zoom images and PDFs, play audio or video, or extract individual ZIP entries into Resources.
+- Ask the agent to analyze a larger workbook, verify totals, and publish a download that survives sandbox shutdown.
+- Attach workspace folders, files, processes, repositories, pull requests, issues and links. The **Other resource** option saves a named reference. Use the search fields to find threads and resources.
+- Service references such as `@service:postgres` and `@service:stripe` report the local emulator fleet. They do not authorize access to live accounts. Folder contents and process logs require an awake workspace.
+- Inline references also work, including `@pr:owner/repo#42`, `@folder:"Weekly reports"`, `@file:notes.md` and `@process:dev`.
+
+### Reviewing work and running Sheet scripts
+
+Ask for evidence with the task. An agent can publish a diagram, screenshot, recording or report from the workspace with `publish_file`. Open the linked file beside the reply. Published copies remain available after the sandbox is destroyed. A file demonstrates what it contains, so ask the agent to include the outcome and how it was checked.
+
+In the local simulator, try the following workflow with scripted replies and an in-memory Sheet.
+
+1. Send “Render a PNG diagram of how a file moves from sandbox to Resources to chat”. Open the image from Chat, then return to the Resources list.
+2. Choose **Add resource → Google Sheet → Attach Google Sheet**. Open the simulated sheet and choose **Inspect range**.
+3. Send “Set West revenue to 28000 in the connected sheet”. Inspect the saved script and target. Choose **Approve and run**. Compare the before and current values, then reload to review history or approve another run.
+4. Choose **Revoke access** to remove the stored credential. Revoke before deleting the thread.
+
+For live Sheets, configure the Worker secret `STARLING_VAULT_KEY` with 32 cryptographically random bytes encoded as base64. Keep the key stable. Enter a short-lived Google OAuth access token only in the connection form. Grant the least access needed. The broker enforces the thread, spreadsheet and tab-qualified range (up to 1,000 cells). Google may grant broader permissions to the token itself. Revocation in Starling removes its encrypted copy. Revoke at Google separately if needed.
+
+The agent can inspect the connected range and publish a reusable `.sheet.json` resource. Each write requires human approval of a saved script. For example, `{"version":1,"steps":[{"action":"set","cell":"B2","value":28000}]}` sets one cell. The broker accepts up to 100 distinct cell assignments, sends raw values and reads back the result. Scripts cannot evaluate code, issue network requests or access the credential. A failed verification can follow a successful write. Inspect the range before retrying. History shows the last 100 operations without tokens or cell contents.
+
 
 ---
 
@@ -30,12 +65,11 @@ Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI 
 
 `npm run Localhost:sim` is the in-process **simulation** used by the e2e tests: production `UserRuntime`/`ThreadRuntime` over `node:sqlite` with a scripted AI, temp-directory sandboxes, a fake GitHub and Localhost Dev Mode sign-in. It needs no accounts. The simulated agent understands `/exec <cmd>`, `/pr owner/repo#N`, `/delegate <task>` (spawns a sub-agent), `/ui` (renders an A2UI surface) and `/fail` (a failed run, shown inline).
 
-- **HeroUI Pro (required)**: the chat is built on `@heroui-pro/react`'s AI components (`ChatConversation`, `ChatMessage`, `PromptInput`, `ChatTool`, `Markdown` …). Installing it needs the license token: keep it in `~/.config/starling/heroui-auth-token` (mode 600; `npm run Localhost` reads it for `npm ci`) or export `HEROUI_AUTH_TOKEN` before `npm ci`. `npm run Localhost` asks for it once, hidden, and saves it there (GitHub Actions secrets are write-only, so it cannot be fetched from GitHub). CI reads the `HEROUI_AUTH_TOKEN` Actions secret. Without it the build stops with instructions ([`vite.config.ts`](vite.config.ts)).
 - **Built-in AI**: Starling runs exclusively on Cloudflare Workers AI—no third-party AI SDKs or user-supplied API keys are required.
 
 ---
 
-## Keyboard-First IDE
+## Keyboard shortcuts
 
 Every workspace action is reachable without a mouse, with the shortcuts you already know from desktop IDEs (VS Code, Cursor, Zed; Slack for switching conversations). They take precedence over the browser's use of the same keys. A few keys never reach a web page in a browser tab (`⌘N`, `⌘T`, `⌘W`, `Ctrl+Tab`; VS Code for the Web has the same limits). Actions on those keys also get an alternate, and that's what hints and menus show in a tab. Single keys and `G` sequences are extra aliases that only fire when you are not typing.
 
@@ -51,7 +85,6 @@ Every workspace action is reachable without a mouse, with the shortcuts you alre
 | `⌘N` (`⌘⇧O` in a browser tab) | New thread |
 | `⌘⇧D` · `⌘⇧H` | Settle or reopen · snooze or wake |
 | `⌘.` · `⌘⇧↵` / `⌘⇧⌫` | Stop run · approve / deny the pending request |
-| `⌘B` · `⌘⌥B` · `⌘\` | Toggle Threads · Resources · Zen mode (hide both) |
 | `⌘,` · `⌘⇧U` · `⌘⇧L` | Settings · Usage · light/dark theme |
 | `Enter` / `⌘Enter` / `Esc` (composer) | Send or queue · steer · leave composer for the conversation |
 | `↑↓` / `J K`, `Home` `End`, `Enter`, `Space`, `E`, `S`, `R`, `A`, `M` | Inside the Threads and Resources lists (`Enter` opens a resource in a tab, `⌘Enter` in a new tab) |
@@ -72,7 +105,7 @@ On macOS `⌘` and `⌥` are shown; elsewhere they are `Ctrl` and `Alt`. Single-
 - **Zero idle compute**: no polling or heartbeats; alarms only for concrete deadlines; sandboxes checkpoint and release when idle; spend limits are enforced by the `User` Durable Object before inference or placement.
 - **Workers AI only** (`src/integrations/workers-ai/agent.ts`): default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`, hard step/token/budget caps.
 - **Browser continuity**: thread and resource URLs support native Back/Forward and sharing; refresh restores the selected view, resource tabs, and per-user drafts. Offline changes remain queued, and failed runs offer Continue work.
-- **URL resources, one viewer**: every resource is a URL (isolated `<sandboxId>-<port>-preview.starling.codes` previews, Mockingbird dashboards, CSP-hardened `/resources/...`, GitHub). The right sidebar is a compact list of links and actions. Links open in the central workspace beside permanent Thread and Resources index tabs (⌘/Ctrl-click for a background tab), with per-tab history and reopen closed tab. Attached text files show their contents; workspace views show saved command output. Sites that refuse framing (e.g. github.com) show the resource and its quick actions instead, with the real page one click away.
+- **Resource views** open beside the conversation on desktop or in a full tab on smaller screens. The viewer uses authenticated file reads, isolated previews, and quick actions for sites that block framing. Each thread retains its own tabs and navigation history.
 - **Files in the chat input**: drop, paste or pick any file (up to 25 MB) on the composer. It is stored in the shared R2 bucket under the signed-in user's own prefix (`tenants/<user>/uploads/<id>`; the key is built from the authenticated user, never from the request, so another tenant's id simply does not exist for you), referenced in the message as `@upload:<id>/<name>`, and listed as a File resource. Downloads are always attachments with a sandboxing CSP. The agent copies an upload into its workspace with `upload_to_sandbox`.
 - **Committing code**: the agent's documented path is `github_clone` → edit and test in the workspace → `github_push` to a new branch → `github_pr_create` (base defaults to the repository's default branch). Each tool call is bounded: a command's own timeout plus a minute, five minutes for anything else, and Stop interrupts a call that is hung.
 - **Quick actions on every resource**: a pull request has Merge, Resolve, Babysit, Stack PR and View; a repository has New PR, New issue and View; an issue has Fix and Close. Each one opens the page or sends an instruction into the thread, so there is no second place where work happens. They are on the resource's page in its tab, in its menu and in the Command Palette.

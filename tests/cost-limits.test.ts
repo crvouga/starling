@@ -551,7 +551,7 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
     const replicaDb = new DatabaseSync(":memory:");
     const replicaSql = wrapNodeSqlite(replicaDb);
     const engine = new LocalReplicaEngine(replicaSql);
-    expect(SYNC_SCHEMA_VERSION).toBe(4);
+    expect(SYNC_SCHEMA_VERSION).toBe(6);
     engine.initializeForUser(USER);
     engine.applySnapshot(world.userSnapshot(USER));
     engine.applySnapshot(await world.threadSnapshot(USER, "thr_ds"));

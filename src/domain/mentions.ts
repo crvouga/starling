@@ -10,11 +10,16 @@ import { parseUploadRef } from "./uploads.ts";
  *   `@repo:`, `@pr:`, `@issue:`, `@file:`, `@upload:`, `@emulator:`, `@service:`, `@url:`
  */
 export type MentionKind =
+  | "thread"
+  | "ref"
   | "model"
   | "effort"
   | "repo"
   | "pr"
   | "issue"
+  | "folder"
+  | "process"
+  | "resource"
   | "file"
   | "upload"
   | "emulator"
@@ -61,8 +66,14 @@ const WORKERS_AI_MODEL_ALIASES: Record<string, string> = {
   "qwen3-30b": "@cf/qwen/qwen3-30b-a3b-fp8",
 };
 
+/** Quote references containing spaces or punctuation without changing ordinary @ tokens. */
+export function formatReference(kind: MentionKind, name: string): string {
+  const value = /[\s()"]|[.,;:!?]$/.test(name) ? JSON.stringify(name) : name;
+  return "@" + kind + ":" + value;
+}
+
 const MENTION_REGEX =
-  /(?:^|[\s(])@(model|effort|repo|pr|issue|file|upload|emulator|service|url):([^\s)]+)/g;
+  /(?:^|[\s(])@(thread|ref|model|effort|repo|pr|issue|folder|process|resource|file|upload|emulator|service|url):("(?:[^"\\]|\\.)*"|[^\s)]+)/g;
 
 /**
  * Strips typed `@kind:value` directives to derive clean, readable titles from messages
@@ -70,10 +81,7 @@ const MENTION_REGEX =
  */
 export function stripMessageMentions(text: string): string {
   return text
-    .replace(
-      /(?:^|[\s(])@(?:model|effort|repo|pr|issue|file|upload|emulator|service|url):[^\s)]+/g,
-      " ",
-    )
+    .replace(MENTION_REGEX, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -107,9 +115,13 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
   let match: RegExpExecArray | null;
   while ((match = MENTION_REGEX.exec(text)) !== null) {
     const kind = match[1] as MentionKind;
-    const rawValue = (match[2] ?? "").replace(/[.,;:!?)]+$/, "");
-    if (!rawValue) continue;
-    const raw = `@${kind}:${rawValue}`;
+    const token = (match[2] ?? "").replace(/[.,;:!?)]+$/, "");
+    let rawValue = token;
+    if (token.startsWith('"')) {
+      try { rawValue = JSON.parse(token); } catch { continue; }
+    }
+    if (!rawValue || /[\u0000-\u001f]/.test(rawValue)) continue;
+    const raw = `@${kind}:${token}`;
     mentions.push({ raw, kind, value: rawValue });
 
     switch (kind) {
@@ -193,7 +205,7 @@ export function parseMessageMentions(text: string): ParsedMessageDirectives {
 }
 
 /**
- * Turns ONLY stateful `@` references (`@repo:`, `@file:`, `@url:`) into ResourceAssociations.
+ * Turns stateful `@` references into ResourceAssociations.
  * `@model:` and `@effort:` are execution parameters and NEVER create stateful resources.
  */
 export function buildResourcesFromMentions(params: {
@@ -219,6 +231,35 @@ export function buildResourcesFromMentions(params: {
       lastSyncedAtMs: nowMs,
       staleAfterMs: null,
       version: nowMs,
+    });
+  }
+
+  // References carry no observed status until the agent or a webhook inspects them.
+  const linked = {
+    state: "linked", resolution: "unknown", role: "informational", source: "user",
+    availableActions: [], lastSyncedAtMs: nowMs, staleAfterMs: null, version: nowMs,
+  } as const;
+  for (const type of ["github_pr", "github_issue"] as const) {
+    for (const item of type === "github_pr" ? parsed.pullRequests : parsed.issues) {
+      const { owner, repo, number } = item;
+      if (![owner, repo].every((v) => /^[a-z0-9][a-z0-9._-]*$/i.test(v)) || !Number.isSafeInteger(number) || number < 1) continue;
+      resources.push({
+        ...linked, type, id: canonicalResourceId({ type, ...item }),
+        displayName: `${owner}/${repo}#${number}`, subtitle: type === "github_pr" ? "Pull request" : "Issue",
+        url: `https://github.com/${owner}/${repo}/${type === "github_pr" ? "pull" : "issues"}/${number}`,
+        metadata: item,
+      });
+    }
+  }
+  for (const { kind, value } of parsed.mentions) {
+    if (kind !== "folder" && kind !== "process" && kind !== "service" && kind !== "emulator" && kind !== "resource") continue;
+    const type = kind === "resource" ? "custom" : kind === "emulator" ? "service" : kind;
+    const name = type === "service" ? value.toLowerCase() : value;
+    if (resources.some((r) => r.id === type + ":" + name)) continue;
+    resources.push({
+      ...linked, type, id: type + ":" + name, displayName: name,
+      subtitle: type === "folder" ? "Workspace folder" : type === "service" ? "Emulated service" : type === "process" ? "Workspace process" : "Reference",
+      metadata: type === "folder" ? { artifactKey: name } : type === "service" ? { services: [name] } : {},
     });
   }
 

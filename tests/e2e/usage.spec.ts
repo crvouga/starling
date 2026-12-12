@@ -61,10 +61,12 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
     await expect(sendButton).toBeVisible({ timeout: 20_000 });
 
     if (!isMobile) {
-      const threadPill = page.getByTestId("thread-usage-pill");
+      await mainPane.getByRole("button", {name:"Thread actions"}).click();
+      const threadPill = page.getByRole("menuitem", {name:/Usage ·/});
       await expect(threadPill).toBeVisible({ timeout: 10_000 });
       await expect(threadPill).toContainText(/\$0\.\d+/);
       await expect(threadPill).toContainText(/tok/);
+      await page.keyboard.press("Escape");
     }
 
     // The corner usage button opens Settings on its Usage tab.

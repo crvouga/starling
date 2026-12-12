@@ -1,3 +1,4 @@
+import { dragResource } from "./workspace-drag.ts";
 import { createContext, useContext, type MouseEvent as ReactMouseEvent } from "react";
 import type { ResourceQuickAction } from "../domain/resource-actions.ts";
 import { resolveResourceDestinationUrl, type ResourceAssociation } from "../domain/resources.ts";
@@ -69,6 +70,8 @@ export function resourceLinkHandlers(opener: ResourceOpener, resource: ResourceA
     opener.open(resource, threadId, openModeFor(event));
   };
   return {
+    draggable: true,
+    onDragStart: (event: React.DragEvent) => dragResource(event.dataTransfer, resource),
     onClick: open,
     // Middle-click: browsers report it as `auxclick`, never `click`.
     onAuxClick: (event: ReactMouseEvent<HTMLAnchorElement>) => {

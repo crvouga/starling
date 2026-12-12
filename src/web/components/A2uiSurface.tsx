@@ -63,7 +63,27 @@ export function A2uiBlock(props: {
   );
 }
 
-function A2uiSurfaceView(props: { readonly surface: A2uiSurface; readonly onAction: (a: A2uiUserAction) => void }) {
+/** Local action lists share the same catalog as messages. Only locally supplied actions can run here. */
+export function A2uiActions<T extends { id: string; label: string }>(props: {
+  id: string;
+  actions: readonly T[];
+  onSelect: (action: T) => void;
+}) {
+  const components = new Map<string, A2uiComponent>();
+  components.set("root", { id: "root", type: "Row", props: {
+    distribution: "center", children: { explicitList: props.actions.map(a => a.id) },
+  } });
+  for (const { id, label } of props.actions) {
+    components.set(id, { id, type: "Button", props: { label: { literalString: label }, action: { name: id } } });
+  }
+  return <A2uiSurfaceView inline surface={{ surfaceId: props.id, root: "root", components, data: {} }}
+    onAction={({ name }) => {
+      const action = props.actions.find(a => a.id === name);
+      if (action) props.onSelect(action);
+    }} />;
+}
+
+function A2uiSurfaceView(props: { readonly inline?: boolean; readonly surface: A2uiSurface; readonly onAction: (a: A2uiUserAction) => void }) {
   const [data, setData] = useState<JsonObject>(props.surface.data);
   const [sent, setSent] = useState<string | null>(null);
   const write = (path: string, value: A2uiJson) => setData((prev) => setAtPath(prev, path, value));
@@ -96,7 +116,7 @@ function A2uiSurfaceView(props: { readonly surface: A2uiSurface; readonly onActi
             scope,
           });
           if (!ua) return;
-          setSent(ua.name);
+          if (!props.inline) setSent(ua.name);
           props.onAction(ua);
         }}
         sent={sent}
@@ -107,7 +127,7 @@ function A2uiSurfaceView(props: { readonly surface: A2uiSurface; readonly onActi
   return (
     <div
       data-a2ui-surface={props.surface.surfaceId}
-      className="w-full min-w-0 rounded-2xl border border-border bg-surface p-4"
+      className={props.inline ? "min-w-0" : "w-full min-w-0 rounded-2xl border border-border bg-surface p-4"}
     >
       {render(props.surface.root ?? "root", "", 0, new Set())}
     </div>

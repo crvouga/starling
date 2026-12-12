@@ -153,7 +153,7 @@ describe("Agent-native intent shortcuts & minimal composable tool surface", () =
       "mockingbird_discover",
       "mockingbird_fleet_control",
     ]);
-    expect(Object.keys(AGENT_TOOL_DEFINITIONS).length).toBeLessThanOrEqual(30);
+    expect(Object.keys(AGENT_TOOL_DEFINITIONS).length).toBeLessThanOrEqual(33);
 
     // Canonical names & expanded orthogonal GitHub primitives
     expect(AGENT_TOOL_DEFINITIONS.exec_command.name).toBe("exec_command");
@@ -330,12 +330,12 @@ describe("Agent-native intent shortcuts & minimal composable tool surface", () =
     expect(active).toEqual({ startIndex: 6, endIndex: 10, query: "eff" });
     expect(findActiveMentionAtCursor("email user@example.com", 22)).toBeNull();
 
-    // Only stateful resources (@repo:, @file:, @url:) become ResourceAssociations; @model:/@effort: do not.
+    // Only stateful resources become ResourceAssociations; @model:/@effort: do not.
     const built = buildResourcesFromMentions({
       parsed,
       nowMs: 1_000,
     });
-    expect(built.map((r) => r.type)).toEqual(["github_repo", "artifact", "url"]);
+    expect(built.map((r) => r.type)).toEqual(["github_repo", "github_pr", "github_issue", "service", "artifact", "url"]);
     expect(built.some((r) => r.type === "agent_session")).toBe(false);
     expect(built.find((r) => r.type === "github_repo")?.displayName).toBe("crvouga/lark-goods");
     expect(built.find((r) => r.type === "artifact")?.displayName).toBe(

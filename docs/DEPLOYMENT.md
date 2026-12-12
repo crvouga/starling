@@ -49,7 +49,6 @@ Create GitHub Environments `production` and `staging` (secrets/vars below may be
 | `CLERK_SECRET_KEY`, `CLERK_JWT_KEY` | secrets | Clerk backend API and networkless JWT verification. Synced to the Worker. |
 | `GH_WEBHOOK_SECRET` | secret | Synced to the Worker as `GITHUB_WEBHOOK_SECRET` (GitHub forbids secret names starting with `GITHUB_`). `openssl rand -hex 32`. |
 | `PREVIEW_SIGNING_SECRET` | secret | Preview ticket HMAC key. `openssl rand -hex 32`. |
-| `HEROUI_AUTH_TOKEN` | secret | Licensed `@heroui-pro/react` (the chat UI). Required: `npm ci` installs only a stub without it and the build fails. |
 | `VITE_CLERK_PUBLISHABLE_KEY` | var | Public Clerk key (`pk_live_...` / `pk_test_...`); baked into the SPA and passed as `CLERK_PUBLISHABLE_KEY`. |
 | `MACHINES_CF_ZONE_ID` | var, optional | Zone id of `starling.codes` (DNS for machine hostnames). When unset, `main.yml` looks it up with `CLOUDFLARE_API_TOKEN`. |
 | `OPENSANDBOX_IMAGE_REF` | var | `docker.io/opensandbox/server@sha256:<digest>`. **Must be digest-pinned**; the deploy fails otherwise. |
@@ -95,6 +94,8 @@ For existing deployments, provision the new suffix-specific Access application b
 Secrets: `CLERK_SECRET_KEY`, `CLERK_JWT_KEY`, `GITHUB_WEBHOOK_SECRET`, `PREVIEW_SIGNING_SECRET`, `MACHINES_CF_API_TOKEN`, `MACHINES_ACCESS_CLIENT_ID`, `MACHINES_ACCESS_CLIENT_SECRET`.
 
 Vars: `APP_ORIGIN`, `PREVIEW_DOMAIN`, `MACHINES_DOMAIN`, `MACHINES_CF_ACCOUNT_ID`, `MACHINES_CF_ZONE_ID`, `RUNTIME_IMAGE_REF`, `OPENSANDBOX_IMAGE_REF`, `OPENSANDBOX_EXECD_IMAGE_REF`, `CLOUDFLARED_IMAGE_REF`, `CLERK_APPLICATION_ID`, `CLERK_PUBLISHABLE_KEY`, `WORKERS_AI_MODEL`, `GITHUB_API_URL`, `DEFAULT_*`, `MAX_AGENT_STEPS`, `MAX_RUN_TOKENS`. The four image refs are empty in `wrangler.jsonc` and overridden by CI; an empty or unpinned ref makes machine enrollment fail closed.
+
+For Google Sheets, set the environment secret `STARLING_VAULT_KEY` once using 32 random bytes encoded as base64. The deploy workflow syncs it to the Worker. Keep it stable across releases. Replacing the key makes existing grants unreadable and users must revoke and reconnect them. Without a key the broker rejects connections, reads and writes.
 
 Local dev login stays disabled unless `ALLOW_LOCAL_DEV_LOGIN` is set (never in deployed environments).
 

@@ -14,7 +14,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Four independent jobs run in parallel; `verify` is the single required status check that gates them.
-# No deploy secrets are used; HEROUI_AUTH_TOKEN installs the licensed HeroUI Pro chat components.
 jobs:
   typecheck:
     runs-on: ubuntu-latest
@@ -26,8 +25,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npm run check
 
   test:
@@ -40,8 +37,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npm run arch:check
       - run: npm test
 
@@ -55,8 +50,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npm run build
 
   browser:
@@ -69,8 +62,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-        env:
-          HEROUI_AUTH_TOKEN: ${{ secrets.HEROUI_AUTH_TOKEN }}
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
       - uses: actions/upload-artifact@v4

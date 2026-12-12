@@ -15,7 +15,11 @@ import {
   parseMessageMentions,
   stripMessageMentions,
 } from "../domain/mentions.ts";
-import type { ResourceAssociation } from "../domain/resources.ts";
+import {
+  AttachResourceInput, RemoveResourceInput, SetResourceRoleInput, UpdateResourceInput,
+  type ResourceMutation,
+} from "../domain/resource-actions.ts";
+import { upsertResourceAssociation, type ResourceAssociation } from "../domain/resources.ts";
 import { redactSecrets } from "../domain/security.ts";
 import type { SqlStoragePort } from "../worker/storage.ts";
 import { defineMutation } from "./primitives.ts";
@@ -205,9 +209,10 @@ export function upsertResourceRowInSql(
   sql: SqlStoragePort,
   threadId: string,
   resource: ResourceAssociation,
+  preserveExisting = false,
 ): void {
   sql.exec(
-    `INSERT OR REPLACE INTO resources (
+    `INSERT OR ${preserveExisting ? "IGNORE" : "REPLACE"} INTO resources (
       row_id, id, thread_id, type, display_name, subtitle, state, resolution, role, source,
       url, available_actions_json, metadata_json, last_synced_at_ms, stale_after_ms, version, last_delivery_id
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -330,25 +335,27 @@ export const sendMessageMutation = defineMutation({
       model: existing.model,
       nowMs: ctx.nowMs,
     });
-    for (const res of parsed.mentionResources) upsertResourceRowInSql(sql, input.threadId, res);
+    for (const res of parsed.mentionResources) upsertResourceRowInSql(sql, input.threadId, res, true);
+    const active =
+      existing.agent_run_status === "running" ||
+      existing.agent_run_status === "queued" ||
+      existing.agent_run_status === "waiting_approval";
+    const runId = input.runId ?? `run_${ctx.mutationId}`;
     sql.exec(
       `INSERT OR REPLACE INTO messages (
-        id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms
-      ) VALUES (?, ?, ?, 'user', ?, NULL, 0, ?, ?, ?)`,
+        id, thread_id, seq, role, text, run_id, streaming, attachments_json, inline_resource_ids_json, created_at_ms, origin
+      ) VALUES (?, ?, ?, 'user', ?, ?, 0, ?, ?, ?, 'user')`,
       input.messageId,
       input.threadId,
       nextSeq(sql, "messages", input.threadId),
       parsed.safeText,
+      active || input.mode === "queue" ? null : runId,
       input.attachments ? JSON.stringify(input.attachments) : null,
       parsed.mentionResources.length > 0
         ? JSON.stringify(parsed.mentionResources.map((r) => r.id))
         : null,
       ctx.nowMs,
     );
-    const active =
-      existing.agent_run_status === "running" ||
-      existing.agent_run_status === "queued" ||
-      existing.agent_run_status === "waiting_approval";
     const nextTitle =
       existing.title === "New thread" && parsed.titleCandidate.length > 0
         ? parsed.titleCandidate
@@ -374,7 +381,6 @@ export const sendMessageMutation = defineMutation({
         input.threadId,
       );
     } else {
-      const runId = input.runId ?? `run_${ctx.mutationId}`;
       sql.exec(
         `INSERT OR REPLACE INTO runs (
           id, thread_id, seq, status, error_code, error_message, started_at_ms, updated_at_ms, completed_at_ms
@@ -630,43 +636,109 @@ export const reactivateThreadMutation = defineMutation({
   },
 });
 
+export class ResourceActionError extends Error {
+  readonly code: "THREAD_NOT_FOUND" | "RESOURCE_NOT_FOUND";
+  constructor(code: ResourceActionError["code"], message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** One transaction path for optimistic sync, authoritative replay and agent operations. */
+export function applyResourceMutationInSql(
+  sql: SqlStoragePort,
+  threadId: string,
+  action: ResourceMutation,
+  ctx: { userId: string; nowMs: number; sourceThreadId?: string },
+): ResourceAssociation | undefined {
+  const owns = (id: string) => sql.exec(
+    "SELECT 1 FROM threads WHERE id = ? AND user_id = ? AND deleted_at_ms IS NULL",
+    id, ctx.userId,
+  ).toArray().length > 0;
+  if (!owns(threadId) || (ctx.sourceThreadId !== undefined && ctx.sourceThreadId !== threadId && !owns(ctx.sourceThreadId))) {
+    throw new ResourceActionError("THREAD_NOT_FOUND", "Unknown thread");
+  }
+
+  const id = action.kind === "associate" ? action.resource.id : action.resourceId;
+  const row = sql.exec<Parameters<typeof mapResourceRow>[0]>(
+    "SELECT * FROM resources WHERE thread_id = ? AND id = ?", threadId, id,
+  ).toArray()[0];
+  const current = row && mapResourceRow(row);
+  if (/^(credential|sheets):/.test(id) && !(action.kind === "remove" && current?.state === "revoked")) {
+    throw new ResourceActionError("RESOURCE_NOT_FOUND", "Manage access from the connected sheet.");
+  }
+  let next: ResourceAssociation | undefined;
+  switch (action.kind) {
+    case "associate": {
+      // A repeated user reference must preserve observations and explicit edits.
+      if (current && action.resource.source === "user") return current;
+      const merged = upsertResourceAssociation(current ? [current] : [], action.resource);
+      if (!merged.changed) return current;
+      next = merged.resources[0]!;
+      break;
+    }
+    case "update":
+      if (!current) throw new ResourceActionError("RESOURCE_NOT_FOUND", "Unknown resource");
+      next = {
+        ...current,
+        displayName: action.displayName ?? current.displayName,
+        subtitle: action.subtitle ?? current.subtitle,
+        role: action.role ?? current.role,
+        source: ctx.sourceThreadId === undefined ? "user" : current.source,
+        version: Math.max(current.version + 1, ctx.nowMs),
+      };
+      break;
+    case "remove":
+      if (!current) return;
+      sql.exec("DELETE FROM resources WHERE id = ? AND thread_id = ?", id, threadId);
+      break;
+  }
+  if (next) upsertResourceRowInSql(sql, threadId, next);
+  sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", ctx.nowMs, threadId);
+  recomputeThreadLifecycleInSql(sql, threadId, ctx.nowMs);
+  return next;
+}
+
+/** Attach a reference without submitting a message or starting a run. */
+export const attachResourceMutation = defineMutation({
+  name: "attachResource",
+  source: "user",
+  tables: ["resources", "threads"],
+  inputSchema: AttachResourceInput,
+  optimistic(sql, input, ctx) {
+    const parsed = parseMessageMentions(redactSecrets(input.reference));
+    const resources = buildResourcesFromMentions({ parsed, nowMs: ctx.nowMs });
+    if (resources.length !== 1 || parsed.mentions[0]?.raw !== input.reference) throw new Error("Check the resource reference");
+    applyResourceMutationInSql(sql, input.threadId, { kind: "associate", resource: resources[0]! }, ctx);
+  },
+});
+
+export const updateResourceMutation = defineMutation({
+  name: "updateResource",
+  source: "user",
+  tables: ["resources", "threads"],
+  inputSchema: UpdateResourceInput,
+  optimistic(sql, { threadId, ...changes }, ctx) {
+    applyResourceMutationInSql(sql, threadId, { kind: "update", ...changes }, ctx);
+  },
+});
+
+/** Keep queued role-only mutations from earlier clients replayable. */
 export const setResourceRoleMutation = defineMutation({
   name: "setResourceRole",
   source: "user",
   tables: ["resources", "threads"],
-  inputSchema: z.object({
-    threadId: z.string().min(1).max(128),
-    resourceId: z.string().min(1).max(512),
-    role: z.enum(["blocking", "informational"]),
-  }),
-  optimistic(sql, input, ctx) {
-    sql.exec(
-      "UPDATE resources SET role = ?, source = 'user' WHERE id = ? AND thread_id = ?",
-      input.role,
-      input.resourceId,
-      input.threadId,
-    );
-    sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", ctx.nowMs, input.threadId);
-    recomputeThreadLifecycleInSql(sql, input.threadId, ctx.nowMs);
-  },
+  inputSchema: SetResourceRoleInput,
+  optimistic: updateResourceMutation.optimistic,
 });
 
 export const removeResourceMutation = defineMutation({
   name: "removeResource",
   source: "user",
   tables: ["resources", "threads"],
-  inputSchema: z.object({
-    threadId: z.string().min(1).max(128),
-    resourceId: z.string().min(1).max(512),
-  }),
+  inputSchema: RemoveResourceInput,
   optimistic(sql, input, ctx) {
-    sql.exec(
-      "DELETE FROM resources WHERE id = ? AND thread_id = ?",
-      input.resourceId,
-      input.threadId,
-    );
-    sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", ctx.nowMs, input.threadId);
-    recomputeThreadLifecycleInSql(sql, input.threadId, ctx.nowMs);
+    applyResourceMutationInSql(sql, input.threadId, { kind: "remove", resourceId: input.resourceId }, ctx);
   },
 });
 
@@ -735,6 +807,8 @@ export const MUTATION_REGISTRY = {
   unsnoozeThread: unsnoozeThreadMutation,
   settleThread: settleThreadMutation,
   reactivateThread: reactivateThreadMutation,
+  attachResource: attachResourceMutation,
+  updateResource: updateResourceMutation,
   setResourceRole: setResourceRoleMutation,
   removeResource: removeResourceMutation,
   updatePreferences: updatePreferencesMutation,

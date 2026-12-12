@@ -73,12 +73,17 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     await expect(page.locator('header[aria-label="Workspace"]')).toHaveCount(0);
     await expect(page.getByText("Starling", { exact: true })).toHaveCount(0);
 
-    // Thread header: Threads toggle left, Resources toggle right; header, timeline, composer only.
+    // Only mobile needs drawer controls.
     const threadsToggle = centerHeader.getByRole("button", { name: "Toggle threads sidebar" });
     const resourcesToggle = centerHeader.getByRole("button", { name: "Toggle resources pane" });
-    await expect(threadsToggle).toBeVisible();
-    await expect(resourcesToggle).toBeVisible();
-    expect((await threadsToggle.boundingBox())!.x).toBeLessThan((await resourcesToggle.boundingBox())!.x);
+    if (isMobile) {
+      await expect(threadsToggle).toBeVisible();
+      await expect(resourcesToggle).toBeVisible();
+    } else {
+      await expect(threadsToggle).toHaveCount(0);
+      await expect(resourcesToggle).toHaveCount(0);
+      await expect(page.getByRole("button",{name:/Close (threads|resources) pane/i})).toHaveCount(0);
+    }
     await expect(mainPane.locator("> *")).toHaveCount(3);
 
     // No legacy composer pickers, no embedded viewers, and no infrastructure vocabulary.
@@ -106,7 +111,7 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
         expect(box.y).toBeGreaterThan(threadsBox2.y + threadsBox2.height - 80);
       }
 
-      // The sidebar is a compact link list; resource tabs belong to the central workspace.
+      // The sidebar is a compact link list; tabs appear only after a resource opens.
       await expect(resourcesAside.getByRole("tab")).toHaveCount(0);
       await expect(resourcesAside.getByRole("heading", { name: /^Resources/ })).toBeVisible();
       await expect(resourcesAside.getByText(/^(Attention|Working|Snoozed|Settled)$/)).toHaveCount(0);
@@ -169,7 +174,7 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
       await threadsToggle.click();
       await expect(threadsAside).toBeVisible();
     }
-    await threadsAside.getByRole("button", { name: "New thread" }).click();
+    await threadsAside.getByRole("button", { name: "New thread", exact: true }).click();
     await expect(mainPane.locator("h1")).toHaveText("New thread");
     await send(page, "/exec echo hello-from-the-sandbox");
     await expect(mainPane.getByText(/hello-from-the-sandbox/).first()).toBeVisible({ timeout: 30_000 });
@@ -184,7 +189,7 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
     ).toBeVisible();
     // ...and says what it is on a second line.
     await expect(
-      resourcesAside.getByRole("list", { name: "Associated resources" }).getByText("Workspace · Development environment"),
+      resourcesAside.getByRole("list", { name: "Associated resources" }).getByText("Workspace · Sandbox"),
     ).toBeVisible();
     await expect(page.locator("iframe")).toHaveCount(0);
     if (isMobile) await resourcesAside.getByRole("button", { name: "Close resources pane" }).click();
@@ -206,7 +211,7 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
       await threadsToggle.click();
       await expect(threadsAside).toBeVisible();
     }
-    await threadsAside.getByRole("button", { name: "New thread" }).click();
+    await threadsAside.getByRole("button", { name: "New thread", exact: true }).click();
     const title = `/pr ${PR}`;
     await send(page, title);
     await expect(mainPane.locator("h1")).toHaveText(title);
@@ -231,11 +236,6 @@ test.describe("Starling Thread-First IDE (Canonical Desktop 1440×900 & Mobile 3
       await threadsToggle.click();
       await expect(threadsAside).toBeVisible();
     }
-    const nav = threadsAside.getByRole("navigation", { name: "Thread sections" });
-    const settledRegion = nav.getByRole("region", { name: "Settled" });
-    const settledToggle = settledRegion.getByRole("button", { name: /Settled/i }).first();
-    if ((await settledToggle.getAttribute("aria-expanded")) === "false") await settledToggle.click();
-    await expect(settledRegion.getByText(title).first()).toBeVisible();
-    await expect(nav.getByRole("region", { name: "Attention" }).getByText(title)).toHaveCount(0);
+    await expect(threadsAside.locator('[data-row-section="settled"]').getByText(title).first()).toBeVisible();
   });
 });

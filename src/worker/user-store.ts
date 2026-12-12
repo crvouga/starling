@@ -1,4 +1,6 @@
-import { WORKERS_AI_RUN_LIMITS, DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
+import type { SheetEvent } from "../domain/sheets.ts";
+import { getWorkspaceResources } from "../sync/queries.ts";
+import { WORKERS_AI_EVALUATED_CANDIDATES, WORKERS_AI_RUN_LIMITS, DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import {
   addModelUsage,
   addSandboxUsage,
@@ -63,6 +65,8 @@ import {
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
 import {
   MUTATION_REGISTRY,
+  applyResourceMutationInSql,
+  ResourceActionError,
   recomputeThreadLifecycleInSql,
   upsertResourceRowInSql,
   type SyncMutationName,
@@ -207,12 +211,25 @@ const SERVER_PRIVATE_DDL = `
     expires_at_ms INTEGER NOT NULL,
     used_at_ms INTEGER
   );
+  CREATE TABLE IF NOT EXISTS private_sheet_credentials (
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, scope TEXT NOT NULL, token TEXT
+  );
+  CREATE TABLE IF NOT EXISTS private_sheet_events (
+    seq INTEGER PRIMARY KEY, credential_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+    user_id TEXT NOT NULL, action TEXT NOT NULL, script_id TEXT, at_ms INTEGER NOT NULL, success INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS sheet_history ON private_sheet_events(credential_id, seq);
   CREATE TABLE IF NOT EXISTS private_automation_credentials (
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
     secret_hash TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL,
     revoked_at_ms INTEGER
+  );
+  CREATE TABLE IF NOT EXISTS private_model_presets (
+    name TEXT PRIMARY KEY COLLATE NOCASE,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS private_processed_ops (
     op_id TEXT PRIMARY KEY,
@@ -323,8 +340,10 @@ export class UserStore {
         if (!have.has(column)) this.#sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
       }
     };
+    addColumns("private_sheet_events", { actor: "TEXT NOT NULL DEFAULT 'user'" });
     addColumns("user_profile", { compute_preference: "TEXT NOT NULL DEFAULT 'automatic'" });
     addColumns("threads", {
+      deleted_at_ms: "INTEGER",
       agent_run_id: "TEXT",
       agent_run_status: "TEXT",
       agent_error_code: "TEXT",
@@ -620,6 +639,12 @@ export class UserStore {
     const nowMs = this.#clock.now();
 
     const { patch } = this.#commit({ ackedMutationId: params.mutationId, emitEmptyForAck: true }, () => {
+      if (params.name === "createThread") {
+        const { parentThreadId, threadId } = parsedInput as { parentThreadId?: string; threadId: string };
+        if (parentThreadId != null && (parentThreadId === threadId || !this.#threadExists(parentThreadId))) {
+          throw new Error("Unknown parent thread");
+        }
+      }
       def.optimistic?.(this.#sql, parsedInput as never, {
         mutationId: params.mutationId,
         userId: profile.userId,
@@ -1167,7 +1192,7 @@ export class UserStore {
         section: string;
         reason_code: string;
       }>(
-        "SELECT id, user_id, title, model, effort, parent_thread_id, sandbox_id, section, reason_code FROM threads WHERE id = ?",
+        "SELECT id, user_id, title, model, effort, parent_thread_id, sandbox_id, section, reason_code FROM threads WHERE id = ? AND deleted_at_ms IS NULL",
         threadId,
       )
       .toArray()[0];
@@ -1195,6 +1220,12 @@ export class UserStore {
       .filter((r): r is string => r !== null);
   }
 
+  getWorkspaceResources(threadId:string, resourceId?:string) { return getWorkspaceResources.run(this.#sql,{threadId,resourceId}); }
+
+  getThreadResources(threadId: string): readonly ResourceAssociation[] {
+    return this.#loadThreadResources(threadId);
+  }
+
   getThreadResource(threadId: string, resourceId: string): ResourceAssociation | null {
     return this.#loadThreadResources(threadId).find((r) => r.id === resourceId) ?? null;
   }
@@ -1203,7 +1234,7 @@ export class UserStore {
     const found = new Set<string>();
     for (const rid of resourceIds) {
       for (const r of this.#sql
-        .exec<{ thread_id: string }>("SELECT DISTINCT thread_id FROM resources WHERE id = ?", rid)
+        .exec<{ thread_id: string }>("SELECT DISTINCT thread_id FROM resources WHERE id = ? AND thread_id IN (SELECT id FROM threads WHERE deleted_at_ms IS NULL)", rid)
         .toArray()) {
         found.add(r.thread_id);
       }
@@ -1214,7 +1245,8 @@ export class UserStore {
   /** Server-initiated thread creation (automation credentials, GitHub issue automation). */
   /** Public existence check for idempotent creation paths. */
   hasThread(threadId: string): boolean {
-    return this.#threadExists(threadId);
+    // Trashed automation threads still own their idempotency keys.
+    return this.#sql.exec("SELECT 1 FROM threads WHERE id = ?", threadId).toArray().length > 0;
   }
 
   createAutomatedThread(params: {
@@ -1250,7 +1282,10 @@ export class UserStore {
     return { threadId: params.threadId, patch };
   }
 
-  applyWebhookEffect(threadId: string, effect: ParsedWebhookEffect): { changed: boolean; patch: SyncPatch | null } {
+  applyWebhookEffect(
+    effect: Pick<ParsedWebhookEffect, "resourceUpdates" | "wakeEventType"> & { threadId: string },
+  ): { changed: boolean; patch: SyncPatch | null } {
+    const { threadId } = effect;
     const nowMs = this.#clock.now();
     let changed = false;
     const { patch } = this.#commit({}, () => {
@@ -1313,6 +1348,30 @@ export class UserStore {
 
   #dispatchOp(op: ThreadToUserOp, nowMs: number): ThreadToUserResult {
     switch (op.kind) {
+      case "thread_manage":
+        return this.#manageThread(op, nowMs);
+      case "associate_resource":
+      case "remove_resource":
+      case "resource_update": {
+        const update = op.kind === "resource_update";
+        const threadId = update ? op.request.targetThreadId ?? op.threadId : op.threadId;
+        const sourceThreadId = update ? op.threadId : op.sourceThreadId ?? op.threadId;
+        try {
+          const resource = applyResourceMutationInSql(this.#sql, threadId,
+            update ? { kind: "update", ...op.request }
+              : op.kind === "associate_resource" ? { kind: "associate", resource: op.resource }
+              : { kind: "remove", resourceId: op.resourceId },
+            { userId: this.getProfile().userId, sourceThreadId, nowMs },
+          );
+          this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
+          return update && resource ? { status: "ok", value: { ...resource } } : { status: "ok" };
+        } catch (error) {
+          if (error instanceof ResourceActionError) return deny(error.code, error.message);
+          throw error;
+        }
+      }
+      case "model_manage":
+        return this.#manageModel(op, nowMs);
       case "reserve_run":
         return this.#reserveRun(op, nowMs);
       case "settle_run":
@@ -1363,24 +1422,6 @@ export class UserStore {
       case "set_title": {
         if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
         this.#sql.exec("UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?", op.title, nowMs, op.threadId);
-        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
-        return { status: "ok" };
-      }
-      case "associate_resource": {
-        if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
-        const merged = upsertResourceAssociation(this.#loadThreadResources(op.threadId), op.resource);
-        if (merged.changed) {
-          const stored = merged.resources.find((r) => r.id === op.resource.id)!;
-          upsertResourceRowInSql(this.#sql, op.threadId, stored);
-          this.#sql.exec("UPDATE threads SET updated_at_ms = ? WHERE id = ?", nowMs, op.threadId);
-          recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
-        }
-        this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
-        return { status: "ok" };
-      }
-      case "remove_resource": {
-        this.#sql.exec("DELETE FROM resources WHERE id = ? AND thread_id = ?", op.resourceId, op.threadId);
-        if (this.#threadExists(op.threadId)) recomputeThreadLifecycleInSql(this.#sql, op.threadId, nowMs);
         this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
@@ -1438,15 +1479,111 @@ export class UserStore {
   }
 
   #threadExists(threadId: string): boolean {
-    return this.#sql.exec("SELECT 1 AS x FROM threads WHERE id = ?", threadId).toArray().length > 0;
+    return this.#sql.exec("SELECT 1 AS x FROM threads WHERE id = ? AND deleted_at_ms IS NULL", threadId).toArray().length > 0;
+  }
+
+  #manageThread(op: Extract<ThreadToUserOp, { kind: "thread_manage" }>, nowMs: number): ThreadToUserResult {
+    const source = this.getThreadMeta(op.threadId);
+    const missing = deny("THREAD_NOT_FOUND", "Unknown thread");
+    if (!source) return missing;
+    const { action, targetThreadId: id, parentThreadId, title, offset } = op.request;
+    if (action === "list" || action === "trash") {
+      const rows = this.#sql.exec(
+        `SELECT id, title, parent_thread_id AS parentThreadId, status_label AS status, model
+         FROM threads WHERE user_id = ? AND deleted_at_ms IS ${action === "list" ? "" : "NOT"} NULL
+         ORDER BY updated_at_ms DESC, id LIMIT 50 OFFSET ?`, source.userId, offset ?? 0,
+      ).toArray();
+      return { status: "ok", value: { threads: rows } };
+    }
+    if (action === "create") {
+      const threadId = this.#ids.next("thr");
+      MUTATION_REGISTRY.createThread.optimistic?.(this.#sql, { threadId, title: title! },
+        { mutationId: op.opId, userId: source.userId, nowMs, defaultModel: this.#defaultModel });
+      return { status: "ok", value: { threadId, title } };
+    }
+    if (!id) return missing;
+    if (action === "restore") {
+      if (!this.#sql.exec("SELECT 1 FROM threads WHERE id = ? AND user_id = ? AND deleted_at_ms IS NOT NULL", id, source.userId).toArray().length) return missing;
+      this.#sql.exec("UPDATE threads SET deleted_at_ms = NULL, updated_at_ms = ? WHERE id = ?", nowMs, id);
+    } else {
+      if (this.getThreadMeta(id)?.userId !== source.userId) return missing;
+      if (action === "rename") {
+        this.#sql.exec("UPDATE threads SET title = ?, updated_at_ms = ? WHERE id = ?", title!, nowMs, id);
+      } else if (action === "move") {
+        const seen = new Set([id]);
+        let cursor = parentThreadId;
+        while (cursor) {
+          if (seen.has(cursor)) return deny("CYCLE", "A thread cannot be its own ancestor");
+          seen.add(cursor);
+          const parent = this.getThreadMeta(cursor);
+          if (parent?.userId !== source.userId) return missing;
+          cursor = parent.parentThreadId;
+        }
+        this.#sql.exec("UPDATE threads SET parent_thread_id = ?, updated_at_ms = ? WHERE id = ?", parentThreadId ?? null, nowMs, id);
+      } else if (action === "delete") {
+        if (this.#sql.exec("SELECT 1 FROM private_sheet_credentials WHERE thread_id = ? AND token IS NOT NULL LIMIT 1",id).toArray().length)
+          return deny("THREAD_BUSY","Revoke connected sheet access before deleting this thread.");
+        if (id === op.threadId || this.#sql.exec(
+          `SELECT 1 FROM threads WHERE id = ? AND (has_active_agent OR has_pending_approval OR queued_count OR
+            EXISTS (SELECT 1 FROM threads WHERE parent_thread_id = ?) OR
+            EXISTS (SELECT 1 FROM private_reservations WHERE thread_id = ?) OR
+            EXISTS (SELECT 1 FROM private_outbox WHERE thread_id = ?))`, id, id, id, id,
+        ).toArray().length) return deny("THREAD_BUSY", "Delete only idle threads without children. Move children first, including any in trash.");
+        this.#sql.exec("UPDATE threads SET deleted_at_ms = ?, updated_at_ms = ? WHERE id = ?", nowMs, nowMs, id);
+      }
+    }
+    return { status: "ok", value: { action, threadId: id } };
+  }
+
+  #manageModel(op: Extract<ThreadToUserOp, { kind: "model_manage" }>, nowMs: number): ThreadToUserResult {
+    const { action, name, model, effort, targetThreadId } = op.request;
+    const source = this.getThreadMeta(op.threadId);
+    const target = targetThreadId ? this.getThreadMeta(targetThreadId) : source;
+    if (!source || !target || source.userId !== target.userId) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    type Preset = { name: string; model: string; effort: typeof target.effort };
+    if (action === "list") {
+      const presets = this.#sql.exec<Preset>("SELECT name, model, effort FROM private_model_presets ORDER BY name").toArray();
+      return { status: "ok", value: {
+        models: WORKERS_AI_EVALUATED_CANDIDATES,
+        presets,
+        selected: { threadId: target.id, model: target.model, effort: target.effort },
+      } };
+    }
+    const preset = name ? this.#sql.exec<Preset>(
+      "SELECT name, model, effort FROM private_model_presets WHERE name = ?", name,
+    ).toArray()[0] : undefined;
+    if (name && !preset && action !== "create") return deny("PRESET_NOT_FOUND", "Unknown model preset");
+    if (action === "delete") {
+      this.#sql.exec("DELETE FROM private_model_presets WHERE name = ?", name!);
+      return { status: "ok", value: { deleted: name } };
+    }
+    const chosen = model ?? preset!.model;
+    if (!WORKERS_AI_EVALUATED_CANDIDATES.some(({ id }) => id === chosen)) {
+      return deny("UNSUPPORTED_MODEL", "This model is no longer supported. Update the preset first.");
+    }
+    if (action === "select") {
+      const level = effort ?? preset?.effort ?? target.effort;
+      this.#sql.exec("UPDATE threads SET model = ?, effort = ?, updated_at_ms = ? WHERE id = ?", chosen, level, nowMs, target.id);
+      return { status: "ok", value: { selected: { threadId: target.id, model: chosen, effort: level } } };
+    }
+    if (action === "create" && preset) return deny("PRESET_EXISTS", "A preset with this name already exists");
+    const level = effort ?? preset?.effort ?? "medium";
+    this.#sql.exec(
+      `INSERT INTO private_model_presets (name, model, effort) VALUES (?, ?, ?)
+       ON CONFLICT(name) DO UPDATE SET model = excluded.model, effort = excluded.effort`,
+      name!, chosen, level,
+    );
+    return { status: "ok", value: { preset: { name: preset?.name ?? name, model: chosen, effort: level } } };
   }
 
   #reserveRun(op: Extract<ThreadToUserOp, { kind: "reserve_run" }>, nowMs: number): ThreadToUserResult {
-    if (!this.#threadExists(op.threadId)) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    const thread = this.getThreadMeta(op.threadId);
+    if (!thread) return deny("THREAD_NOT_FOUND", "Unknown thread");
+    const model = op.model ?? thread.model;
     const profile = this.getProfile();
     const budgetCap = this.#effectiveMonthlyBudgetUsd(profile);
     const maxTokens = Math.min(op.maxTokens, WORKERS_AI_RUN_LIMITS.maxTotalTokensPerRun * 4);
-    const amount = estimateRunReservationUsd(maxTokens, op.model);
+    const amount = estimateRunReservationUsd(maxTokens, model);
     const committed = this.#committedUsd();
     if (committed + amount > budgetCap) {
       return deny(
@@ -1462,7 +1599,9 @@ export class UserStore {
       nowMs,
     );
     this.recordUsage({ workerRequests: 1, doRequests: 2, doSqliteRowsWritten: 2, doSqliteRowsRead: 4 });
-    return { status: "ok", value: { reservedUsd: amount } };
+    // Persist explicit @model directives before inference. Settlement may arrive after a newer selection.
+    if (model !== thread.model) this.#sql.exec("UPDATE threads SET model = ? WHERE id = ?", model, op.threadId);
+    return { status: "ok", value: { reservedUsd: amount, model, effort: thread.effort } };
   }
 
   #settleRun(op: Extract<ThreadToUserOp, { kind: "settle_run" }>, nowMs: number): ThreadToUserResult {
@@ -1501,8 +1640,7 @@ export class UserStore {
     if (meta) {
       this.#sql.exec(
         `UPDATE threads
-            SET model = ?,
-                agent_runs = agent_runs + ?,
+            SET agent_runs = agent_runs + ?,
                 agent_steps = agent_steps + ?,
                 input_tokens = input_tokens + ?,
                 cached_input_tokens = cached_input_tokens + ?,
@@ -1510,7 +1648,6 @@ export class UserStore {
                 estimated_ai_usd = estimated_ai_usd + ?,
                 updated_at_ms = ?
           WHERE id = ?`,
-        model,
         runsDelta,
         stepsDelta,
         op.inputTokens,
@@ -1539,6 +1676,7 @@ export class UserStore {
     if (op.runStatus === "failed") {
       if (op.providerFailureKind) {
         const f: ProviderFailureState = {
+          runId: op.runId ?? undefined,
           code: op.errorCode ?? "WORKERS_AI_ERROR",
           message: redactSecrets(op.errorMessage ?? "Inference failed"),
           kind: op.providerFailureKind,
@@ -1548,6 +1686,7 @@ export class UserStore {
         providerFailure = JSON.stringify(f);
       } else {
         executionFailure = JSON.stringify({
+          runId: op.runId ?? undefined,
           code: op.errorCode ?? "RUN_FAILED",
           message: redactSecrets(op.errorMessage ?? "Agent run failed"),
           recovered: false,
@@ -2242,6 +2381,65 @@ export class UserStore {
   }
 
   // ===========================================================================
+  // Sheet records are private and never enter the sync revision log.
+  sheetOwner(threadId: string): string {
+    const { userId } = this.getProfile();
+    if (!this.#sql.exec("SELECT 1 FROM threads WHERE id = ? AND user_id = ? AND deleted_at_ms IS NULL", threadId, userId).toArray().length) {
+      throw new Error("Sheet unavailable");
+    }
+    return userId;
+  }
+
+  saveSheet(threadId: string, id: string, scope: string, token: string,
+    metadata: {spreadsheetId:string;range:string;simulated:boolean}): void {
+    this.sheetOwner(threadId);
+    this.#commit({}, () => {
+      this.#sql.exec("INSERT INTO private_sheet_credentials (id, thread_id, scope, token) VALUES (?, ?, ?, ?)", id, threadId, scope, token);
+      const now = this.#clock.now();
+      for (const credential of [false,true]) {
+        upsertResourceRowInSql(this.#sql,threadId,{
+          id: (credential ? "credential:" : "sheets:")+id, type: credential ? "custom" : "service",
+          displayName: (credential ? "Sheet access · " : "Google Sheet · ")+metadata.spreadsheetId,
+          subtitle:(metadata.simulated ? "Simulated · " : "")+metadata.range,
+          role:"informational",state:"connected",resolution:"resolved",source:"system",
+          metadata:{credentialId:id,spreadsheetId:metadata.spreadsheetId,range:metadata.range,simulated:metadata.simulated},
+          version:now,lastSyncedAtMs:now,staleAfterMs:null,availableActions:[],
+        });
+      }
+    });
+  }
+
+  sheetCredential(threadId: string, id: string) {
+    this.sheetOwner(threadId);
+    return this.#sql.exec<{ scope: string; token: string | null }>(
+      "SELECT scope, token FROM private_sheet_credentials WHERE id = ? AND thread_id = ?", id, threadId,
+    ).one();
+  }
+
+  revokeSheet(threadId: string, id: string): void {
+    this.sheetOwner(threadId);
+    this.#commit({}, () => {
+      this.#sql.exec("UPDATE private_sheet_credentials SET token = NULL WHERE id = ? AND thread_id = ?", id, threadId);
+      this.#sql.exec("UPDATE resources SET state = 'revoked', version = version + 1, last_synced_at_ms = ? WHERE thread_id = ? AND id IN (?, ?)",
+        this.#clock.now(),threadId,"credential:"+id,"sheets:"+id);
+    });
+  }
+
+  auditSheet(threadId: string, id: string, event: Omit<SheetEvent, "atMs">): void {
+    this.#sql.exec(
+      "INSERT INTO private_sheet_events (credential_id, thread_id, user_id, action, script_id, at_ms, success, actor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      id, threadId, event.userId, event.action, event.scriptId, this.#clock.now(), Number(event.success), event.actor ?? "user",
+    );
+  }
+
+  sheetHistory(threadId: string, id: string): SheetEvent[] {
+    const userId = this.sheetOwner(threadId);
+    return this.#sql.exec<Omit<SheetEvent, "success"> & { success: number }>(
+      `SELECT action, actor, script_id AS scriptId, at_ms AS atMs, user_id AS userId, success FROM private_sheet_events
+       WHERE credential_id = ? AND thread_id = ? AND user_id = ? ORDER BY seq DESC LIMIT 100`, id, threadId, userId,
+    ).toArray().map((row) => ({ ...row, success: !!row.success }));
+  }
+
   // Automation credentials (external systems trigger threads through the API)
   // ===========================================================================
 

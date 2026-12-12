@@ -161,7 +161,7 @@ export class LocalDirRawPort implements RawExecutionPort {
   }
 
   #simulateMockingbird(argv: readonly string[]): ExecResult | null {
-    if (argv[0] !== "node" || argv[1] !== SUPERVISOR_PATH || argv[2] !== "mockingbird") return null;
+    if (argv[0] !== "node" || (argv[1] !== SUPERVISOR_PATH && argv[1] !== "/usr/local/bin/sandbox-supervisor.mjs") || argv[2] !== "mockingbird") return null;
     const flag = (name: string) => argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
     const ok = (body: unknown): ExecResult => ({
       exitCode: 0,
@@ -174,14 +174,17 @@ export class LocalDirRawPort implements RawExecutionPort {
         return ok({ running: this.mockingbird.running, ready: this.mockingbird.running });
       case "wait-idle":
         return ok({ idle: true });
+      case "stop":
+        this.mockingbird.running = false;
+        return ok({ stopped: true });
       case "start":
         this.mockingbird.running = true;
         return ok({ status: "ready" });
       case "export":
-        writeFileSync(flag("out")!, this.mockingbird.archive ?? "{}");
+        writeFileSync(this.#map(flag("out")!), this.mockingbird.archive ?? "{}");
         return ok({});
       case "import":
-        this.mockingbird.archive = readFileSync(flag("in")!, "utf8");
+        this.mockingbird.archive = readFileSync(this.#map(flag("in")!), "utf8");
         return ok({ imported: true });
       default:
         return { exitCode: 1, stdout: "", stderr: '{"ok":false,"error":"unknown"}', truncated: false };

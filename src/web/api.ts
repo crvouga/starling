@@ -112,6 +112,10 @@ async function uploadFile(file: File): Promise<UploadRecord> {
 }
 
 export const api = {
+  sheetAction: (input: import("../domain/sheets.ts").SheetClientRequest) =>
+    requestJson<import("../domain/sheets.ts").SheetResult>("/api/sheets", {
+      method:"POST", body:JSON.stringify(input), redirect:"error", cache:"no-store",
+    }),
   uploadFile,
   getMe: () => requestJson<MeResponse>("/api/me"),
   loginLocal: (login = "developer", name = "Local Developer") =>

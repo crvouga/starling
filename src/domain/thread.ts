@@ -26,6 +26,9 @@ export interface ThreadMessage {
   readonly text: string;
   readonly createdAtMs: number;
   readonly runId?: string;
+  /** Set by the receiving thread. Older rows only carry the model-facing role. */
+  readonly origin?: "user" | "automation" | "webhook" | "parent_thread" | "child_thread";
+  readonly fromThreadId?: string;
   readonly streaming?: boolean;
   readonly attachments?: readonly MessageAttachment[];
   readonly inlineResourceIds?: readonly string[];

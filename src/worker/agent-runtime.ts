@@ -1,5 +1,6 @@
 import { parseIssueNumber } from "../domain/mentions.ts";
-import { canonicalizeAgentResource, canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
+import { agentResourceAssociation } from "../domain/resource-actions.ts";
+import { canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
 import type { ThreadToUserOp, ThreadToUserResult } from "../domain/ops.ts";
 import { AgentToolRegistry } from "../integrations/agent/tools.ts";
 import { buildSignedWebhookCallbackUrl } from "../integrations/clerk/auth.ts";
@@ -10,13 +11,35 @@ import {
   releaseToResource,
   type GitHubClient,
 } from "../integrations/github/client.ts";
-import { uploadObjectKey } from "../domain/uploads.ts";
+import { MAX_UPLOAD_BYTES, uploadObjectKey } from "../domain/uploads.ts";
+import { storeUpload, UploadTooLargeError } from "./uploads.ts";
 import { cloneIntoSandbox, pushFromSandbox } from "./git-broker.ts";
 import type { ObjectStorePort } from "./storage.ts";
 import type { SandboxSession } from "./sandbox-session.ts";
 
 const MAX_READ_BYTES = 256 * 1024;
 const SUPERVISOR = "/usr/local/bin/sandbox-supervisor.mjs";
+
+const FILE_TYPES: Record<string, string> = {
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  csv: "text/csv",
+  tsv: "text/tab-separated-values",
+  pdf: "application/pdf",
+  txt: "text/plain",
+  md: "text/markdown",
+  json: "application/json",
+  html: "text/html",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  zip: "application/zip",
+};
 
 export interface ThreadStatusView {
   readonly threadId: string;
@@ -32,7 +55,11 @@ export interface AgentRuntimeDeps {
   /** The bucket holding the user's uploads (`tenants/<user>/uploads/<id>`). */
   readonly objects: ObjectStorePort;
   readonly callUser: (op: ThreadToUserOp) => Promise<ThreadToUserResult>;
-  readonly threadStatus: (threadId: string) => Promise<ThreadStatusView>;
+  readonly onPublished?: (id:string)=>void;
+  readonly inspectSheet?: (credentialId:string)=>Promise<unknown>;
+  readonly queryResources?: (query:import("../domain/resource-query.ts").ResourceQuery, threadId?:string) => Promise<unknown>;
+  readonly resources: (targetThreadId?: string) => Promise<readonly ResourceAssociation[]>;
+  readonly threadStatus: (threadId: string, includeMessages?: boolean, offset?: number) => Promise<ThreadStatusView>;
   readonly github: () => Promise<GitHubClient>;
   readonly newId: (prefix: string) => string;
   readonly now: () => number;
@@ -46,20 +73,26 @@ export interface AgentRuntimeDeps {
  * backend serves it); everything touching user-owned metadata is a typed operation to the User DO.
  */
 export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry {
-  const associate = async (resource: ResourceAssociation): Promise<void> => {
-    await d.callUser({
+  const associate = async (resource: ResourceAssociation, newUploadId?: string, threadId = d.threadId): Promise<void> => {
+    const result = await d.callUser({
       kind: "associate_resource",
       opId: `assoc:${d.newId("res")}`,
-      threadId: d.threadId,
+      threadId,
+      sourceThreadId: d.threadId,
       resource,
     });
+    if (result.status === "denied") {
+      // Only a definitive denial is safe to roll back. The durable outbox retries transient failures.
+      if (newUploadId) await d.objects.delete(uploadObjectKey(d.userId, newUploadId));
+      throw new Error(result.message);
+    }
   };
 
   const sandboxResource = (sandboxId: string): ResourceAssociation => ({
     id: canonicalResourceId({ type: "sandbox", sandboxId }),
     type: "sandbox",
     displayName: "Workspace",
-    subtitle: "Development environment",
+    subtitle: "Sandbox",
     state: "ready",
     resolution: "resolved",
     role: "informational",
@@ -71,9 +104,18 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     version: d.now(),
   });
 
-  const associatePreview = async (name: string, port: number | null | undefined, running: boolean): Promise<void> => {
+  const associateProcessAndPreview = async (name: string, port: number | null | undefined, running: boolean): Promise<void> => {
     const sandboxId = d.session.sandboxId;
-    if (!sandboxId || port == null) return;
+    if (!sandboxId) return;
+    await associate({
+      id: "process:" + name, type: "process", displayName: name,
+      subtitle: port == null ? "Workspace process" : "Port " + port,
+      state: running ? "running" : "stopped", resolution: "resolved",
+      role: "informational", source: "agent_tool", availableActions: [],
+      metadata: { sandboxId, port: port ?? undefined },
+      lastSyncedAtMs: d.now(), staleAfterMs: null, version: d.now(),
+    });
+    if (port == null) return;
     await associate({
       id: canonicalResourceId({ type: "preview", sandboxId, port }),
       type: "preview",
@@ -123,13 +165,13 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     process_start: (input) =>
       withSandbox(async (p) => {
         const result = await p.startProcess({ name: input.name, command: input.command, cwd: input.cwd, port: input.port });
-        await associatePreview(input.name, input.port, result.running);
+        await associateProcessAndPreview(input.name, input.port, result.running);
         return result;
       }),
     process_stop: (input) => withSandbox(async (p) => {
       const process = (await p.listProcesses()).find((entry) => entry.name === input.name);
       await p.stopProcess(input.name);
-      await associatePreview(input.name, process?.port, false);
+      await associateProcessAndPreview(input.name, process?.port, false);
       return { stopped: input.name };
     }),
     process_logs: (input) =>
@@ -163,14 +205,82 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       });
       return { path, name, size: bytes.byteLength, contentType: object.customMetadata?.contentType ?? "application/octet-stream" };
     },
+    publish_file: async ({ path, name, contentType, evidence }) => {
+      if (!path.startsWith("/workspace/") || path.split("/").includes("..") || path.endsWith("/") || path.includes("\0")) {
+        throw new Error("Choose a file inside /workspace");
+      }
+      const bytes = await withSandbox((p) => p.readFile(path), { mutates: false });
+      if (!bytes.byteLength) throw new Error("Cannot publish an empty file");
+      if (bytes.byteLength > MAX_UPLOAD_BYTES) throw new UploadTooLargeError();
+      const filename = name ?? path.slice(path.lastIndexOf("/") + 1);
+      const extension = /\.([a-z0-9]+)$/i.exec(filename)?.[1]?.toLowerCase();
+      const record = await storeUpload(d.objects, d.userId, {
+        name: filename,
+        contentType: contentType ?? (extension && Object.hasOwn(FILE_TYPES, extension) ? FILE_TYPES[extension] : undefined),
+        // Preserve the exact view, even if the port returned a slice of a larger buffer.
+        body: bytes.buffer instanceof ArrayBuffer && bytes.byteLength === bytes.buffer.byteLength
+          ? bytes.buffer
+          : new Uint8Array(bytes).buffer,
+      });
+      const artifactKey = `upload:${record.id}`;
+      const resourceId = canonicalResourceId({ type: "artifact", artifactId: artifactKey });
+      const now = d.now();
+      await associate({
+        id: resourceId,
+        type: "artifact",
+        displayName: record.name,
+        subtitle: evidence ?? "Generated file",
+        state: "ready",
+        resolution: "resolved",
+        role: "informational",
+        source: "agent_tool",
+        availableActions: [{ kind: "open_external", label: "Download file" }],
+        metadata: { artifactKey, mimeType: record.contentType, sizeBytes: record.size },
+        lastSyncedAtMs: now,
+        staleAfterMs: null,
+        version: now,
+      }, record.id);
+      d.onPublished?.(resourceId);
+      return {
+        resourceId,
+        uploadId: record.id,
+        name: record.name,
+        size: record.size,
+        contentType: record.contentType,
+        downloadUrl: new URL(`/api/uploads/${record.id}`, d.appOrigin).href,
+        ...(/^image\/(png|jpeg|gif|webp)$/.test(record.contentType) && {
+          inlineMarkdown: `![${(evidence ?? record.name).replace(/[\\[\]\r\n]/g, " ")}](/api/uploads/${record.id})`,
+        }),
+      };
+    },
     sandbox_provision: async () => {
       const sandboxId = await withSandbox(async () => d.session.sandboxId);
       return { sandboxId };
     },
 
+    thread_manage: async (request) => {
+      const result = await d.callUser({ kind: "thread_manage", opId: d.newId("manage"), threadId: d.threadId, request });
+      if (result.status !== "ok") throw new Error(result.status === "denied" ? result.message : "Unexpected thread response");
+      return result.value;
+    },
+    resource_update: async (request) => {
+      const result = await d.callUser({ kind: "resource_update", opId: d.newId("update"), threadId: d.threadId, request });
+      if (result.status !== "ok") throw new Error(result.status === "denied" ? result.message : "Unexpected resource response");
+      return result.value;
+    },
+    model_manage: async (request) => {
+      const result = await d.callUser({
+        kind: "model_manage",
+        opId: d.newId("model"),
+        threadId: d.threadId,
+        request,
+      });
+      if (result.status !== "ok") throw new Error(result.status === "denied" ? result.message : "Unexpected model response");
+      return result.value;
+    },
     thread_create_child: async (input) => {
       const childThreadId = d.newId("thr");
-      await d.callUser({
+      const result = await d.callUser({
         kind: "create_child_thread",
         opId: `child:${childThreadId}`,
         parentThreadId: d.threadId,
@@ -178,6 +288,7 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
         title: input.title,
         prompt: input.instruction,
       });
+      if (result.status === "denied") throw new Error(result.message);
       return { threadId: childThreadId };
     },
     thread_send: async (input) => {
@@ -191,38 +302,40 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       if (res.status === "denied") throw new Error(res.message);
       return { delivered: true };
     },
-    thread_status: (input) => d.threadStatus(input.targetThreadId),
+    thread_status: (input) => d.threadStatus(input.targetThreadId, input.includeMessages, input.offset),
 
+    resource_inspect: async ({ resourceId, targetThreadId, query }) => {
+      if (query) {
+        if (!d.queryResources || resourceId) throw new Error("Supply query separately from resourceId");
+        return {resources:await d.queryResources(query,targetThreadId)};
+      }
+      const resources = await d.resources(targetThreadId);
+      if (resourceId) {
+        const resource = resources.find((r) => r.id === resourceId);
+        if (!resource) throw new Error("Resource not found in this thread");
+        const credentialId = resource.metadata.credentialId;
+        if (credentialId && resource.id === "sheets:"+credentialId && d.inspectSheet) {
+          if (targetThreadId && targetThreadId !== d.threadId) throw new Error("Inspect this sheet in its connected thread.");
+          return {...resource,sheet:await d.inspectSheet(credentialId)};
+        }
+        return resource;
+      }
+      return { resources: resources.map(({ id, type, displayName, state, subtitle }) => ({ id, type, displayName, state, subtitle })) };
+    },
     resource_associate: async (input) => {
-      const nowMs = d.now();
-      // The same GitHub entity must be one row however the agent spells it (and the user's @repo: row).
-      const canonical = canonicalizeAgentResource(input);
-      const res: ResourceAssociation = {
-        id: canonical.id,
-        type: input.type,
-        displayName: input.displayName,
-        subtitle: input.subtitle ?? input.type,
-        state: input.state,
-        resolution: "resolved",
-        role: input.role,
-        source: "agent_tool",
-        url: input.url,
-        availableActions: [{ kind: "open_external", label: "Open in new tab" }],
-        metadata: canonical.metadata,
-        lastSyncedAtMs: nowMs,
-        staleAfterMs: null,
-        version: nowMs,
-      };
-      await associate(res);
+      const res = agentResourceAssociation(input, d.now());
+      await associate(res, undefined, input.targetThreadId);
       return { associated: res.id };
     },
     resource_remove: async (input) => {
-      await d.callUser({
+      const result = await d.callUser({
         kind: "remove_resource",
+        sourceThreadId: d.threadId,
         opId: `rm:${d.newId("rm")}`,
-        threadId: d.threadId,
+        threadId: input.targetThreadId ?? d.threadId,
         resourceId: input.resourceId,
       });
+      if (result.status === "denied") throw new Error(result.message);
       return { removed: input.resourceId };
     },
 
@@ -395,12 +508,32 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       return { deployments, releases };
     },
 
-    mockingbird_fleet_control: (input) => {
-      const supported = new Set(["start", "stop", "export_archive", "import_archive"]);
-      if (!supported.has(input.operation)) throw new Error(`Unsupported emulator operation '${input.operation}'`);
-      const action = input.operation === "export_archive" ? "export" : input.operation === "import_archive" ? "import" : input.operation;
-      return withSandbox((p) => p.exec(["node", SUPERVISOR, "mockingbird", action], { cwd: "/workspace", timeoutMs: 120_000 }));
-    },
+    mockingbird_fleet_control: ({ operation }) => withSandbox(async (port) => {
+      const snapshot = "/workspace/emulator-snapshot.json";
+      const args = operation === "export_archive" ? ["export", "--out=" + snapshot]
+        : operation === "import_archive" ? ["import", "--in=" + snapshot] : [operation];
+      const result = await port.exec(["node", SUPERVISOR, "mockingbird", ...args], { cwd: "/workspace", timeoutMs: 120_000 });
+      if (result.exitCode !== 0 || result.truncated || (operation !== "start" && operation !== "stop")) return result;
+
+      // The supervisor reports public service names. Never store the admin endpoint or credentials.
+      const existing = (await d.resources()).filter((r) => r.type === "service" && !r.url);
+      const started = operation === "start" ? JSON.parse(result.stdout).services : [];
+      const services = new Set(existing.map((r) => r.displayName));
+      if (Array.isArray(started)) {
+        for (const name of started) if (typeof name === "string" && /^[\w.-]+$/.test(name)) services.add(name);
+      }
+      for (const name of services) {
+        const running = Array.isArray(started) && started.includes(name);
+        const now = d.now();
+        await associate({
+          type: "service", id: "service:" + name, displayName: name, subtitle: "Emulated service",
+          state: running ? "running" : "stopped", resolution: "resolved", role: "informational",
+          source: "agent_tool", availableActions: [], metadata: { services: [name] },
+          lastSyncedAtMs: now, version: now, staleAfterMs: null,
+        });
+      }
+      return result;
+    }),
     mockingbird_discover: () =>
       withSandbox((p) => p.exec(["node", SUPERVISOR, "mockingbird", "status"], { cwd: "/workspace", timeoutMs: 30_000 }), {
         mutates: false,

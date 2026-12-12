@@ -1,3 +1,4 @@
+import type { WorkspaceTarget, WorkspaceView } from "../compute/workspace-view.ts";
 import type { WorkspaceTextFile } from "../compute/workspace-file.ts";
 import type { ResourceAssociation } from "../domain/resources.ts";
 import type { UploadRecord } from "../domain/uploads.ts";
@@ -78,6 +79,7 @@ export interface PreviewTarget {
  * reads/writes go to that thread's own Durable Object.
  */
 export interface StarlingControlPlane {
+  sheetAction(userId:string, input:import("../domain/sheets.ts").SheetRequest):Promise<import("../domain/sheets.ts").SheetResult>;
   readonly appOrigin: string;
   /** Extra trusted browser origins (CSRF + Clerk authorized parties), e.g. workers.dev. */
   readonly additionalOrigins?: readonly string[];
@@ -156,6 +158,7 @@ export interface StarlingControlPlane {
 
   // ---- Resources, GitHub ----
   /** Read an attached file from an existing assignment; null when the workspace is asleep. */
+  inspectThreadWorkspace(userId: string, threadId: string, target: WorkspaceTarget): Promise<WorkspaceView | null>;
   readThreadFile(userId: string, threadId: string, path: string): Promise<WorkspaceTextFile | null>;
   getThreadResource(userId: string, threadId: string, resourceId: string): Promise<ResourceAssociation | null>;
 

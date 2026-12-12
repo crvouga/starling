@@ -29,6 +29,7 @@ export class User extends DurableObject<StarlingWorkerEnv> {
     });
     this.#rt = new UserRuntime({
       store,
+      sheets: { vaultKey: env.STARLING_VAULT_KEY },
       threads: (userId, threadId) => env.THREADS.getByName(threadObjectName(userId, threadId)),
       broadcast: (m) => this.#broadcast(m),
       setAlarm: async (atMs) => {
@@ -63,6 +64,8 @@ export class User extends DurableObject<StarlingWorkerEnv> {
     });
   }
 
+  inspectSheet(threadId:string,credentialId:string) { return this.#rt.inspectSheet(threadId,credentialId); }
+  sheetAction(request: Parameters<UserRuntime["sheetAction"]>[0]) { return this.#rt.sheetAction(request); }
   ensureProfile(...a: Parameters<UserRuntime["ensureProfile"]>) { return this.#rt.ensureProfile(...a); }
   getProfile(...a: Parameters<UserRuntime["getProfile"]>) { return this.#rt.getProfile(...a); }
   getUsageReport() { return this.#rt.getUsageReport(); }
@@ -70,6 +73,12 @@ export class User extends DurableObject<StarlingWorkerEnv> {
   pullSyncSince(sinceRev: number) { return this.#rt.pullSyncSince(sinceRev); }
   getThreadMeta(threadId: string) { return this.#rt.getThreadMeta(threadId); }
   listThreadGitHubRepos(threadId: string) { return this.#rt.listThreadGitHubRepos(threadId); }
+  getWorkspaceResources(threadId:string, resourceId?:string) { return this.#rt.getWorkspaceResources(threadId,resourceId); }
+
+  getThreadResources(threadId: string): readonly ResourceAssociation[] {
+    return this.#rt.getThreadResources(threadId);
+  }
+
   getThreadResource(threadId: string, resourceId: string): ResourceAssociation | null {
     return this.#rt.getThreadResource(threadId, resourceId);
   }

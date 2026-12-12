@@ -11,6 +11,10 @@ export type ResourceType =
   | "sandbox"
   | "preview"
   | "mockingbird_fleet"
+  | "folder"
+  | "process"
+  | "service"
+  | "custom"
   | "artifact"
   | "url";
 
@@ -26,27 +30,19 @@ export type ResourceResolution =
 
 export type ResourceSource = "user" | "agent_tool" | "webhook" | "system";
 
-export type ResourceActionKind =
-  | "open_external"
-  | "open_preview"
-  | "enable_automerge"
-  | "rerun_checks"
-  | "toggle_role"
-  | "wake_sandbox"
-  | "sleep_sandbox"
-  | "checkpoint_sandbox"
-  | "reset_fleet"
-  | "export_fleet_snapshot"
-  | "remove_association";
-
-export interface ResourceAction {
-  readonly kind: ResourceActionKind;
+/** Persisted provider hints, never an authority for invoking an action. */
+export interface ProviderActionHint {
+  readonly kind: string;
   readonly label: string;
   readonly destructive?: boolean;
   readonly requiresApproval?: boolean;
 }
 
 export interface ResourceMetadata {
+  readonly credentialId?: string;
+  readonly spreadsheetId?: string;
+  readonly range?: string;
+  readonly simulated?: boolean;
   readonly owner?: string;
   readonly repo?: string;
   readonly branch?: string;
@@ -76,9 +72,7 @@ export interface ResourceMetadata {
 }
 
 /**
- * Pure, destination-first resource association.
- * Clicking a resource opens its destination URL in a separate browser tab —
- * never inside an embedded viewer.
+ * A resource attached to a thread, with a stable identity and optional external destination.
  */
 export interface ResourceAssociation {
   readonly id: string;
@@ -90,7 +84,7 @@ export interface ResourceAssociation {
   readonly role: ResourceRole;
   readonly source: ResourceSource;
   readonly url?: string;
-  readonly availableActions: readonly ResourceAction[];
+  readonly availableActions: readonly ProviderActionHint[];
   readonly metadata: ResourceMetadata;
   readonly lastSyncedAtMs: number;
   readonly staleAfterMs: number | null;
@@ -407,6 +401,10 @@ const RESOURCE_TYPE_LABEL: Readonly<Record<ResourceType, string>> = {
   sandbox: "Workspace",
   preview: "Preview",
   mockingbird_fleet: "Emulator",
+  folder: "Folder",
+  service: "Service",
+  process: "Process",
+  custom: "Resource",
   artifact: "File",
   url: "Link",
 };
@@ -442,6 +440,10 @@ export function canonicalizeAgentResource(input: {
   readonly displayName: string;
   readonly url?: string;
 }): { readonly id: string; readonly metadata: ResourceMetadata } {
+  if (["folder", "service", "process", "custom"].includes(input.type)) {
+    const value = input.displayName.trim();
+    return { id: input.type + ":" + value, metadata: input.type === "folder" ? { artifactKey: value } : {} };
+  }
   const candidates = [input.url ?? "", input.id, input.displayName].map((v) => v.trim());
   const first = <T>(read: (text: string) => T | null): T | null => {
     for (const candidate of candidates) {

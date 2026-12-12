@@ -441,6 +441,27 @@ describe("LocalReplicaEngine: per-source revisions and isolation", () => {
     expect(engine.getRev(threadSource("thr_a"))).toBe(aSnap.rev);
   });
 
+  it("keeps offline messages through the workspace upgrade only for the same account", () => {
+    const server = new FakeServer();
+    server.createThread("thr_a", "A");
+    const sql = memSql();
+    const engine = new LocalReplicaEngine(sql);
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    engine.enqueueOptimisticMutation({
+      mutationId: "m_send", name: "sendMessage", createdAtMs: server.clock.now(),
+      input: { threadId: "thr_a", messageId: "msg_local", runId: "run_local", text: "typed offline" },
+    });
+    sql.exec("UPDATE _sync_meta SET value = '4' WHERE key = 'schema_version'");
+    engine.initializeForUser(USER);
+    engine.applySnapshot(server.user.getSnapshot());
+    expect(engine.getPendingMutations()).toHaveLength(1);
+    expect(engine.runQuery(getMessages, {threadId:"thr_a"}).map(m => m.text)).toEqual(["typed offline"]);
+    sql.exec("UPDATE _sync_meta SET value = '5' WHERE key = 'schema_version'");
+    engine.initializeForUser("another-account");
+    expect(engine.getPendingMutations()).toHaveLength(0);
+  });
+
   it("rebases pending user and thread mutations on top of concurrent authoritative patches from both sources", () => {
     const server = new FakeServer();
     server.createThread("thr_a", "A");

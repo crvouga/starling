@@ -8,7 +8,7 @@
  * Handlers are registered at runtime by the workspace; the catalog only describes *what* can be bound.
  *
  * Shortcuts follow desktop IDE conventions (VS Code, Cursor, Zed; Slack for switching conversations):
- * ⌘K / ⌘⇧P palette, ⌘P quick open, ⌘B / ⌘⌥B sidebars, ⌘, settings, ⌘N new. They take precedence over
+ * ⌘K / ⌘⇧P palette, ⌘P quick open, ⌘, settings, ⌘N new. They take precedence over
  * the browser's own use of the same keys. A few keys never reach a web page at all (⌘N, ⌘T, ⌘W, Ctrl+Tab,
  * see `BROWSER_UNREACHABLE_SHORTCUTS`); actions bound to one also get a conventional alternate, which is
  * what hints and menus show when Starling runs in a browser tab. Single keys and `g` sequences are extra
@@ -262,27 +262,6 @@ export const ACTIONS = [
   },
 
   // ---- View ---------------------------------------------------------------
-  {
-    id: "view.toggleThreads",
-    title: "Toggle Threads sidebar",
-    description: "Show or hide the left Threads sidebar",
-    group: "View",
-    shortcuts: ["mod+b"],
-  },
-  {
-    id: "view.toggleResources",
-    title: "Toggle Resources pane",
-    description: "Show or hide the right Resources pane",
-    group: "View",
-    shortcuts: ["mod+alt+b"],
-  },
-  {
-    id: "view.zen",
-    title: "Toggle Zen mode",
-    description: "Hide both sidebars to focus on the conversation",
-    group: "View",
-    shortcuts: ["mod+\\"],
-  },
   {
     id: "view.theme",
     title: "Toggle Light/Dark theme",

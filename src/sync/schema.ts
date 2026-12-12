@@ -1,6 +1,6 @@
 import type { SqlStoragePort } from "../worker/storage.ts";
 
-export const SYNC_SCHEMA_VERSION = 4;
+export const SYNC_SCHEMA_VERSION = 6;
 
 export function resourceRowId(threadId: string, resourceId: string): string {
   return `${threadId}\x1f${resourceId}`;
@@ -75,6 +75,9 @@ export const PRIVATE_SERVER_TABLES = [
   "private_machine_secrets",
   "private_enrollments",
   "private_automation_credentials",
+  "private_sheet_credentials",
+  "private_sheet_events",
+  "private_model_presets",
   "private_processed_ops",
   "private_fenced_environments",
   "private_outbox",
@@ -128,6 +131,7 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
     columns: [
       "id",
       "parent_thread_id",
+      "deleted_at_ms",
       "user_id",
       "title",
       "model",
@@ -180,6 +184,8 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
       "streaming",
       "attachments_json",
       "inline_resource_ids_json",
+      "origin",
+      "from_thread_id",
       "created_at_ms",
     ],
   },
@@ -369,6 +375,7 @@ const REPLICATED_DDL_ALL = `
   CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY,
     parent_thread_id TEXT,
+    deleted_at_ms INTEGER,
     user_id TEXT NOT NULL,
     title TEXT NOT NULL,
     model TEXT NOT NULL,
@@ -420,6 +427,8 @@ const REPLICATED_DDL_ALL = `
     streaming INTEGER NOT NULL DEFAULT 0,
     attachments_json TEXT,
     inline_resource_ids_json TEXT,
+    origin TEXT,
+    from_thread_id TEXT,
     created_at_ms INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_messages_thread_seq ON messages(thread_id, seq ASC);
@@ -582,6 +591,14 @@ function ddlFor(tables: readonly string[]): string {
       return m !== null && tables.includes(m[1]!);
     });
   return stmts.map((x) => `${x};`).join("\n");
+}
+
+/** Additive on both replicas. Rebuilding the client here would discard pending mutations. */
+export function ensureMessageAttribution(sql: SqlStoragePort): void {
+  const columns = new Set(sql.exec<{ name: string }>("PRAGMA table_info(messages)").toArray().map((row) => row.name));
+  for (const column of ["origin", "from_thread_id"]) {
+    if (!columns.has(column)) sql.exec(`ALTER TABLE messages ADD COLUMN ${column} TEXT`);
+  }
 }
 
 /** DDL for the User Durable Object's replicated tables. */

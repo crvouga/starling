@@ -1,3 +1,4 @@
+import { SheetClientRequestSchema } from "../domain/sheets.ts";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { isDnsHostname, resourceHostname } from "../domain/hostnames.ts";
@@ -419,6 +420,7 @@ export function createStarlingApp(cp: StarlingControlPlane) {
       if (!dest.startsWith("/resources/")) return c.redirect(dest, 302);
       let content = `State: ${resource.state}`;
       let downloadHref: string | undefined;
+      const links: { label: string; href: string }[] = [];
       let subtitle = resource.subtitle;
       const uploadId = resource.metadata.artifactKey?.startsWith("upload:") ? resource.metadata.artifactKey.slice("upload:".length) : null;
       if (resource.type === "artifact" && uploadId) {
@@ -434,6 +436,23 @@ export function createStarlingApp(cp: StarlingControlPlane) {
             : "The workspace is asleep or has not started. Ask the agent to resume work, then reload this view.";
         } catch (err) {
           content = err instanceof Error ? err.message : "This file could not be read.";
+        }
+      } else if (resource.type === "folder" || resource.type === "process" || resource.type === "service") {
+        const child = resource.type === "folder" ? c.req.query("path") ?? "" : "";
+        const name = resource.displayName;
+        try {
+          const view = await cp.inspectThreadWorkspace(auth.userId, threadId, resource.type === "folder"
+            ? { kind: "folder", name, child } : { kind: resource.type, name });
+          content = view?.content ?? "The workspace is asleep or has not started. Ask the agent to resume it, then reload.";
+          if (child) {
+            subtitle = child;
+            links.push({ label: "↑ Parent folder", href: "?path=" + encodeURIComponent(child.split("/").slice(0, -1).join("/")) });
+          }
+          for (const entry of view?.entries ?? []) {
+            links.push({ label: entry.name + (entry.directory ? "/" : ""), href: "?path=" + encodeURIComponent(child ? child + "/" + entry.name : entry.name) });
+          }
+        } catch {
+          content = "Could not open this workspace item. Check its name and reload.";
         }
       } else if (resource.type === "sandbox") {
         // Read durable command output; opening a view must never acquire compute.
@@ -451,6 +470,7 @@ export function createStarlingApp(cp: StarlingControlPlane) {
           subtitle,
           content,
           downloadHref,
+          links,
         }),
         200,
         { "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'", "Cache-Control": "no-store" },
@@ -472,6 +492,34 @@ export function createStarlingApp(cp: StarlingControlPlane) {
 
   // ---------- Uploads: files dropped into the chat input ----------
   // Stored in R2 under the signed-in user's own tenant prefix; the key never comes from the request.
+
+  // The only browser write path accepts a saved immutable script reference, never inline code.
+  app.post("/api/sheets", async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    const auth = await authed(c);
+    if (!auth) return c.json({error:"Unauthorized"},401);
+    if (!/^application\/json(?:;|$)/i.test(c.req.header("content-type") ?? "") ||
+        Number(c.req.header("content-length") ?? 0) > 16384) return c.json({error:"Invalid request"},400);
+    const parsed = SheetClientRequestSchema.safeParse(await c.req.json().catch(()=>null));
+    if (!parsed.success) return c.json({error:"Check the spreadsheet, range and credential details."},400);
+    const input = parsed.data;
+    try {
+      if (input.action !== "run") return c.json(await cp.sheetAction(auth.userId,input));
+      const file = await cp.getThreadResource(auth.userId,input.threadId,input.scriptId);
+      const key = file?.metadata.artifactKey;
+      if (file?.type !== "artifact" || !key?.startsWith("upload:") || file.id !== "artifact:"+key)
+        return c.json({error:"Select a saved script attached to this thread."},404);
+      const upload = await cp.readUpload(auth.userId,key.slice(7));
+      if (!upload || upload.record.size > 32768 || !/\.sheet\.json$/i.test(upload.record.name))
+        return c.json({error:"Select a saved .sheet.json file under 32 KiB."},400);
+      const script = new TextDecoder("utf-8",{fatal:true}).decode(upload.body);
+      return c.json(await cp.sheetAction(auth.userId,{...input,script}));
+    } catch {
+      return c.json({error:input.action === "run"
+        ? "Could not verify the change. Inspect the range and history before retrying."
+        : "Sheet unavailable. Check the connection and authorized range."},400);
+    }
+  });
 
   app.post("/api/uploads", async (c) => {
     const auth = await cp.authenticateRequest(c.req.raw);
@@ -948,6 +996,7 @@ function renderStandaloneResourceHtml(params: {
   content: string;
   /** Same-origin, tenant-scoped download of an uploaded file. */
   downloadHref?: string;
+  links?: readonly { label: string; href: string }[];
 }): string {
   return `<!doctype html>
 <html lang="en">
@@ -971,7 +1020,10 @@ function renderStandaloneResourceHtml(params: {
     <p>${escapeHtml(params.subtitle)}</p>
     ${params.downloadHref ? `<p><a href="${escapeHtml(params.downloadHref)}" target="_blank" rel="noopener">Download</a></p>` : ""}
   </header>
-  <main><pre>${escapeHtml(params.content)}</pre></main>
+  <main>
+    ${(params.links ?? []).map(({label, href}) => `<a style="display:block;padding:6px;overflow-wrap:anywhere" href="${escapeHtml(href)}">${escapeHtml(label)}</a>`).join("")}
+    ${params.content ? `<pre>${escapeHtml(params.content)}</pre>` : ""}
+  </main>
 </body>
 </html>`;
 }

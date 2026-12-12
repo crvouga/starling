@@ -22,7 +22,7 @@ async function signIn(page: Page) {
   const names = ["Alpha thread", "Beta thread", "Gamma thread"];
   for (const [i, name] of names.entries()) {
     if (i > 0) {
-      await page.locator('aside[aria-label="Threads"]').getByRole("button", { name: "New thread" }).click();
+      await page.locator('aside[aria-label="Threads"]').getByRole("button", { name: "New thread", exact: true }).click();
       await expect(title).toHaveText("New thread");
     }
     await composer.fill(name);
@@ -33,7 +33,7 @@ async function signIn(page: Page) {
     await expect(page.getByRole("log", { name: "Conversation" })).toContainText(`Simulated reply: ${name}`);
     await expect(sendButton).toBeVisible({ timeout: 20_000 });
   }
-  await expect(page.getByRole("region", { name: "Attention" }).locator("[data-thread-id]")).toHaveCount(3);
+  await expect(page.getByRole("complementary", { name: "Threads" }).locator("[data-thread-id]")).toHaveCount(3);
 }
 
 test.describe("Keyboard-first workspace (desktop)", () => {
@@ -66,19 +66,6 @@ test.describe("Keyboard-first workspace (desktop)", () => {
   test("IDE shortcuts work from inside the composer", async ({ page }) => {
     await signIn(page);
     const composer = page.getByLabel("Message composer");
-    const threadsAside = page.locator('aside[aria-label="Threads"]');
-    const resourcesAside = page.locator('aside[aria-label="Resources"]');
-    await composer.click();
-
-    // ⌘B / ⌘⌥B (Ctrl elsewhere) toggle the sidebars, like VS Code.
-    await page.keyboard.press("Control+b");
-    await expect(threadsAside).toBeHidden();
-    await page.keyboard.press("Control+b");
-    await expect(threadsAside).toBeVisible();
-    await page.keyboard.press("Control+Alt+b");
-    await expect(resourcesAside).toBeHidden();
-    await page.keyboard.press("Control+Alt+b");
-    await expect(resourcesAside).toBeVisible();
 
     // ⌘⇧P opens the palette; ⌘, opens Settings; ⌘/ opens the cheat sheet.
     await composer.click();
@@ -124,7 +111,7 @@ test.describe("Keyboard-first workspace (desktop)", () => {
 
   test("R and the command palette regenerate the current thread title", async ({ page }) => {
     await signIn(page);
-    const regenerate = page.getByRole("button", { name: "Regenerate title", exact: true });
+    const heading = page.getByRole("heading", { level: 1 });
     const nextRegeneration = () => page.waitForResponse((res) =>
       res.url().endsWith("/api/sync/mutate") && res.request().postDataJSON().name === "regenerateThreadTitle",
     );
@@ -132,14 +119,14 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     const keyboardResponse = nextRegeneration();
     await page.keyboard.press("r");
     expect((await keyboardResponse).ok()).toBe(true);
-    await expect(regenerate).toBeEnabled();
+    await expect(heading).toHaveAttribute("aria-busy", "false");
 
     await page.keyboard.press("Control+k");
     await page.getByRole("textbox", { name: "Command palette search" }).fill("is:action regenerate");
     const paletteResponse = nextRegeneration();
     await page.getByRole("option", { name: /Regenerate title/ }).click();
     expect((await paletteResponse).ok()).toBe(true);
-    await expect(regenerate).toBeEnabled();
+    await expect(heading).toHaveAttribute("aria-busy", "false");
   });
 
   test("⌘⇧E / ⌘L / ⌘⇧R and g-sequences move focus between panes", async ({ page }) => {
@@ -177,11 +164,6 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     const rows = threadsAside.locator("[data-thread-id]");
     await expect(rows.first()).toBeVisible();
 
-    // Expand every section so there are several rows to walk through.
-    for (const name of ["Working", "Snoozed", "Settled"]) {
-      const toggle = threadsAside.getByRole("region", { name }).getByRole("button", { name: new RegExp(name) }).first();
-      if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
-    }
     const total = await rows.count();
     expect(total).toBeGreaterThan(1);
 
@@ -273,9 +255,8 @@ test.describe("Keyboard-first workspace (desktop)", () => {
   test("snoozing from the keyboard moves the thread into Snoozed", async ({ page }) => {
     await signIn(page);
     const threadsAside = page.locator('aside[aria-label="Threads"]');
-    const snoozedRegion = threadsAside.getByRole("region", { name: "Snoozed" });
-    const before = Number((await snoozedRegion.getByRole("button", { name: /Snoozed/ }).first().innerText()).match(/\d+/)?.[0] ?? "0");
-
+    const snoozed = threadsAside.locator('[data-row-section="snoozed"]');
+    const before = await snoozed.count();
     await page.keyboard.press("Control+Shift+e");
     await expect(threadsAside.locator("[data-thread-id]:focus")).toHaveCount(1);
     await page.keyboard.press("s");
@@ -284,13 +265,10 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await page.keyboard.press("1");
     await expect(menu).toBeHidden();
 
-    await expect(async () => {
-      const text = await snoozedRegion.getByRole("button", { name: /Snoozed/ }).first().innerText();
-      expect(Number(text.match(/\d+/)?.[0] ?? "0")).toBe(before + 1);
-    }).toPass({ timeout: 10_000 });
+    await expect(snoozed).toHaveCount(before + 1);
   });
 
-  test("resources pane: add menu is keyboard operable and inserts a mention prefix", async ({ page }) => {
+  test("resources pane: add menu is keyboard operable and attaches a service without sending a message", async ({ page }) => {
     await signIn(page);
     const resourcesAside = page.locator('aside[aria-label="Resources"]');
     await page.keyboard.press("Control+Shift+r");
@@ -300,7 +278,12 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(menu).toBeVisible();
     await page.keyboard.press("e");
     await expect(menu).toBeHidden();
-    await expect(page.getByLabel("Message composer")).toHaveValue(/@emulator:$/);
+    const service = resourcesAside.getByRole("textbox", { name: "Service emulator" });
+    await expect(service).toBeFocused();
+    await service.fill("postgres");
+    await service.press("Enter");
+    await expect(resourcesAside.getByRole("link", { name: /postgres/ })).toBeVisible();
+    await expect(page.getByLabel("Message composer")).toHaveValue("");
     await expect(resourcesAside).toBeVisible();
   });
 
@@ -318,17 +301,19 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(page.locator('aside[aria-label="Threads"]').locator(":focus")).toHaveCount(1);
   });
 
-  test("Zen mode hides both sidebars and restores them", async ({ page }) => {
+  test("desktop panes stay visible even with old hidden preferences", async ({page}) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("starling:left-sidebar-open","false");
+      localStorage.setItem("starling:right-sidebar-open","false");
+    });
     await signIn(page);
-    const threadsAside = page.locator('aside[aria-label="Threads"]');
-    const resourcesAside = page.locator('aside[aria-label="Resources"]');
-    await expect(threadsAside).toBeVisible();
-    await expect(resourcesAside).toBeVisible();
-    await page.keyboard.press("Control+\\");
-    await expect(threadsAside).toBeHidden();
-    await expect(resourcesAside).toBeHidden();
-    await page.keyboard.press("Control+\\");
-    await expect(threadsAside).toBeVisible();
-    await expect(resourcesAside).toBeVisible();
+    for (const width of [1440,1024]) {
+      await page.setViewportSize({width,height:800});
+      await page.keyboard.press("Control+b");
+      await page.keyboard.press("Control+Alt+b");
+      await page.keyboard.press("Control+\\");
+      for (const name of ["Threads","Resources"]) await expect(page.getByRole("complementary",{name})).toBeVisible();
+      await expect(page.getByLabel("Message composer")).toBeVisible();
+    }
   });
 });

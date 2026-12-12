@@ -1,5 +1,8 @@
+import { ThreadManagementSchema } from "../../domain/thread-management.ts";
+import { ModelManagementSchema } from "../../domain/model-management.ts";
 import { z } from "zod";
-import type { ResourceType } from "../../domain/resources.ts";
+import { ResourceAssociateSchema, ResourceInspectSchema, ResourceRemoveSchema, ResourceUpdateSchema } from "../../domain/resource-actions.ts";
+export { ASSOCIABLE_RESOURCE_TYPES } from "../../domain/resource-actions.ts";
 import { assertTenantOwnsResource } from "../../domain/security.ts";
 
 /**
@@ -19,21 +22,6 @@ export type AgentToolCategory =
   | "github"
   | "mockingbird"
   | "emulator";
-
-export const ASSOCIABLE_RESOURCE_TYPES = [
-  "github_repo",
-  "github_branch",
-  "github_pr",
-  "github_issue",
-  "github_check",
-  "github_release",
-  "agent_session",
-  "sandbox",
-  "preview",
-  "mockingbird_fleet",
-  "artifact",
-  "url",
-] as const satisfies readonly ResourceType[];
 
 export interface AgentToolContext {
   readonly actorUserId: string;
@@ -97,7 +85,7 @@ export const AGENT_TOOL_DEFINITIONS = {
   fs_read: {
     name: "fs_read",
     category: "execution",
-    description: "Read a file from a sandbox workspace.",
+    description: "Read up to 256 KiB of UTF-8 text. Use exec_command to inspect binary formats and publish_file to deliver files.",
     inputSchema: z.object({
       sandboxId: z.string().min(1).optional(),
       path: z.string().min(1),
@@ -125,6 +113,18 @@ export const AGENT_TOOL_DEFINITIONS = {
       path: z.string().min(1).optional(),
     }),
   },
+  publish_file: {
+    name: "publish_file",
+    category: "execution",
+    description:
+      "Save an existing file under /workspace (including binary formats, up to 25 MB) as a persistent, downloadable resource for this thread's owner. Returns the download URL and file metadata. Defaults to the source filename. For visual proof, supply evidence describing the requested outcome shown in the file. Include returned inlineMarkdown in your reply when available.",
+    inputSchema: z.object({
+      path: z.string().min(1),
+      name: z.string().trim().min(1).optional(),
+      contentType: z.string().trim().min(1).optional(),
+      evidence: z.string().trim().min(1).max(240).optional(),
+    }),
+  },
   sandbox_provision: {
     name: "sandbox_provision",
     category: "execution",
@@ -136,6 +136,24 @@ export const AGENT_TOOL_DEFINITIONS = {
   },
 
   // --- Threads ---
+  thread_manage: {
+    name: "thread_manage",
+    category: "threads",
+    description: "List threads or trash (50 per page, offset). Create a standalone thread with title, then use thread_send to start work. Supply targetThreadId to rename with title, move under parentThreadId (null for root), delete an idle leaf to trash or restore it.",
+    inputSchema: ThreadManagementSchema,
+  },
+  resource_update: {
+    name: "resource_update",
+    category: "resources",
+    description: "Edit a resource label, subtitle or blocking role without replacing the resource or its metadata.",
+    inputSchema: ResourceUpdateSchema,
+  },
+  model_manage: {
+    name: "model_manage",
+    category: "threads",
+    description: "List Workers AI models, user presets and current selection. Create a preset with name, model ID and optional effort (default medium), update by name, or delete by name. Select by preset name or model ID with optional effort for future runs in this thread or targetThreadId. Selection copies settings, so editing or deleting a preset leaves threads unchanged.",
+    inputSchema: ModelManagementSchema,
+  },
   thread_create_child: {
     name: "thread_create_child",
     category: "threads",
@@ -158,9 +176,11 @@ export const AGENT_TOOL_DEFINITIONS = {
   thread_status: {
     name: "thread_status",
     category: "threads",
-    description: "Read the authoritative lifecycle status and unresolved obligations of a thread.",
+    description: "Read owned thread details. Set includeMessages for up to 20 recent messages, offset counts back from newest.",
     inputSchema: z.object({
       targetThreadId: z.string().min(1),
+      includeMessages: z.boolean().optional(),
+      offset: z.number().int().min(0).optional(),
     }),
   },
 
@@ -168,32 +188,20 @@ export const AGENT_TOOL_DEFINITIONS = {
   resource_associate: {
     name: "resource_associate",
     category: "resources",
-    description: "Associate a typed, observable resource with the current thread.",
-    inputSchema: z.object({
-      id: z.string().min(1),
-      type: z.enum(ASSOCIABLE_RESOURCE_TYPES),
-      displayName: z.string().min(1),
-      subtitle: z.string().default(""),
-      state: z.string().min(1),
-      role: z.enum(["blocking", "informational"]).default("informational"),
-      url: z.string().optional(),
-    }),
+    description: "Associate a typed, observable resource with the current thread or an owned targetThreadId. Use publish_file to deliver generated files. For folder, process or service use the workspace path, process name or service name as displayName. Use custom for other resources, with a descriptive subtitle and optional URL.",
+    inputSchema: ResourceAssociateSchema,
   },
   resource_inspect: {
     name: "resource_inspect",
     category: "resources",
-    description: "Inspect a resource attached to the thread.",
-    inputSchema: z.object({
-      resourceId: z.string().min(1),
-    }),
+    description: "List attachments or inspect resourceId metadata, including upload artifactKey. Alternatively pass query with text, type, exact reference (including @ref:), depth 0–5, offset and limit. Find threads, models, agents, people, files, skills, memory and recent messages. Use targetThreadId to scope message history.",
+    inputSchema: ResourceInspectSchema,
   },
   resource_remove: {
     name: "resource_remove",
     category: "resources",
-    description: "Remove a resource association from the thread.",
-    inputSchema: z.object({
-      resourceId: z.string().min(1),
-    }),
+    description: "Detach a resource from this thread or an owned targetThreadId. The underlying file or service is preserved.",
+    inputSchema: ResourceRemoveSchema,
   },
 
   // --- GitHub ---
@@ -389,7 +397,7 @@ export const AGENT_TOOL_DEFINITIONS = {
     name: "mockingbird_discover",
     category: "mockingbird",
     description:
-      "Discover supported Emulator services exposing stable URLs and their fleet capability contract.",
+      "Check which emulator services are running in the current workspace.",
     inputSchema: z.object({
       sandboxId: z.string().min(1).optional(),
     }),
@@ -398,22 +406,10 @@ export const AGENT_TOOL_DEFINITIONS = {
     name: "mockingbird_fleet_control",
     category: "mockingbird",
     description:
-      "Start, stop, reset, snapshot, restore, or adjust virtual clock/faults on an Emulator service fleet.",
+      "Start or stop the local emulator fleet configured in mockingbird.json. Export or import its snapshot at /workspace/emulator-snapshot.json.",
     inputSchema: z.object({
       sandboxId: z.string().min(1).optional(),
-      operation: z.enum([
-        "start",
-        "stop",
-        "reset",
-        "export_archive",
-        "import_archive",
-        "clock_advance",
-        "clock_freeze",
-        "inject_fault",
-        "inspect_state",
-        "list_notifications",
-      ]),
-      params: z.record(z.string(), z.unknown()).default({}),
+      operation: z.enum(["start", "stop", "export_archive", "import_archive"]),
     }),
   },
 } as const satisfies Record<string, AgentToolDefinition>;

@@ -1,11 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Checkbox, EmptyState, Modal, Separator } from "@heroui/react";
-import { ChatConversation, useChatConversation } from "@heroui-pro/react/chat-conversation";
-import { ChatLoader } from "@heroui-pro/react/chat-loader";
 import {
-  AlarmClock,
-  AlarmClockOff,
-  CircleCheck,
+  MoreHorizontal,
   Copy,
   CornerLeftUp,
   Gauge,
@@ -13,19 +9,16 @@ import {
   PanelLeft,
   Quote,
   RotateCcw,
-  Sparkles,
 } from "lucide-react";
-import { formatCompactTokens, formatDurationSeconds, formatUsd } from "../../domain/cost.ts";
-import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
+import { formatCompactTokens, formatUsd } from "../../domain/cost.ts";
+import type { ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { useThreadSubscription } from "../../sync/react.tsx";
 import { ChatComposer } from "./ChatComposer.tsx";
 import { ConversationFeed } from "./ConversationFeed.tsx";
 import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
-import { snoozeEntries } from "./thread-menu.tsx";
-import { useActionShortcut } from "../keyboard/keyboard-context.ts";
-import { ICON_BUTTON_CLASS, IconButton, SectionIcon } from "../ui/icons.tsx";
+import { ICON_BUTTON_CLASS, IconButton } from "../ui/icons.tsx";
 import { Swap } from "../ui/motion.tsx";
 
 interface ThreadPaneProps {
@@ -33,22 +26,22 @@ interface ThreadPaneProps {
   readonly emptyState?: "loading" | "unavailable";
   /** The title is being regenerated: it shows as pending until the new one arrives. */
   readonly retitling: boolean;
-  readonly onRegenerateTitle: () => void;
+  readonly draftKey: string;
   readonly draft: string;
+  readonly context: string;
+  readonly onContextChange: (value: string) => void;
   readonly onDraftChange: (value: string) => void;
   readonly availableRepos: readonly GitHubRepoSummary[];
   readonly sending: boolean;
   readonly onSendMessage: (mode?: "send" | "queue" | "steer") => void;
   readonly onInterrupt: () => void;
   readonly onResolveApproval: (approvalId: string, decision: "approved" | "denied") => void;
-  readonly onSnooze: (rule: SnoozeRuleInput) => void;
-  readonly onUnsnooze: () => void;
   readonly onSettle: (acknowledgedObligations: readonly string[]) => void;
   readonly onReactivate: () => void;
   readonly threadsPaneOpen: boolean;
-  readonly onToggleThreadsPane: () => void;
+  readonly onToggleThreadsPane?: () => void;
   readonly resourcesPaneOpen: boolean;
-  readonly onToggleResourcesPane: () => void;
+  readonly onToggleResourcesPane?: () => void;
   readonly settleRequestSeq?: number;
   readonly composerFocusSeq?: number;
   readonly onOpenUsage?: () => void;
@@ -73,15 +66,35 @@ function normalizeSection(section: string): ThreadSection {
 
 export function ThreadPane(props: ThreadPaneProps) {
   const { thread } = props;
+  const threadActions: MenuEntry[] = [];
+  for (const item of props.contextMenuItems ?? []) {
+    if (item.id === "sep-view") break;
+    threadActions.push(item);
+  }
+  if (thread && props.onOpenUsage) threadActions.push({
+    id: "usage", icon: <Gauge />, onSelect: props.onOpenUsage,
+    label: `Usage · ${formatUsd(thread.usage.totalUsd, { compact: true })} · ${formatCompactTokens(thread.usage.inputTokens + thread.usage.outputTokens)} tok`,
+  });
   const heading = thread?.title ?? (props.emptyState === "loading" ? "Loading thread…" : props.emptyState === "unavailable" ? "Thread unavailable" : "New thread");
-  const toggleThreadsShortcut = useActionShortcut("view.toggleThreads");
-  const toggleResourcesShortcut = useActionShortcut("view.toggleResources");
   // Opening a thread loads ONLY this conversation (cached rows show instantly) and keeps it live
   // while mounted; switching away closes its socket. Token streaming arrives as an in-memory overlay.
   const conversation = useThreadSubscription(thread?.id ?? null);
   const loadingConversation =
     thread !== null && !conversation.synced && !conversation.cached && !conversation.error;
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [following, setFollowing] = useState(true);
+  const lastUser = thread?.messages.findLast((message) => message.role === "user" && (!message.origin || message.origin === "user"))?.id;
+  useEffect(() => { setFollowing(true); }, [thread?.id, lastUser]);
+  useEffect(() => {
+    const log = scrollRef.current;
+    if (!following || !log || !log.firstElementChild) return;
+    const follow = () => { log.scrollTop = log.scrollHeight; };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(log);
+    observer.observe(log.firstElementChild);
+    return () => observer.disconnect();
+  }, [following, thread?.id, lastUser]);
   const [settleModalOpen, setSettleModalOpen] = useState(false);
   const [acknowledged, setAcknowledged] = useState<string[]>([]);
   const [composerFocusSeq, setComposerFocusSeq] = useState(0);
@@ -118,14 +131,12 @@ export function ThreadPane(props: ThreadPaneProps) {
   return (
     <main aria-label="Thread" data-zone="thread" className="flex h-full min-w-0 flex-1 flex-col bg-background">
       <header className="flex h-14 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 md:h-12">
-        <IconButton
+        {props.onToggleThreadsPane && <IconButton
           label="Toggle threads sidebar"
-          shortcutId="view.toggleThreads"
           icon={PanelLeft}
-          tooltip={`Threads (${toggleThreadsShortcut})`}
           active={props.threadsPaneOpen}
           onPress={props.onToggleThreadsPane}
-        />
+        />}
 
         <div className="flex min-w-0 flex-1 items-center gap-2.5 px-1">
           {thread?.parentThreadId && (
@@ -141,8 +152,8 @@ export function ThreadPane(props: ThreadPaneProps) {
               </span>
             </button>
           )}
-          {thread && <SectionIcon section={threadSection} tone="muted" className="size-5 md:size-4" />}
           <h1
+            aria-busy={props.retitling}
             title={thread?.title}
             className={`min-w-0 line-clamp-2 text-base font-semibold leading-tight tracking-tight md:text-[0.9375rem] ${
               props.retitling ? "animate-pulse text-muted" : "text-foreground"
@@ -150,98 +161,30 @@ export function ThreadPane(props: ThreadPaneProps) {
           >
             <Swap value={heading}>{heading}</Swap>
           </h1>
-          {thread && (
-            <button
-              type="button"
-              aria-label="Regenerate title"
-              title={props.retitling ? "Writing a new title…" : "Regenerate title (R)"}
-              data-shortcut="thread.regenerateTitle"
-              disabled={props.retitling}
-              onClick={props.onRegenerateTitle}
-              className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-default/60 hover:text-foreground disabled:cursor-default disabled:hover:bg-transparent"
-            >
-              <Sparkles aria-hidden="true" className={`size-3.5 ${props.retitling ? "animate-pulse text-accent" : ""}`} />
-            </button>
-          )}
         </div>
-
         <div className="flex shrink-0 items-center">
-          {thread &&
-            (thread.usage.totalUsd > 0 ||
-              thread.usage.agentRuns > 0 ||
-              thread.usage.sandboxActiveSeconds > 0) && (
-              <button
-                type="button"
-                data-testid="thread-usage-pill"
-                aria-label="Thread usage and cost"
-                onClick={() => props.onOpenUsage?.()}
-                className="mr-1 hidden items-center gap-1.5 rounded-lg border border-border/70 bg-surface-secondary/60 px-2 py-1 text-xs font-medium tabular-nums text-muted transition-colors hover:bg-default/60 hover:text-foreground sm:inline-flex"
-              >
-                <Gauge className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>{formatUsd(thread.usage.totalUsd, { compact: true })}</span>
-                <span className="text-muted/80">·</span>
-                <span>
-                  {formatCompactTokens(thread.usage.inputTokens + thread.usage.outputTokens)} tok
-                </span>
-                {thread.usage.sandboxActiveSeconds > 0 && (
-                  <>
-                    <span className="text-muted/80">·</span>
-                    <span>{formatDurationSeconds(thread.usage.sandboxActiveSeconds)}</span>
-                  </>
-                )}
-              </button>
-            )}
-
-          {thread && threadSection === "snoozed" && (
-            <IconButton label="Wake" shortcutId="thread.wake" icon={AlarmClockOff} onPress={props.onUnsnooze} />
-          )}
-
-          {thread && threadSection !== "settled" && (
-            <button
-              type="button"
-              aria-label="Snooze thread"
-              aria-haspopup="menu"
-              data-shortcut="thread.snooze"
-              onClick={(e) =>
-                menu.openAtElement(
-                  e.currentTarget,
-                  snoozeEntries(props.onSnooze),
-                  "Snooze options",
-                  "end",
-                )
-              }
-              className={ICON_BUTTON_CLASS}
-            >
-              <AlarmClock />
-            </button>
-          )}
+          {thread && props.contextMenuItems && <button type="button" aria-label="Thread actions" aria-haspopup="menu"
+            className={ICON_BUTTON_CLASS} onClick={(event) => menu.openAtElement(event.currentTarget, threadActions, "Thread actions", "end")}>
+            <MoreHorizontal />
+          </button>}
 
           {thread && threadSection === "settled" ? (
             <IconButton label="Reopen" shortcutId="thread.reopen" icon={RotateCcw} onPress={props.onReactivate} />
-          ) : thread ? (
-            <IconButton
-              label="Settle thread"
-              shortcutId="thread.settle"
-              icon={CircleCheck}
-              tooltip="Settle"
-              onPress={handleOpenSettle}
-            />
           ) : null}
 
-          <IconButton
+          {props.onToggleResourcesPane && <IconButton
             label="Toggle resources pane"
-            shortcutId="view.toggleResources"
             icon={Layers}
-            tooltip={`Resources (${toggleResourcesShortcut})`}
             active={props.resourcesPaneOpen}
             badge={thread?.resources.length}
             onPress={props.onToggleResourcesPane}
-          />
+          />}
         </div>
       </header>
 
-      {/* Conversation: HeroUI Pro ChatConversation (role="log", sticks to the bottom while streaming) */}
-      <ChatConversation
+      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div role="log"
+        onScroll={({ currentTarget: log }) => setFollowing(log.scrollHeight - log.scrollTop - log.clientHeight < 40)}
         ref={scrollRef}
         aria-label="Conversation"
         aria-busy={Boolean(activeRun) || undefined}
@@ -265,13 +208,13 @@ export function ThreadPane(props: ThreadPaneProps) {
             el.scrollTo({ top: el.scrollHeight });
           }
         }}
-        className="px-4 py-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50 md:px-6"
+        className="min-h-0 flex-1 overflow-y-auto px-4 py-6 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/50 md:px-6"
       >
-        <ChatConversation.Content className="min-h-full max-w-3xl gap-5">
-          {!thread || (thread.messages.length === 0 && thread.timeline.length === 0) ? (
+        <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-5">
+          {!thread || (thread.messages.length === 0 && thread.timeline.length === 0 && !thread.approvals.length && !thread.providerFailure && !thread.executionFailure && !thread.runs.some(run => run.status === "failed")) ? (
             <div className="flex flex-1 flex-col items-center justify-center py-8">
               {loadingConversation || props.emptyState === "loading" ? (
-                <ChatLoader.Skeleton label="Loading conversation" className="w-full" />
+                <span role="status" className="animate-pulse text-sm text-muted">Loading conversation…</span>
               ) : (
                 <EmptyState className="items-center text-center">
                   <h2 className="text-2xl font-medium tracking-tight text-foreground md:text-xl">
@@ -283,7 +226,6 @@ export function ThreadPane(props: ThreadPaneProps) {
             </div>
           ) : (
             <>
-              <ScrollToBottomOnSend thread={thread} />
               <ConversationFeed
                 thread={thread}
                 threadsById={props.threadsById}
@@ -331,9 +273,10 @@ export function ThreadPane(props: ThreadPaneProps) {
               />
             </>
           )}
-        </ChatConversation.Content>
-        <ChatConversation.ScrollButton tooltip="Scroll to latest" />
-      </ChatConversation>
+        </div>
+      </div>
+      {!following && <button onClick={() => setFollowing(true)} className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-border bg-surface px-3 py-1 text-xs shadow">Scroll to latest</button>}
+      </div>
 
       <div className="shrink-0 bg-background px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6">
         {conversation.error && <p role="alert" className="mb-2 text-sm text-danger">The conversation could not sync. <button className="underline" onClick={() => window.location.reload()}>Reconnect</button></p>}
@@ -344,7 +287,13 @@ export function ThreadPane(props: ThreadPaneProps) {
           </div>
         )}
         <ChatComposer
+          key={props.draftKey}
+          resources={thread?.resources ?? []}
+          threads={props.threadsById}
+          model={thread?.model}
           draft={props.draft}
+          context={props.context}
+          onContextChange={props.onContextChange}
           onDraftChange={props.onDraftChange}
           running={Boolean(activeRun)}
           sending={props.sending}
@@ -426,14 +375,4 @@ export function ThreadPane(props: ThreadPaneProps) {
       </Modal>
     </main>
   );
-}
-
-/** Jumps to the latest message when the user sends one, even if they had scrolled up to read. */
-function ScrollToBottomOnSend(props: { readonly thread: ThreadSnapshot }) {
-  const { scrollToBottom } = useChatConversation();
-  const last = props.thread.messages[props.thread.messages.length - 1];
-  useEffect(() => {
-    if (last?.role === "user") scrollToBottom("smooth");
-  }, [last?.id, last?.role, scrollToBottom]);
-  return null;
 }

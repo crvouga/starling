@@ -1,7 +1,8 @@
+import { inspectWorkspace } from "../compute/workspace-view.ts";
 import { readWorkspaceText } from "../compute/workspace-file.ts";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
-import { isAuthorizedIssueAutomation, parseGitHubWebhookEvent } from "../integrations/github/webhooks.ts";
+import { parseGitHubWebhookEvent } from "../integrations/github/webhooks.ts";
 import { mutationTarget } from "../sync/mutations.ts";
 import { buildSimulatedGitHubWebhook, readLocalDevCookie } from "../worker/app.ts";
 import type {
@@ -44,32 +45,9 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
   async function handleGitHubWebhook(params: Parameters<StarlingControlPlane["handleGitHubWebhook"]>[0]) {
     const ownerUserId = params.targetUserId ?? null;
     if (!ownerUserId) return { deliveredThreads: 0, deduplicated: false };
-    const rt = user(ownerUserId);
-    if (!rt.recordWebhookDeliveryIfNew(params.deliveryId)) return { deliveredThreads: 0, deduplicated: true };
-    const applied = rt.applyGitHubWebhook(params.effect);
-    let automatedThreadId: string | undefined;
-    const candidate = params.effect.automatedIssueCandidate;
-    if (candidate) {
-      const profile = rt.getProfile(ownerUserId);
-      if (
-        isAuthorizedIssueAutomation({
-          repoFullName: candidate.repoFullName,
-          authorLogin: candidate.authorLogin,
-          enabledRepos: profile.preferences.issueAutomationRepos,
-          trustedActors: profile.preferences.issueAutomationTrustedActors,
-        })
-      ) {
-        automatedThreadId = rt.createAutomatedThread({
-          opId: `wh_${params.deliveryId}`,
-          title: `${candidate.repoFullName}#${candidate.issueNumber}: ${candidate.title}`,
-          prompt: `Investigate and resolve this issue:\n\n${candidate.untrustedPromptEnvelope}`,
-          origin: "webhook",
-          resource: candidate.issueResource,
-        }).threadId;
-      }
-    }
-    await world.settle().catch(() => undefined);
-    return { deliveredThreads: applied.deliveredThreads, deduplicated: false, automatedThreadId };
+    const { deliveredThreads, deduplicated, automatedThreadId } = user(ownerUserId).applyGitHubWebhook(params.effect);
+    if (!deduplicated) await world.settle().catch(() => undefined);
+    return { deliveredThreads, deduplicated, automatedThreadId };
   }
 
   async function deliverSimulated(
@@ -96,6 +74,15 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
     return { ok: true, kind, eventName: built.eventName, deliveryId: built.deliveryId, ...result };
   }
 
+  async function existingWorkspace(userId: string, threadId: string) {
+    const sandboxId = user(userId).sandboxIdForThread(threadId);
+    if (!sandboxId) return null;
+    const assignment = user(userId).resolveSandboxTarget(sandboxId);
+    if (!assignment) return null;
+    const port = world.connect({ backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+    return port;
+  }
+
   return {
     world,
     appOrigin,
@@ -107,6 +94,7 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
     clerkPublishableKey: null,
     clerkSecretKey: null,
     allowLocalDevLogin,
+    emulatorMode: true,
 
     async authenticateRequest(request) {
       if (!allowLocalDevLogin) return { authenticated: false };
@@ -172,14 +160,16 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
     },
 
     saveUpload: (userId, params) => storeUpload(world.objects, userId, params),
+    sheetAction: (uid, input) => user(uid).sheetAction(input),
     readUpload: (userId, uploadId) => loadUpload(world.objects, userId, uploadId),
 
+    async inspectThreadWorkspace(userId, threadId, target) {
+      const port = await existingWorkspace(userId, threadId);
+      return port && inspectWorkspace(port, target);
+    },
     async readThreadFile(userId, threadId, path) {
-      const sandboxId = user(userId).sandboxIdForThread(threadId);
-      if (!sandboxId) return null;
-      const assignment = user(userId).resolveSandboxTarget(sandboxId);
-      if (!assignment) return null;
-      const port = world.connect({ backend: assignment.backend, environmentId: assignment.environmentId, machineId: assignment.machineId }, assignment.access);
+      const port = await existingWorkspace(userId, threadId);
+      if (!port) return null;
       return readWorkspaceText(port, path);
     },
     async getThreadResource(userId, threadId, resourceId) {

@@ -32,71 +32,77 @@ function views(page: Page) {
   const workspace = page.getByRole("region", { name: "Workspace", exact: true });
   return {
     sidebar, workspace,
-    tabs: workspace.getByRole("tablist", { name: "Workspace tabs" }).getByRole("tab"),
+    tabs: sidebar.getByRole("tablist", { name: "Resource tabs" }).getByRole("tab"),
     link: (name: RegExp) => sidebar.getByRole("link", { name }).first(),
     showing: (name: string | RegExp) => expect(workspace.getByRole("tab", { selected: true })).toHaveAccessibleName(name),
-    thread: () => workspace.getByRole("tab", { name: "Thread", exact: true }).click(),
+    thread: () => page.getByRole("button", {name:"Back to chat"}).click(),
   };
 }
 
-test("resource links open full workspace tabs while the sidebar stays simple", async ({ page, context, isMobile }, testInfo) => {
+test("resources open beside the thread on desktop and fill the workspace on mobile", async ({ page, context, isMobile }, testInfo) => {
   await threadWithResources(page, `browser-${Date.now()}`);
   const { sidebar, workspace, tabs, link, showing, thread } = views(page);
   if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
   await expect(sidebar.getByRole("tab")).toHaveCount(0);
-  const width = (await sidebar.boundingBox())!.width;
+
   await link(/Workspace/).click();
   await showing("Workspace");
-  await expect(tabs).toHaveCount(3); // Thread, resource index, Workspace
-  await expect(page.getByRole("main", { name: "Thread" })).toBeHidden();
+  await expect(tabs).toHaveCount(2);
+  await expect(page.getByRole("main").getByRole("tablist")).toHaveCount(0);
+  const main = page.getByRole("main", { name: "Thread" });
+  if (isMobile) await expect(main).toBeHidden();
+  else {
+    await expect(main.getByLabel("Message composer")).toBeVisible();
+    const bounds = (await main.boundingBox())!;
+    expect((await page.locator("#workspace-resource-view").boundingBox())!.x).toBeGreaterThanOrEqual(bounds.x + bounds.width);
+    await expect(main).toBeVisible();
+  }
   const frame = page.frameLocator('iframe[title="Workspace"]');
   await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
   await expect(page.locator('iframe[title="Workspace"]')).toHaveAttribute("sandbox", /allow-same-origin/);
-  if (isMobile) await expect(sidebar).toBeHidden();
-  else expect((await sidebar.boundingBox())!.width).toBeCloseTo(width, 0);
+  await expect(sidebar).toBeVisible();
   await expect(page).toHaveURL(/resource=/);
   const resourceUrl = page.url();
   await page.screenshot({ path: testInfo.outputPath("workspace-view.png") });
-  if (isMobile) {
-    await page.getByRole("button", { name: "Toggle resources pane" }).click();
-    await expect(sidebar).toBeVisible();
-    await sidebar.getByRole("button", { name: "Close resources pane" }).click();
-  }
   await page.reload();
   await showing("Workspace");
   await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
-  await thread();
+  if (isMobile) await thread();
+  else await workspace.getByRole("tab", { name: "Resources", exact: true }).click();
   await expect(page.getByLabel("Message composer")).toBeVisible();
   await expect(page).not.toHaveURL(/resource=/);
   await page.goBack();
   await expect(page).toHaveURL(resourceUrl);
   await showing("Workspace");
   await page.goForward();
-  await showing("Thread");
-
-  await workspace.getByRole("tab", { name: "Resources", exact: true }).click();
+  if (isMobile) {
+    await expect(page.getByLabel("Message composer")).toBeVisible();
+    await page.goBack();
+    await workspace.getByRole("tab", { name: "Resources", exact: true }).click();
+  }
+  await showing("Resources");
   const index = workspace.getByRole("region", { name: "All resources" });
   await index.getByRole("searchbox", { name: "Find a resource" }).fill("octo/app");
   await expect(index.getByRole("link")).toHaveCount(1);
   await index.getByRole("link", { name: /octo\/app#7/ }).click({ modifiers: ["ControlOrMeta"] });
   await showing("Resources");
-  await expect(tabs).toHaveCount(4);
+  await expect(tabs).toHaveCount(3);
   expect(context.pages()).toHaveLength(1);
   await workspace.getByRole("tab", { name: PR, exact: true }).click();
   await showing(PR);
   await expect(workspace.getByRole("heading", { name: PR })).toBeVisible();
   await workspace.getByRole("button", { name: `Close ${PR}`, exact: true }).click();
-  await expect(tabs).toHaveCount(3);
+  await expect(tabs).toHaveCount(2);
   if (!isMobile) {
     await page.keyboard.press("Alt+Shift+t");
     await showing(PR);
-    await expect(tabs).toHaveCount(4);
-    await page.keyboard.press("Alt+w");
     await expect(tabs).toHaveCount(3);
+    await page.keyboard.press("Alt+w");
+    await expect(tabs).toHaveCount(2);
   }
-  await thread();
   await workspace.getByRole("button", { name: "Close Workspace", exact: true }).click();
-  await showing("Thread");
+  if (isMobile) await thread();
+  await expect(page.getByRole("tab", {name:"Thread", exact:true})).toHaveCount(0);
   await expect(page.getByLabel("Message composer")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
@@ -116,9 +122,10 @@ test("resource actions send work into the conversation and views have visible na
     await route.continue();
   });
   await quick.getByRole("button", { name: "Babysit", exact: true }).click();
-  await showing("Thread");
+  if (!isMobile) await showing(PR);
   await expect(page.getByRole("main", { name: "Thread" }).getByText(/until it is merged/).first()).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "waiting to sync" })).toBeVisible();
+  if (isMobile) await page.goBack();
   const prTab = workspace.getByRole("tab", { name: PR, exact: true });
   await prTab.hover();
   const beforeAck = (await prTab.boundingBox())!;
@@ -132,18 +139,18 @@ test("resource actions send work into the conversation and views have visible na
   await expect(page.getByLabel("Message composer")).toHaveValue(/^Stack a new pull request/);
   await expect(page.getByLabel("Message composer")).toBeFocused();
   await page.getByLabel("Message composer").fill("");
-  // Navigating a resource link in the current tab adds a real back/forward history.
-  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  if (isMobile) await page.goBack();
+  await workspace.getByRole("button", {name:"Actions for " + PR}).click();
+  await expect(page.getByRole("menuitem", { name: /Reload view/ })).toBeEnabled();
+  await expect(page.getByRole("menuitem", { name: /Open in browser tab/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await workspace.getByRole("tab", {name:"Resources", exact:true}).click();
   await link(/Workspace/).click();
   await showing("Workspace");
-  const toolbar = workspace.getByRole("toolbar", { name: "View navigation" });
-  await toolbar.getByRole("button", { name: "Back", exact: true }).click();
+  await workspace.getByRole("tab", {name:PR, exact:true}).click();
   await showing(PR);
-  await toolbar.getByRole("button", { name: "Forward", exact: true }).click();
-  await showing("Workspace");
-  await expect(toolbar.getByRole("button", { name: "Reload view" })).toBeEnabled();
-  await expect(toolbar.getByRole("button", { name: "Open in browser tab" })).toBeVisible();
-  await thread();
+  if (isMobile) await thread();
+  else await workspace.getByRole("tab", {name:"Resources", exact:true}).click();
   if (!isMobile) {
     await sidebar.getByRole("button", { name: "Actions for octo/app#7", exact: true }).click();
     await expect(page.getByRole("menuitem", { name: /^Resolve/ })).toBeVisible();
@@ -163,4 +170,45 @@ test("an attached file opens its actual text as a safe workspace view", async ({
   const frame = page.frameLocator('iframe[title="note.txt"]');
   await expect(frame.getByText("<h1>File body</h1>", { exact: true })).toBeVisible();
   await expect(frame.getByRole("heading", { name: "File body", exact: true })).toHaveCount(0);
+});
+
+test("attach and reuse resources without starting a run or losing the draft", async ({ page, isMobile }) => {
+  test.skip(isMobile, "Desktop split workspace");
+  await signInAs(page, `references-${Date.now()}`);
+  await send(page, "Quarterly planning");
+  const log = page.getByRole("log", { name: "Conversation" });
+  await expect(log).toContainText("Simulated reply");
+  const composer = page.getByLabel("Message composer");
+  await composer.fill("Compare these");
+  const pane = page.getByRole("complementary", { name: "Resources" });
+  const add = pane.getByRole("button", { name: "Add resource" });
+  await add.click();
+  await page.getByRole("menuitem", { name: /Other resource/ }).click();
+  await pane.getByRole("textbox", { name: "Other resource" }).fill("Board meeting");
+  await pane.getByRole("button", { name: "Attach", exact: true }).click();
+  await expect(pane.getByRole("link", { name: /Board meeting/ })).toBeVisible();
+  await add.click();
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("menuitem", { name: /Upload files/ }).click();
+  await (await chooser).setFiles({ name: "orders.csv", mimeType: "text/csv", buffer: Buffer.from("order,total\nA,321") });
+  await expect(pane.getByRole("link", { name: /orders.csv/ })).toBeVisible();
+  await page.reload();
+  await expect(pane.getByRole("link", { name: /Board meeting/ })).toBeVisible();
+  await expect(composer).toHaveValue("Compare these");
+  await expect(log).not.toContainText("orders.csv");
+  await pane.getByRole("link", { name: /Board meeting/ }).click();
+  const quick = pane.getByRole("group", { name: "Quick actions" });
+  await expect(quick.locator("[data-a2ui-surface]").getByRole("button", { name: "Add to message" })).toBeVisible();
+  await expect(pane.locator("iframe")).toHaveCount(0);
+  await pane.getByRole("tab", { name: "Resources", exact: true }).click();
+  await pane.getByRole("link", { name: /orders.csv/ }).click();
+  await expect(page.getByRole("cell", { name: "321" })).toBeVisible();
+  await page.getByRole("button", { name: "Actions for orders.csv" }).click();
+  await page.getByRole("menuitem", { name: /Add to message/ }).click();
+  await expect(composer).toHaveValue(/^Compare these\s+@upload:upl_\w+\/orders.csv /);
+  const search = page.getByRole("searchbox", { name: "Find a thread" });
+  await search.fill("not present");
+  await expect(page.getByText("No matching threads.")).toBeVisible();
+  await search.fill("planning");
+  await expect(page.getByRole("region", { name: "Thread matches" }).getByRole("button", { name: /Quarterly planning/ })).toBeVisible();
 });

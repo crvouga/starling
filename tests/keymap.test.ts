@@ -202,8 +202,8 @@ describe("IDE-conventional shortcuts", () => {
     expect(getAction("palette.open")?.shortcuts).toEqual(["mod+k", "mod+shift+p", "f1"]);
     expect(first("threads.switcher")).toBe("mod+p");
     expect(first("thread.new")).toBe("mod+n");
-    expect(first("view.toggleThreads")).toBe("mod+b");
-    expect(first("view.toggleResources")).toBe("mod+alt+b");
+    expect(first("view.toggleThreads")).toBeUndefined();
+    expect(first("view.toggleResources")).toBeUndefined();
     expect(first("app.settings")).toBe("mod+,");
     expect(first("composer.steer")).toBe("mod+enter");
     expect(first("thread.next")).toBe("alt+arrowdown");

@@ -1,17 +1,21 @@
+import { useContext } from "react";
+import { ReferenceContext } from "./Reference.tsx";
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent } from "react";
 import { ListBox, Surface } from "@heroui/react";
-import { PromptInput } from "@heroui-pro/react/prompt-input";
-import { AtSign, CircleAlert, Cpu, Gauge, LoaderCircle, Paperclip, Pencil, Send, X } from "lucide-react";
+import { AtSign, CircleAlert, Cpu, Gauge, LoaderCircle, Paperclip, Pencil, Send, Square, X } from "lucide-react";
 import { findActiveMentionAtCursor, parseMessageMentions, type MentionKind } from "../../domain/mentions.ts";
 import type { QueuedCommand } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { formatUploadRef, parseUploadRef } from "../../domain/uploads.ts";
+import { WORKERS_AI_EVALUATED_CANDIDATES, resolveWorkersAiModelSpec } from "../../domain/ai-config.ts";
+import { acceptsDrop, dragModel, droppedText, referenceFor } from "../workspace-drag.ts";
+import type { ThreadSummary } from "../../domain/thread.ts";
+import { describeResource, type ResourceAssociation } from "../../domain/resources.ts";
 import { api } from "../api.ts";
 import { ResourceTypeIcon } from "../ui/icons.tsx";
 
 /**
- * The thread composer: HeroUI Pro `PromptInput` (shell, autosizing text area, toolbar, send/stop
- * button) with `PromptInput.Queue` for follow-ups waiting on the active run.
+ * Drafts, attachments and follow-ups for the active thread.
  *
  * - Enter sends, or queues while a run is active; ⌘/Ctrl+Enter steers the active run.
  * - `@` opens suggestions for models, effort, repos, files and emulators.
@@ -21,6 +25,11 @@ import { ResourceTypeIcon } from "../ui/icons.tsx";
  */
 export interface ChatComposerProps {
   readonly draft: string;
+  readonly context: string;
+  readonly onContextChange: (value: string) => void;
+  readonly threads: ReadonlyMap<string, ThreadSummary>;
+  readonly model?: string;
+  readonly resources: readonly ResourceAssociation[];
   readonly onDraftChange: (value: string) => void;
   readonly running: boolean;
   readonly sending: boolean;
@@ -50,14 +59,7 @@ interface MentionSuggestion {
   readonly detail: string;
 }
 
-const STATIC_FILE_SUGGESTIONS: readonly string[] = [
-  "examples/commerce-demo/src/app.ts",
-  "examples/commerce-demo/mockingbird.json",
-  "package.json",
-  "README.md",
-];
-
-const STATIC_EMULATOR_SUGGESTIONS: readonly string[] = ["postgres", "aws", "stripe", "resend", "redis"];
+const SERVICE_NAMES = ["postgres", "stripe", "aws", "resend"] as const;
 
 const MODEL_AND_EFFORT_SUGGESTIONS: readonly MentionSuggestion[] = [
   { token: "@model:deepseek-v4-flash", kind: "model", detail: "Default Workers AI model (1M ctx)" },
@@ -69,11 +71,13 @@ const MODEL_AND_EFFORT_SUGGESTIONS: readonly MentionSuggestion[] = [
 ];
 
 export function ChatComposer(props: ChatComposerProps) {
+  const {workspace}=useContext(ReferenceContext);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
-  const [dragging, setDragging] = useState(false);
+  const [dragging, setDragging] = useState<"files" | "context" | null>(null);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [uploads, setUploads] = useState<readonly UploadState[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepth = useRef(0);
@@ -105,29 +109,48 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const insertContext = (text: string) => {
+    if (!text) return;
+    const tokens = parseMessageMentions(text).mentions.map(m => m.raw);
+    if (tokens.length && tokens.join(" ") === text) {
+      const existing = parseMessageMentions(props.context).mentions;
+      const replaceModel = tokens.some(t => t.startsWith("@model:"));
+      const keep = existing.filter(m => !replaceModel || m.kind !== "model");
+      props.onContextChange([...new Set([...keep.map(m => m.raw), ...tokens])].join(" "));
+      if (replaceModel) props.onDraftChange(props.draft.replace(/(^|\s)@model:\S+/g, "$1").trimEnd());
+      focusAt(props.draft.length);
+    } else {
+      const el = textarea();
+      const start = el?.selectionStart ?? props.draft.length;
+      props.onDraftChange(props.draft.slice(0, start) + text + props.draft.slice(el?.selectionEnd ?? start));
+      focusAt(start + text.length);
+    }
+    setModelsOpen(false);
+    setMentionDismissed(true);
+  };
   const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e.dataTransfer)) return;
     e.preventDefault();
     dragDepth.current += 1;
-    setDragging(true);
+    setDragging(e.dataTransfer.types.includes("Files") ? "files" : "context");
   };
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e.dataTransfer)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   };
   const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e.dataTransfer)) return;
     dragDepth.current = Math.max(0, dragDepth.current - 1);
-    if (dragDepth.current === 0) setDragging(false);
+    if (dragDepth.current === 0) setDragging(null);
   };
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e.dataTransfer)) return;
     e.preventDefault();
     dragDepth.current = 0;
-    setDragging(false);
-    attachFiles(Array.from(e.dataTransfer.files));
+    setDragging(null);
+    if (e.dataTransfer.files.length) attachFiles(Array.from(e.dataTransfer.files));
+    else insertContext(droppedText(e.dataTransfer, props.threads, props.resources,workspace));
   };
   const onPasteCapture = (e: ClipboardEvent<HTMLDivElement>) => {
     const files = Array.from(e.clipboardData?.files ?? []);
@@ -136,10 +159,13 @@ export function ChatComposer(props: ChatComposerProps) {
     attachFiles(files);
   };
 
-  // PromptInput.TextArea keeps its own ref for autosizing; reach the element through the wrapper.
   const textarea = () => wrapperRef.current?.querySelector("textarea") ?? null;
+  // A drop can schedule focus just before the user types a new mention.
+  const focusGeneration = useRef(0);
   const focusAt = (pos?: number) => {
+    const generation = ++focusGeneration.current;
     requestAnimationFrame(() => {
+      if (generation !== focusGeneration.current) return;
       const ta = textarea();
       if (!ta) return;
       ta.focus();
@@ -149,35 +175,47 @@ export function ChatComposer(props: ChatComposerProps) {
     });
   };
 
+  // A remounted composer must not replay a focus request from a different thread.
+  const previousFocus = useRef(props.focusSeq);
   useEffect(() => {
-    if (!props.focusSeq) return;
+    if (previousFocus.current === props.focusSeq) return;
+    previousFocus.current = props.focusSeq;
     setMentionDismissed(false);
     focusAt();
   }, [props.focusSeq]);
 
-  const parsedMentions = useMemo(() => parseMessageMentions(props.draft), [props.draft]);
+  const parsedMentions = useMemo(() => parseMessageMentions(props.draft + "\n" + props.context), [props.draft, props.context]);
   const activeMention = useMemo(
     () => (mentionDismissed ? null : findActiveMentionAtCursor(props.draft, cursorPos)),
     [props.draft, cursorPos, mentionDismissed],
   );
   const suggestions = useMemo<MentionSuggestion[]>(() => {
     if (!activeMention) return [];
+    const attached = props.resources.flatMap((resource) => {
+      const token = referenceFor(resource);
+      if (!token) return [];
+      const mention = parseMessageMentions(token).mentions[0];
+      return mention ? [{ token, kind: mention.kind, detail: describeResource(resource) }] : [];
+    });
     const all: MentionSuggestion[] = [
-      ...MODEL_AND_EFFORT_SUGGESTIONS,
-      ...props.availableRepos.map((repo) => ({ token: `@repo:${repo.fullName}`, kind: "repo" as const, detail: "GitHub repository" })),
-      ...STATIC_FILE_SUGGESTIONS.map((p) => ({ token: `@file:${p}`, kind: "file" as const, detail: "File resource" })),
-      ...STATIC_EMULATOR_SUGGESTIONS.map((s) => ({
-        token: `@emulator:${s}`,
-        kind: "emulator" as const,
-        detail: "Emulated dependency (stable URL)",
+      ...attached,
+      ...workspace.query({text:activeMention.query,limit:100}).flatMap(node => {
+        if (node.resourceId && props.resources.some(item => item.id===node.resourceId)) return [];
+        const kind=parseMessageMentions(node.reference).mentions[0]?.kind;
+        return kind ? [{token:node.reference,kind,detail:node.displayName}] : [];
+      }),
+      ...SERVICE_NAMES.map((name) => ({
+        token: `@${activeMention.query.startsWith("emulator:") ? "emulator" : "service"}:${name}`,
+        kind: "service" as const, detail: "Emulated service",
       })),
+      ...props.availableRepos.map((repo) => ({ token: `@repo:${repo.fullName}`, kind: "repo" as const, detail: "GitHub repository" })),
+      ...MODEL_AND_EFFORT_SUGGESTIONS,
     ];
     const q = activeMention.query;
-    if (!q) return all.slice(0, 8);
-    return all
-      .filter((s) => s.token.toLowerCase().includes(q) || s.detail.toLowerCase().includes(q) || s.kind.startsWith(q))
-      .slice(0, 8);
-  }, [activeMention, props.availableRepos]);
+    const unique = Array.from(new Map(all.map((s) => [s.token, s])).values());
+    if (unique.some((s) => s.token.toLowerCase() === "@" + q)) return [];
+    return unique.filter((s) => s.token.toLowerCase().includes(q) || s.detail.toLowerCase().includes(q) || s.kind.startsWith(q) || workspace.resolve(s.token)?.type.startsWith(q)).slice(0, 8);
+  }, [activeMention, props.availableRepos, props.resources, workspace]);
 
   useEffect(() => setMentionIndex(0), [activeMention?.query]);
 
@@ -199,9 +237,10 @@ export function ChatComposer(props: ChatComposerProps) {
     focusAt(next.length);
   };
 
-  // Runs before PromptInput's own Enter-to-submit, so suggestions and ⌘Enter win.
+  // Suggestions and steering take precedence over ordinary submission.
   const onKeyDownCapture = (e: KeyboardEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).tagName !== "TEXTAREA") return;
+    if (modelsOpen && e.key === "Escape") { e.stopPropagation(); setModelsOpen(false); return; }
+    if (e.nativeEvent.isComposing || (e.target as HTMLElement).tagName !== "TEXTAREA") return;
     const take = () => {
       e.preventDefault();
       e.stopPropagation();
@@ -217,7 +256,12 @@ export function ChatComposer(props: ChatComposerProps) {
     }
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       take();
-      if (props.draft.trim() && !props.sending && !uploading) props.onSend(props.running ? "steer" : "send");
+      if ((props.draft.trim() || props.context) && !props.sending && !uploading) props.onSend(props.running ? "steer" : "send");
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
+      take();
+      if (canSend) props.onSend(props.running ? "queue" : "send");
       return;
     }
     if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -226,7 +270,8 @@ export function ChatComposer(props: ChatComposerProps) {
     }
   };
 
-  const canSend = props.draft.trim().length > 0 && !props.sending && !uploading;
+  const stopping = props.running && !(props.draft.trim() || props.context);
+  const canSend = (props.draft.trim() || props.context).length > 0 && !props.sending && !uploading;
   return (
     <div
       ref={wrapperRef}
@@ -245,7 +290,7 @@ export function ChatComposer(props: ChatComposerProps) {
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-accent bg-background/90 text-sm font-medium text-accent"
         >
-          <Paperclip className="size-4" /> Drop files to attach them
+          <Paperclip className="size-4" /> {dragging === "files" ? "Drop files to attach them" : "Drop to add to your message"}
         </div>
       )}
       {uploads.length > 0 && (
@@ -278,7 +323,19 @@ export function ChatComposer(props: ChatComposerProps) {
           e.currentTarget.value = "";
         }}
       />
-      {suggestions.length > 0 && (
+      {modelsOpen && (
+        <div role="group" aria-label="Models" className="absolute bottom-full left-0 z-30 mb-2 max-h-[42dvh] w-80 max-w-full overflow-auto rounded-xl border border-border bg-surface p-2 shadow-lg">
+          <p className="px-2 py-1 text-xs text-muted">Choose or drag a model for this message</p>
+          {WORKERS_AI_EVALUATED_CANDIDATES.map(model => (
+            <button key={model.id} draggable onDragStart={e => dragModel(e.dataTransfer, model.id)}
+              onClick={() => insertContext("@model:" + model.id)}
+              className="flex w-full items-center justify-between rounded-lg p-2 text-left text-sm hover:bg-default">
+              {model.displayName}<span className="text-xs text-muted">{Math.round(model.contextWindowTokens / 1024)}K</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {!modelsOpen && suggestions.length > 0 && (
         <Surface className="absolute right-0 bottom-full left-0 z-30 mb-2 max-h-[40dvh] overflow-y-auto rounded-2xl border border-border p-1.5 shadow-lg md:max-h-72">
           <ListBox
             aria-label="Resource mention suggestions"
@@ -299,111 +356,91 @@ export function ChatComposer(props: ChatComposerProps) {
               >
                 <span className="inline-flex min-w-0 items-center gap-2.5">
                   <MentionKindIcon kind={s.kind} />
-                  <span className="truncate font-mono text-sm font-medium md:text-xs">{s.token}</span>
+                  <span className="truncate font-mono text-sm font-medium md:text-xs">{s.kind==="ref" || s.kind==="thread" ? s.detail : s.token}</span>
                 </span>
-                <span className="hidden shrink-0 text-xs text-muted sm:inline">{s.detail}</span>
+                <span className="hidden max-w-48 truncate text-xs text-muted sm:inline">{workspace.resolve(s.token)?.type ?? s.detail}</span>
               </ListBox.Item>
             ))}
           </ListBox>
         </Surface>
       )}
 
-      <PromptInput
-        value={props.draft}
-        onValueChange={(value) => {
-          props.onDraftChange(value);
-          setMentionDismissed(false);
-        }}
-        onSubmit={() => {
-          if (props.draft.trim() && !props.sending && !uploading) props.onSend(props.running ? "queue" : "send");
-        }}
-        onStop={props.onInterrupt}
-        status={props.running ? "streaming" : "ready"}
-        allowSubmitWhileRunning
-        lockInputOnRun={false}
-        isPending={props.sending}
-      >
+      <div className="mx-auto max-w-3xl rounded-2xl border border-border bg-background p-2 shadow-sm focus-within:border-accent/60 [&_button]:shrink-0 [&_button]:rounded-lg [&_button]:p-2 [&_button:hover]:bg-default [&_button:disabled]:opacity-45 [&_svg]:size-4">
         {props.queued.length > 0 && (
-          <PromptInput.Queue aria-label="Queued messages" actionsVisibility="hover">
-            <PromptInput.Queue.List>
-              {props.queued.map((cmd) => (
-                <PromptInput.Queue.Item key={cmd.id} value={cmd.id}>
-                  <PromptInput.Queue.Item.Body>
-                    <PromptInput.Queue.Item.Content title={cmd.text}>{cmd.text}</PromptInput.Queue.Item.Content>
-                  </PromptInput.Queue.Item.Body>
-                  <PromptInput.Queue.Item.Actions>
-                    <PromptInput.Queue.Item.Steer aria-label={`Send now: ${cmd.text}`} onPress={() => props.onSendQueuedNow(cmd)} />
-                    <PromptInput.Queue.Item.Action
-                      aria-label={`Edit queued message: ${cmd.text}`}
-                      onPress={() => props.onEditQueued(cmd)}
-                    >
-                      <Pencil />
-                    </PromptInput.Queue.Item.Action>
-                    <PromptInput.Queue.Item.Remove
-                      aria-label={`Remove queued message: ${cmd.text}`}
-                      onPress={() => props.onCancelQueued(cmd)}
-                    />
-                  </PromptInput.Queue.Item.Actions>
-                </PromptInput.Queue.Item>
-              ))}
-            </PromptInput.Queue.List>
-          </PromptInput.Queue>
+          <ul aria-label="Queued messages" className="max-h-32 overflow-auto border-b border-border">
+            {props.queued.map((cmd) => (
+              <li key={cmd.id} className="flex items-center gap-1 px-2 text-sm">
+                <span className="flex-1 truncate" title={cmd.text}>{cmd.text}</span>
+                <button aria-label={`Send now: ${cmd.text}`} onClick={() => props.onSendQueuedNow(cmd)}><Send /></button>
+                <button aria-label={`Edit queued message: ${cmd.text}`} onClick={() => props.onEditQueued(cmd)}><Pencil /></button>
+                <button aria-label={`Remove queued message: ${cmd.text}`} onClick={() => props.onCancelQueued(cmd)}><X /></button>
+              </li>
+            ))}
+          </ul>
         )}
-        <PromptInput.Shell className="shadow-sm [--field-background:var(--background)] [--field-border-focus:color-mix(in_oklab,var(--accent)_55%,var(--border))] [--field-border-hover:var(--border)] [--field-border:var(--border)] [--field-focus:var(--background)]">
-          <PromptInput.Content>
-            <PromptInput.TextArea
-              aria-label="Message composer"
-              placeholder={props.running ? "Steer or queue — @ to add a resource" : "Message — @ to add a resource"}
-              onSelect={(e) => setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-              onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-            />
-          </PromptInput.Content>
-          <PromptInput.Toolbar>
-            <PromptInput.ToolbarStart>
-              <PromptInput.Action aria-label="Attach files" tooltip="Attach files (or drop them here)" onPress={() => fileInputRef.current?.click()}>
-                <Paperclip />
-              </PromptInput.Action>
-              <PromptInput.Action aria-label="Add mention" tooltip="Mention a resource, model, or effort" onPress={insertMentionTrigger}>
-                <AtSign />
-              </PromptInput.Action>
-              <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+        <textarea
+          rows={2}
+          value={props.draft}
+          onChange={(e) => {
+            focusGeneration.current++;
+            props.onDraftChange(e.currentTarget.value);
+            setCursorPos(e.currentTarget.selectionStart);
+            setMentionDismissed(false);
+          }}
+          className="block max-h-[30dvh] min-h-14 w-full resize-none bg-transparent px-2 py-1 leading-6 outline-none [field-sizing:content] md:text-sm"
+          aria-label="Message composer"
+          placeholder={props.running ? "Steer or queue — @ to add a resource" : "Message — @ to add a resource"}
+          onSelect={(e) => setCursorPos(e.currentTarget.selectionStart)}
+        />
+        <div className="flex items-center gap-1">
+          <button aria-label="Attach files" title="Attach files or drop them here" onClick={() => fileInputRef.current?.click()}><Paperclip /></button>
+          <button aria-label="Add mention" title="Mention a resource, model, or effort" onClick={insertMentionTrigger}><AtSign /></button>
+          <button aria-label="Choose model" aria-expanded={modelsOpen} title={resolveWorkersAiModelSpec(parsedMentions.model ?? props.model).displayName}
+            onClick={() => setModelsOpen(!modelsOpen)} className="flex items-center gap-1 text-xs text-muted">
+            <Cpu /><span className="hidden lg:inline">{resolveWorkersAiModelSpec(parsedMentions.model ?? props.model).displayName.split(" ")[0]}</span>
+          </button>
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                 {parsedMentions.mentions.map((m, idx) => (
                   <span
                     key={`${m.raw}-${idx}`}
                     className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-default px-2 font-mono text-xs text-foreground"
                   >
                     <MentionKindIcon kind={m.kind} />
-                    <span>{m.kind === "upload" ? (parseUploadRef(m.value)?.name ?? m.raw) : m.raw}</span>
+                    <span className="max-w-40 truncate" title={m.raw}>{m.kind === "upload" ? (parseUploadRef(m.value)?.name ?? m.raw)
+                      : m.kind === "thread" ? props.threads.get(m.value)?.title ?? m.raw
+                      : m.kind === "ref" ? workspace.resolve(m.raw)?.displayName ?? props.resources.find(r => r.id === m.value)?.displayName ?? m.raw
+                      : m.kind === "model" ? resolveWorkersAiModelSpec(parsedMentions.model).displayName : m.raw}</span>
+                    <button aria-label={`Remove ${m.raw}`} className="!p-0.5" onClick={() => {
+                      const start = props.draft.indexOf(m.raw);
+                      if (start >= 0) props.onDraftChange(props.draft.slice(0, start) + props.draft.slice(start + m.raw.length).replace(/^ /, ""));
+                      else props.onContextChange(parseMessageMentions(props.context).mentions.filter(item => item.raw !== m.raw).map(item => item.raw).join(" "));
+                      focusAt(start < 0 ? props.draft.length : start);
+                    }}><X /></button>
                   </span>
                 ))}
               </div>
-            </PromptInput.ToolbarStart>
-            <PromptInput.ToolbarEnd>
-              {props.running && (
-                <PromptInput.Action
-                  aria-label="Steer"
-                  tooltip="Steer the current run (⌘↵)"
-                  isDisabled={!canSend}
-                  onPress={() => props.onSend("steer")}
-                >
-                  <Send />
-                </PromptInput.Action>
-              )}
-              <PromptInput.Send
-                isDisabled={props.sending || (uploading && Boolean(props.draft.trim())) || (!props.running && !props.draft.trim())}
-                aria-label={props.running ? (props.draft.trim() ? "Queue" : "Stop active run") : "Send"}
-                data-shortcut={props.running && !props.draft.trim() ? "run.stop" : undefined}
-              />
-            </PromptInput.ToolbarEnd>
-          </PromptInput.Toolbar>
-        </PromptInput.Shell>
-      </PromptInput>
+          {props.running && !stopping && (
+            <button aria-label="Steer" disabled={!canSend} onClick={() => props.onSend("steer")}>Steer</button>
+          )}
+          <button
+            disabled={stopping ? props.sending : !canSend}
+            aria-label={stopping ? "Stop active run" : props.running ? "Queue" : "Send"}
+            data-shortcut={stopping ? "run.stop" : undefined}
+            className="flex items-center gap-2 bg-accent text-sm text-accent-foreground hover:!bg-accent/90"
+            onClick={() => stopping ? props.onInterrupt() : props.onSend(props.running ? "queue" : "send")}
+          >
+            {stopping ? <Square /> : <>{props.running && "Queue"}<Send /></>}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
 
 function MentionKindIcon({ kind }: { kind: MentionKind }) {
   switch (kind) {
+    case "thread": return <ResourceTypeIcon type="agent_session" />;
+    case "ref": return <ResourceTypeIcon type="custom" />;
     case "model":
       return <Cpu aria-hidden="true" className="size-4 shrink-0 text-muted" />;
     case "effort":
@@ -414,6 +451,9 @@ function MentionKindIcon({ kind }: { kind: MentionKind }) {
       return <ResourceTypeIcon type="github_pr" />;
     case "issue":
       return <ResourceTypeIcon type="github_issue" />;
+    case "resource": return <ResourceTypeIcon type="custom" />;
+    case "process": return <ResourceTypeIcon type="process" />;
+    case "folder": return <ResourceTypeIcon type="folder" />;
     case "file":
     case "upload":
       return <ResourceTypeIcon type="artifact" />;

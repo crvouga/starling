@@ -1,6 +1,8 @@
+import { ResourceAssociationSchema, ResourceRemoveSchema, ResourceUpdateSchema } from "./resource-actions.ts";
+import { ThreadManagementSchema } from "./thread-management.ts";
+import { ModelManagementSchema } from "./model-management.ts";
 import { z } from "zod";
 import type { ExecutionTarget, MachineAccess } from "./compute.ts";
-import type { ResourceAssociation } from "./resources.ts";
 
 /**
  * The entire User ↔ Thread Durable Object protocol.
@@ -19,11 +21,24 @@ const opId = z.string().min(1).max(128);
 /** Thread → User operations (the User DO owns all relational application metadata). */
 export const ThreadToUserOpSchema = z.discriminatedUnion("kind", [
   z.object({
+    kind: z.literal("thread_manage"), opId, threadId: z.string(), request: ThreadManagementSchema,
+  }),
+  z.object({
+    kind: z.literal("resource_update"), opId, threadId: z.string(), request: ResourceUpdateSchema,
+  }),
+  z.object({
+    kind: z.literal("model_manage"),
+    opId,
+    threadId: z.string(),
+    request: ModelManagementSchema,
+  }),
+  z.object({
     kind: z.literal("reserve_run"),
     opId,
     threadId: z.string(),
     runId: z.string(),
-    model: z.string(),
+    /** Omitted when the thread's current selection should be used. */
+    model: z.string().optional(),
     maxTokens: z.number().int().positive(),
   }),
   z.object({
@@ -86,11 +101,19 @@ export const ThreadToUserOpSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("set_title"), opId, threadId: z.string(), title: z.string().min(1).max(200) }),
   z.object({
     kind: z.literal("associate_resource"),
+    // Older deliveries only carried the destination thread.
+    sourceThreadId: z.string().min(1).optional(),
     opId,
     threadId: z.string(),
-    resource: z.custom<ResourceAssociation>((v) => typeof v === "object" && v !== null),
+    resource: ResourceAssociationSchema,
   }),
-  z.object({ kind: z.literal("remove_resource"), opId, threadId: z.string(), resourceId: z.string() }),
+  z.object({
+    kind: z.literal("remove_resource"),
+    opId,
+    threadId: z.string(),
+    sourceThreadId: z.string().min(1).optional(),
+    resourceId: ResourceRemoveSchema.shape.resourceId,
+  }),
   z.object({
     kind: z.literal("create_child_thread"),
     opId,
