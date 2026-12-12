@@ -12,7 +12,7 @@
   "scripts": {
     "start": "electron .",
     "start:local": "STARLING_URL=http://127.0.0.1:5173 electron .",
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.js\"",
     "dist": "electron-builder --publish never"
   },
   "dependencies": {
