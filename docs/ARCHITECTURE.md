@@ -164,7 +164,26 @@ Starting a named process with a port associates its preview resource automatical
 
 ## Agent runtime
 
-Workers AI (`env.AI`, default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`) is the only model provider. The agent loop runs in the `Thread` Durable Object, never inside a sandbox. Tools (`exec_command`, process and file tools, `sandbox_provision`, `thread_*`, `resource_*`, `github_*`, Mockingbird) are Zod-validated and tenant-authorized. Execution tools go through `SandboxSession.use`, which acquires/renews a lease and restores a checkpoint on demand, and relocates the sandbox transparently if its environment disappears. User metadata changes go through `ThreadToUserOp`s.
+Workers AI (`env.AI`, default `@cf/deepseek-ai/deepseek-v4.1-flash-1017`) is the built-in model provider.
+
+**User model endpoints.** A user can add OpenAI-compatible endpoints in Settings → Models. The data is stored in two places:
+- The `model_endpoints` table in the `User` DO, which replicates. It holds the name, base URL, enabled models and last check result.
+- `private_model_endpoint_keys`, which never replicates. It holds the API key, sealed with AES-GCM under `STARLING_VAULT_KEY` and bound to `(user, endpoint)`.
+
+A thread whose model is `endpoint:<id>/<model>` works like this:
+- At run start, after `reserve_run`, the `Thread` DO asks the `User` DO to `resolveModelEndpoint`. This returns the base URL and the decrypted key over DO RPC, and the key is never persisted elsewhere.
+- The `Thread` DO then drives the same agent loop through `createModelEndpointBinding` (`src/integrations/model-endpoint/client.ts`).
+- The run makes no Workers AI fallback, and its Starling cost is $0.
+
+The client rejects the following:
+- non-HTTPS URLs, and private, reserved or local addresses;
+- redirects;
+- slow headers and idle streams;
+- oversized bodies, malformed or truncated streams, and empty answers.
+
+Each failure becomes a classified `ModelEndpointError`. Rate limits, 5xx responses and dropped connections are marked retryable, and the loop retries them. Other errors fail the run with `MODEL_ENDPOINT_ERROR` and the provider's own message, with the key removed. The run does not end as "Done". A removed endpoint fails with `MODEL_ENDPOINT_NOT_FOUND`, and a disabled model with `MODEL_ENDPOINT_MODEL_DISABLED`. Thread titles for these threads come from the same endpoint.
+
+The agent loop runs in the `Thread` Durable Object, never inside a sandbox. Tools (`exec_command`, process and file tools, `sandbox_provision`, `thread_*`, `resource_*`, `github_*`, Mockingbird) are Zod-validated and tenant-authorized. Execution tools go through `SandboxSession.use`, which acquires/renews a lease and restores a checkpoint on demand, and relocates the sandbox transparently if its environment disappears. User metadata changes go through `ThreadToUserOp`s.
 
 **Brokered Git.** Sandboxes never hold GitHub credentials. Clone downloads a tarball with the user's token inside the Worker and unpacks it into the sandbox; push reads changed files from the sandbox and commits through the GitHub Git Data API (`src/worker/git-broker.ts`; at most 300 files and 5 MiB per file per push).
 
@@ -185,7 +204,7 @@ An existing HTTP API triggers threads: `POST /api/automation/threads` with `Auth
 1. runtime import cycles in `src/` (type-only imports are erased and ignored);
 2. a non-pure `src/domain/` (no `node:`, `cloudflare:`, framework, network or `src/*` imports);
 3. raw colors outside the theme; competing database/queue/state/AI dependencies;
-4. exclusive Workers AI and Clerk usage; no integrated viewers;
+4. Workers AI built in, user model endpoints only through `src/integrations/model-endpoint/` (endpoint keys stay in `user-store.ts`, and the resolve and vault calls are kept out of sync, agent tools and web), exclusive Clerk usage, and no integrated viewers;
 5. replication-boundary exports and the canonical vocabulary/glossary;
 6. any Durable Object class beyond `User`, `Thread`, `ComputeHost`, any wrangler binding/migration for others, and D1/KV/Hyperdrive/Queues/Vectorize/etc. bindings;
 7. Cloudflare/HTTP-framework imports inside the host-agnostic runtimes and stores, and the User DO importing agent or sandbox-session code.
@@ -197,6 +216,7 @@ An existing HTTP API triggers threads: `POST /api/automation/threads` with `Auth
 Decisions:
 
 - **Cloudflare Agents SDK is not adopted.** Its state sync and WebSocket model would compete with the single sync protocol the browser database already uses, and `ThreadRuntime`/`UserRuntime` already provide what we would use it for (hibernating sockets, alarms, durable outboxes) while staying host-agnostic and testable in `World`.
+- **User model endpoints use the OpenAI chat-completions format and an API key, not subscription sign-in.** The major providers do not allow third-party hosted apps to use consumer chat subscriptions. A plain endpoint plus key works with every OpenAI-compatible provider and keeps billing between the user and that provider.
 - **No D1/Redis/queues/extra DOs.** Cross-object delivery is a durable outbox plus idempotent ops, not a workflow engine.
 - **Approvals provide gate parity only**: approval cards gate the same mutating tools as before; this architecture adds no new approval policy.
 
