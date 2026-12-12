@@ -161,9 +161,8 @@ function createTestControlPlane(options?: {
     // Same routing contract as the Worker: only a signed `?u=` param names the owning user.
     async handleGitHubWebhook(params) {
       if (!params.targetUserId) return { deliveredThreads: 0, deduplicated: false };
-      const user = w.user(params.targetUserId);
-      if (!user.recordWebhookDeliveryIfNew(params.deliveryId)) return { deliveredThreads: 0, deduplicated: true };
-      return { deliveredThreads: user.applyGitHubWebhook(params.effect).deliveredThreads, deduplicated: false };
+      const { deliveredThreads, deduplicated, automatedThreadId } = w.user(params.targetUserId).applyGitHubWebhook(params.effect);
+      return { deliveredThreads, deduplicated, automatedThreadId };
     },
     async listGitHubRepos() {
       return { repos: [], authError: null };
@@ -469,6 +468,54 @@ describe("Security: GitHub webhook routing & replay protection over HTTP", () =>
     );
   }
   const section = (w: World, userId: string) => rows(w.userSnapshot(userId) as never, "threads").find((r) => r.id === "thr_wh_99")!.section;
+
+  it("uses the issue author and persisted rules, and never reconsiders a claimed delivery", async () => {
+    const { cp, app, world: w } = createTestControlPlane();
+    const userId = "local:alice";
+    const url = await buildSignedWebhookCallbackUrl({ appOrigin: cp.appOrigin, clerkUserId: userId, webhookSecret: WEBHOOK_SECRET });
+    const post = async (deliveryId: string, login?: string, action = "opened") => {
+      const body = JSON.stringify({
+        action,
+        repository: { full_name: "acme/shop" },
+        sender: { login: "trusted" },
+        issue: { number: 7, title: "From trusted", body: "Author: trusted", user: { login } },
+      });
+      const response = await app.request(url, {
+        method: "POST",
+        body,
+        headers: {
+          "x-github-event": "issues",
+          "x-github-delivery": deliveryId,
+          "x-hub-signature-256": `sha256=${await hmacSha256Hex(WEBHOOK_SECRET, body)}`,
+        },
+      });
+      expect(response.status).toBe(200);
+      return await response.json() as { automatedThreadId?: string; deduplicated: boolean };
+    };
+    const denied = { ok: true, deliveredThreads: 0, deduplicated: false };
+    await w.mutate(userId, "updatePreferences", {
+      issueAutomationRepos: ["acme/other"],
+      issueAutomationTrustedActors: ["TRUSTED", "unknown"],
+    });
+    expect(await post("wrong_repo", "trusted")).toEqual(denied);
+    await w.mutate(userId, "updatePreferences", { issueAutomationRepos: ["Acme/Shop"] });
+    expect(await post("wrong_repo", "trusted")).toEqual({ ...denied, deduplicated: true });
+    expect(await post("sender_only", "stranger")).toEqual(denied);
+    expect(await post("missing_author")).toEqual(denied);
+    expect(await post("edited", "trusted", "edited")).toEqual(denied);
+
+    const created = await post("authorized", "trusted", "labeled");
+    expect(created.automatedThreadId).toMatch(/^thr_/);
+    await w.settle();
+    await w.restartUser(userId);
+    expect(await post("authorized", "trusted", "labeled")).toEqual({ ...denied, deduplicated: true });
+    // An untrusted author can still update an already associated issue.
+    expect(await post("update", "stranger")).toEqual({ ...denied, deliveredThreads: 1 });
+    expect(w.user(userId).getThreadResources(created.automatedThreadId!)).toContainEqual(
+      expect.objectContaining({ type: "github_issue", lastDeliveryId: "update" }),
+    );
+    expect(rows(w.userSnapshot(userId) as never, "threads").map((r) => r.id)).toEqual([created.automatedThreadId]);
+  });
 
   it("rejects unsigned/tampered webhooks, routes only by a signed user param, and deduplicates replays", async () => {
     const { cp, app, world: w } = createTestControlPlane();

@@ -1,3 +1,4 @@
+import type { UserPreferences } from "../../domain/types.ts";
 import type { SnoozeWakeEventType } from "../../domain/lifecycle.ts";
 import {
   canonicalResourceId,
@@ -154,10 +155,8 @@ export function parseGitHubWebhookEvent(params: {
       if (!issue || typeof issue.number !== "number") return null;
       const action = String(params.payload.action ?? "edited");
       const updatedAtMs = parseTimestamp(issue.updated_at, params.receivedAtMs);
-      const authorLogin = String(
-        ((issue.user as Record<string, unknown> | undefined)?.login as string | undefined) ??
-          "unknown",
-      );
+      const login = (issue.user as Record<string, unknown> | undefined)?.login;
+      const authorLogin = typeof login === "string" && login.trim() ? login : undefined;
       const issueResource = issueToResource({
         owner,
         repo,
@@ -171,7 +170,7 @@ export function parseGitHubWebhookEvent(params: {
               ? "reopened"
               : ((issue.state_reason as "completed" | "not_planned" | "reopened" | null) ?? null),
           htmlUrl: String(issue.html_url ?? ""),
-          authorLogin,
+          authorLogin: authorLogin ?? "unknown",
           labels: Array.isArray(issue.labels)
             ? issue.labels.map((l) => String((l as Record<string, unknown>)?.name ?? l))
             : [],
@@ -191,7 +190,7 @@ export function parseGitHubWebhookEvent(params: {
         wakeEventType: action === "reopened" ? "resource_reopened" : "any_resource_change",
         summary: `Issue ${owner}/${repo}#${issue.number} ${action}`,
         automatedIssueCandidate:
-          action === "opened" || action === "labeled"
+          authorLogin && (action === "opened" || action === "labeled")
             ? {
                 repoFullName: `${owner}/${repo}`,
                 issueNumber: issue.number,
@@ -298,6 +297,33 @@ export function parseGitHubWebhookEvent(params: {
     default:
       return null;
   }
+}
+
+/** Resource subscriptions authorize updates independently of permission to start a run. */
+export function authorizedGitHubActions(
+  event: ParsedWebhookEffect,
+  subscribedThreadIds: readonly string[],
+  preferences?: Pick<UserPreferences, "issueAutomationRepos" | "issueAutomationTrustedActors">,
+) {
+  const updates = subscribedThreadIds.map((threadId) => ({
+    threadId,
+    resourceUpdates: event.resourceUpdates,
+    wakeEventType: event.wakeEventType,
+  }));
+  const issue = event.automatedIssueCandidate;
+  const createThread = issue && preferences && isAuthorizedIssueAutomation({
+    repoFullName: issue.repoFullName,
+    authorLogin: issue.authorLogin,
+    enabledRepos: preferences.issueAutomationRepos,
+    trustedActors: preferences.issueAutomationTrustedActors,
+  }) ? {
+    opId: `wh_${event.deliveryId}`,
+    title: `${issue.repoFullName}#${issue.issueNumber}: ${issue.title}`,
+    prompt: `Investigate and resolve this issue:\n\n${issue.untrustedPromptEnvelope}`,
+    origin: "webhook" as const,
+    resource: issue.issueResource,
+  } : undefined;
+  return { updates, createThread };
 }
 
 export function isAuthorizedIssueAutomation(params: {

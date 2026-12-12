@@ -3,7 +3,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { delimited, workbook } from "../src/web/components/upload-table.ts";
-import { previewKind, UploadPreview, uploadUrl } from "../src/web/components/UploadPreview.tsx";
+import { uploadFormat, uploadUrl } from "../src/domain/views.ts";
+import { UploadPreview } from "../src/web/components/UploadPreview.tsx";
 import type { ResourceAssociation } from "../src/domain/resources.ts";
 
 function spreadsheet(first = '<row r="2"><c r="B2" t="s"><v>0</v></c><c r="D2"><f>2+2</f><v>4</v></c></row>') {
@@ -45,13 +46,13 @@ describe("upload previews", () => {
   });
 
   it("limits previews to known types and keeps markup inert", () => {
-    expect(previewKind("Budget.XLSX", "")).toBe("xlsx");
-    expect(previewKind("doc", "application/pdf")).toBe("pdf");
-    expect(previewKind("photo", "image/webp")).toBe("image");
-    expect(previewKind("data", "text/csv; charset=utf-8")).toBe("csv");
-    expect(previewKind("unsafe.svg", "image/svg+xml")).toBe("text");
-    expect(previewKind("x.html", "text/html")).toBe("text");
-    expect(previewKind("x.exe", "application/octet-stream")).toBe("unknown");
+    expect(uploadFormat("Budget.XLSX", "")).toEqual({ kind: "spreadsheet", format: "xlsx" });
+    expect(uploadFormat("doc", "application/pdf").kind).toBe("pdf");
+    expect(uploadFormat("photo", "image/webp")).toEqual({ kind: "media", format: "image" });
+    expect(uploadFormat("data", "text/csv; charset=utf-8")).toEqual({ kind: "spreadsheet", format: "csv" });
+    expect(uploadFormat("unsafe.svg", "image/svg+xml").kind).toBe("text");
+    expect(uploadFormat("x.html", "text/html").kind).toBe("text");
+    expect(uploadFormat("x.exe", "application/octet-stream").kind).toBe("unknown");
   });
 
   it("derives downloads exclusively from valid upload ids and escapes filenames", () => {
@@ -60,7 +61,7 @@ describe("upload previews", () => {
     expect(uploadUrl(resource("upload:../admin"))).toBeNull();
     const url = uploadUrl(resource("upload:" + id))!;
     expect(url).toBe("/api/uploads/" + id);
-    const html = renderToStaticMarkup(createElement(UploadPreview, { url, name: "<script>.pdf" }));
+    const html = renderToStaticMarkup(createElement(UploadPreview, { url, name: "<script>.pdf", format: { kind: "pdf" } }));
     expect(html).toContain('download="&lt;script&gt;.pdf"');
     expect(html).not.toContain("<script>");
   });

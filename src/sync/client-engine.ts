@@ -6,6 +6,7 @@ import {
   applyRowOpToSql,
   assertTableReplicable,
   CLIENT_SYNC_META_DDL,
+  ensureMessageAttribution,
   isThreadSource,
   REPLICATED_SCHEMA_DDL,
   REPLICATED_TABLE_SCHEMAS,
@@ -118,6 +119,7 @@ export class LocalReplicaEngine {
 
   #initSchema(): void {
     this.#sql.exec(REPLICATED_SCHEMA_DDL);
+    ensureMessageAttribution(this.#sql);
     this.#sql.exec(CLIENT_SYNC_META_DDL);
     this.#sql.exec(SERVER_TOUCHED_DDL);
   }

@@ -1,4 +1,5 @@
-import type { ThreadSnapshot, ThreadMessage, TimelineItem, ApprovalRequest } from "./thread.ts";
+import { threadEvents, type EventActor, type EventSource } from "./events.ts";
+import type { ThreadMessage, TimelineItem, ApprovalRequest } from "./thread.ts";
 
 /**
  * One chronological stream for the conversation: messages, agent steps (grouped), approvals and
@@ -6,7 +7,7 @@ import type { ThreadSnapshot, ThreadMessage, TimelineItem, ApprovalRequest } fro
  * error appears where it occurred and can be dismissed there.
  */
 export type FeedEntry =
-  | { readonly kind: "message"; readonly key: string; readonly atMs: number; readonly message: ThreadMessage }
+  | { readonly kind: "message"; readonly key: string; readonly atMs: number; readonly actor: EventActor; readonly message: ThreadMessage }
   | { readonly kind: "steps"; readonly key: string; readonly atMs: number; readonly items: readonly TimelineItem[] }
   | { readonly kind: "approval"; readonly key: string; readonly atMs: number; readonly approval: ApprovalRequest }
   | {
@@ -21,10 +22,7 @@ export type FeedEntry =
       readonly budget: boolean;
     };
 
-export type FeedSource = Pick<
-  ThreadSnapshot,
-  "messages" | "timeline" | "approvals" | "runs" | "providerFailure" | "executionFailure"
->;
+export type FeedSource = Omit<EventSource, "id" | "userId"> & Partial<Pick<EventSource, "id" | "userId">>;
 
 const BUDGET_CODES = new Set(["MONTHLY_BUDGET_EXCEEDED", "RUN_TOKEN_BUDGET_EXCEEDED"]);
 
@@ -46,81 +44,54 @@ function errorTitle(code: string): string {
 }
 
 export function buildConversationFeed(thread: FeedSource, dismissed: ReadonlySet<string> = new Set()): FeedEntry[] {
-  const raw: FeedEntry[] = [];
-
-  for (const message of thread.messages) {
-    // A message still streaming belongs at the live edge of the conversation.
-    raw.push({
-      kind: "message",
-      key: `msg:${message.id}`,
-      atMs: message.streaming ? Number.POSITIVE_INFINITY : message.createdAtMs,
-      message,
-    });
-  }
-  for (const item of thread.timeline) {
-    raw.push({ kind: "steps", key: `steps:${item.id}`, atMs: item.createdAtMs, items: [item] });
-  }
-  for (const approval of thread.approvals) {
-    raw.push({ kind: "approval", key: `approval:${approval.id}`, atMs: approval.createdAtMs, approval });
-  }
-
-  const failedRunCodes = new Set<string>();
-  for (const run of thread.runs) {
-    if (run.status !== "failed" || !run.errorMessage) continue;
-    const code = run.errorCode ?? "RUN_FAILED";
-    failedRunCodes.add(code);
-    raw.push({
-      kind: "error",
-      key: `run:${run.id}`,
-      atMs: run.updatedAtMs,
-      code,
-      title: errorTitle(code),
-      message: run.errorMessage,
-      budget: BUDGET_CODES.has(code),
-    });
-  }
-  const provider = thread.providerFailure;
-  if (provider && !failedRunCodes.has(provider.code)) {
-    raw.push({
-      kind: "error",
-      key: `provider:${provider.code}:${provider.occurredAtMs}`,
-      atMs: provider.occurredAtMs,
-      code: provider.code,
-      title: provider.kind === "quota" ? "Usage limit reached" : "Model provider issue",
-      message: provider.message,
-      budget: provider.kind === "quota" || BUDGET_CODES.has(provider.code),
-    });
-  }
-  const execution = thread.executionFailure;
-  if (execution && !execution.recovered) {
-    raw.push({
-      kind: "error",
-      key: `execution:${execution.code}:${execution.occurredAtMs}`,
-      atMs: execution.occurredAtMs,
-      code: execution.code,
-      title: "Execution interrupted",
-      message: execution.message,
-      budget: false,
-    });
-  }
-
-  const ordered = raw
-    .filter((e) => e.kind !== "error" || !dismissed.has(e.key))
-    .map((entry, index) => ({ entry, index }))
-    .sort((a, b) => a.entry.atMs - b.entry.atMs || a.index - b.index)
-    .map((x) => x.entry);
-
-  // Consecutive agent steps collapse into one compact group.
   const feed: FeedEntry[] = [];
-  for (const entry of ordered) {
-    const prev = feed[feed.length - 1];
-    if (entry.kind === "steps" && prev?.kind === "steps") {
-      feed[feed.length - 1] = { ...prev, items: [...prev.items, ...entry.items] };
-    } else {
-      feed.push(entry);
+  const live: FeedEntry[] = [];
+  let group: TimelineItem[] | undefined;
+  for (const event of threadEvents({ id: "", userId: "", ...thread })) {
+    const { id: key, atMs } = event;
+    switch (event.kind) {
+      case "message": {
+        // Keep in-flight text at the live edge without changing its actual timestamp.
+        const target = event.message.streaming ? live : feed;
+        target.push({ kind: "message", key, atMs, actor: event.actor, message: event.message });
+        if (target === feed) group = undefined;
+        break;
+      }
+      case "progress":
+        if (!group || group[0]?.runId !== event.runId) {
+          group = [];
+          feed.push({ kind: "steps", key, atMs, items: group });
+        }
+        group.push(event.item);
+        break;
+      case "approval":
+        feed.push({ kind: "approval", key, atMs, approval: event.approval });
+        group = undefined;
+        break;
+      case "decision":
+      case "run_started":
+        // The approval card reflects its decision. Run progress is shown through its steps.
+        break;
+      case "run_finished": {
+        const { run } = event;
+        if (run.status !== "failed" || !run.errorMessage || dismissed.has(key)) break;
+        const code = run.errorCode ?? "RUN_FAILED";
+        feed.push({ kind: "error", key, atMs, code, title: errorTitle(code),
+          message: run.errorMessage, budget: BUDGET_CODES.has(code) });
+        group = undefined;
+        break;
+      }
+      case "failure":
+        if (event.recovered || dismissed.has(key)) break;
+        feed.push({ kind: "error", key, atMs, code: event.code, message: event.message,
+          title: event.source === "execution" ? "Execution interrupted"
+            : event.quota ? "Usage limit reached" : "Model provider issue",
+          budget: event.quota || BUDGET_CODES.has(event.code) });
+        group = undefined;
+        break;
     }
   }
-  return feed;
+  return feed.concat(live);
 }
 
 /** `<sub_agent_result thread_id=".." title=".." status="..">body</sub_agent_result>` relayed from a child thread. */
@@ -137,6 +108,13 @@ export function parseSubAgentResult(text: string): SubAgentResult | null {
   );
   if (!m) return null;
   return { threadId: m[1]!, title: m[2]!, status: m[3] as "completed" | "failed", body: m[4]! };
+}
+
+/** Only the delivery envelope identifies the sender. Text alone can be pasted by anyone. */
+export function deliveredSubAgentResult(message: ThreadMessage): SubAgentResult | null {
+  if (message.origin !== "child_thread" || !message.fromThreadId) return null;
+  const result = parseSubAgentResult(message.text);
+  return result?.threadId === message.fromThreadId ? result : null;
 }
 
 /** The child thread id a `thread_create_child` step produced (from its JSON output), if any. */

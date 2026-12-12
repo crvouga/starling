@@ -1,3 +1,4 @@
+import { Workspace, referenceTarget } from "../domain/workspace.ts";
 import type { ExecutionPort } from "../compute/port.ts";
 import { DEFAULT_WORKERS_AI_MODEL, WORKERS_AI_RUN_LIMITS } from "../domain/ai-config.ts";
 import type { ExecutionTarget, MachineAccess } from "../domain/compute.ts";
@@ -47,6 +48,7 @@ const WATCHDOG_MS = 60_000;
 export interface UserApi {
   applyThreadOp(op: ThreadToUserOp): Promise<ThreadToUserResult>;
   resolveSandboxTarget(sandboxId: string, generation?: number): Promise<(ExecutionTarget & { generation: number; access: MachineAccess | null }) | null>;
+  getWorkspaceResources(threadId:string,resourceId?:string):Promise<import("../domain/workspace.ts").Resource[]>;
   getThreadResources(threadId: string): Promise<readonly import("../domain/resources.ts").ResourceAssociation[]>;
   getThreadMeta(threadId: string): Promise<{
     id: string;
@@ -65,7 +67,7 @@ export interface UserApi {
  * development host and the simulation tests each supply these; the logic itself is identical.
  */
 export interface ThreadRuntimePorts {
-  readonly readMessages: (userId: string, threadId: string, offset: number) => Promise<ReturnType<ThreadStore["recentMessages"]>>;
+  readonly readMessages: (userId: string, threadId: string, offset: number, messageId?:string) => Promise<ReturnType<ThreadStore["recentMessages"]>>;
   readonly store: ThreadStore;
   readonly objects: ObjectStorePort;
   /** The owning user's authoritative object (typed operations in, tenant verification out). */
@@ -364,9 +366,9 @@ export class ThreadRuntime {
   // Initialization (tenant verification against the User DO, once)
   // ---------------------------------------------------------------------------
 
-  async readMessages(userId: string, threadId: string, offset: number) {
+  async readMessages(userId: string, threadId: string, offset: number, messageId?:string) {
     await this.#ensureInit(userId, threadId);
-    return this.#store.recentMessages(offset);
+    return this.#store.recentMessages(offset,messageId);
   }
 
   async #ensureInit(userId: string, threadId: string): Promise<ThreadMeta> {
@@ -602,6 +604,21 @@ export class ThreadRuntime {
       session,
       objects: this.#p.objects,
       callUser: (op) => this.#callUser(op),
+      queryResources: async (query, targetThreadId) => {
+        const target = query.reference ? referenceTarget(query.reference) : undefined;
+        const id = target?.threadId ?? targetThreadId ?? meta.threadId;
+        const user = this.#p.user(meta.ownerUserId);
+        if ((await user.getThreadMeta(id))?.userId !== meta.ownerUserId) throw new Error("Unknown thread");
+        const nodes = await user.getWorkspaceResources(id,target?.kind === "attachment" ? target.id : undefined);
+        const messageId = target?.kind === "message" ? target.id : undefined;
+        const messages = messageId || query.type === "message" || query.depth
+          ? id === meta.threadId ? this.#store.recentMessages(0,messageId)
+            : await this.#p.readMessages(meta.ownerUserId,id,0,messageId)
+          : [];
+        const workspace = new Workspace(nodes,id,messages.map(m=>({...m,text:m.content})));
+        return workspace.query(query).map(node => ({...node, relationships:node.relationships.slice(0,50),
+          relationshipCount:node.relationships.length}));
+      },
       resources: async (id = meta.threadId) => {
         const user = this.#p.user(meta.ownerUserId);
         if (id !== meta.threadId && (await user.getThreadMeta(id))?.userId !== meta.ownerUserId) throw new Error("Unknown thread");

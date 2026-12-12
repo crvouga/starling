@@ -1,5 +1,6 @@
 import { parseIssueNumber } from "../domain/mentions.ts";
-import { canonicalizeAgentResource, canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
+import { agentResourceAssociation } from "../domain/resource-actions.ts";
+import { canonicalResourceId, type ResourceAssociation } from "../domain/resources.ts";
 import type { ThreadToUserOp, ThreadToUserResult } from "../domain/ops.ts";
 import { AgentToolRegistry } from "../integrations/agent/tools.ts";
 import { buildSignedWebhookCallbackUrl } from "../integrations/clerk/auth.ts";
@@ -50,6 +51,7 @@ export interface AgentRuntimeDeps {
   /** The bucket holding the user's uploads (`tenants/<user>/uploads/<id>`). */
   readonly objects: ObjectStorePort;
   readonly callUser: (op: ThreadToUserOp) => Promise<ThreadToUserResult>;
+  readonly queryResources?: (query:import("../domain/resource-query.ts").ResourceQuery, threadId?:string) => Promise<unknown>;
   readonly resources: (targetThreadId?: string) => Promise<readonly ResourceAssociation[]>;
   readonly threadStatus: (threadId: string, includeMessages?: boolean, offset?: number) => Promise<ThreadStatusView>;
   readonly github: () => Promise<GitHubClient>;
@@ -70,6 +72,7 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       kind: "associate_resource",
       opId: `assoc:${d.newId("res")}`,
       threadId,
+      sourceThreadId: d.threadId,
       resource,
     });
     if (result.status === "denied") {
@@ -291,7 +294,11 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
     },
     thread_status: (input) => d.threadStatus(input.targetThreadId, input.includeMessages, input.offset),
 
-    resource_inspect: async ({ resourceId, targetThreadId }) => {
+    resource_inspect: async ({ resourceId, targetThreadId, query }) => {
+      if (query) {
+        if (!d.queryResources || resourceId) throw new Error("Supply query separately from resourceId");
+        return {resources:await d.queryResources(query,targetThreadId)};
+      }
       const resources = await d.resources(targetThreadId);
       if (resourceId) {
         const resource = resources.find((r) => r.id === resourceId);
@@ -301,31 +308,14 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       return { resources: resources.map(({ id, type, displayName, state, subtitle }) => ({ id, type, displayName, state, subtitle })) };
     },
     resource_associate: async (input) => {
-      const nowMs = d.now();
-      // The same GitHub entity must be one row however the agent spells it (and the user's @repo: row).
-      const canonical = canonicalizeAgentResource(input);
-      const res: ResourceAssociation = {
-        id: canonical.id,
-        type: input.type,
-        displayName: input.displayName,
-        subtitle: input.subtitle ?? input.type,
-        state: input.state,
-        resolution: "resolved",
-        role: input.role,
-        source: "agent_tool",
-        url: input.url,
-        availableActions: [{ kind: "open_external", label: "Open in new tab" }],
-        metadata: canonical.metadata,
-        lastSyncedAtMs: nowMs,
-        staleAfterMs: null,
-        version: nowMs,
-      };
+      const res = agentResourceAssociation(input, d.now());
       await associate(res, undefined, input.targetThreadId);
       return { associated: res.id };
     },
     resource_remove: async (input) => {
       const result = await d.callUser({
         kind: "remove_resource",
+        sourceThreadId: d.threadId,
         opId: `rm:${d.newId("rm")}`,
         threadId: input.targetThreadId ?? d.threadId,
         resourceId: input.resourceId,

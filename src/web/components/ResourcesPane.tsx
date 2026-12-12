@@ -3,6 +3,7 @@ import { ScrollShadow } from "@heroui/react";
 import { ChevronRight, CircleAlert, CircleCheck, GitMerge, MoreHorizontal, Plus, Terminal, Paperclip, Sheet } from "lucide-react";
 import { composeIntentInstruction } from "../../domain/intents.ts";
 import { dedupeResourcesForDisplay, describeResource, groupResourcesBySection, resolveResourceDestinationUrl, type ResourceAssociation } from "../../domain/resources.ts";
+import { uploadFormat } from "../../domain/views.ts";
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { useMutation } from "../../sync/react.tsx";
 import { attachResourceMutation } from "../../sync/mutations.ts";
@@ -299,9 +300,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
                   {...(threadId ? resourceLinkHandlers(opener, resource, threadId) : {})}
                   className="flex min-h-11 min-w-0 flex-1 items-center gap-2 py-2 text-left"
                 >
-                  {resource.type === "artifact" && /\.(xlsx|csv|tsv)$/i.test(resource.displayName)
-                    ? <Sheet className="size-5 shrink-0 text-muted md:size-4" />
-                    : <ResourceTypeIcon type={resource.type} className="size-5 md:size-4" />}
+                  <ResourceViewIcon resource={resource} className="size-5 md:size-4" />
                   <span className="min-w-0 flex-1">
                     <span
                       className={`block truncate text-base leading-snug md:text-sm ${
@@ -387,4 +386,12 @@ export function ResourcesPane(props: ResourcesPaneProps) {
       <div className="relative min-h-0 flex-1">{index}</div>
     </Root>
   );
+}
+
+/** Resource rows and tabs use the same file format hints as the Viewer. */
+export function ResourceViewIcon({ resource, className }: { resource?: ResourceAssociation; className: string }) {
+  if (resource?.type === "artifact" && uploadFormat(resource.displayName, resource.metadata.mimeType).kind === "spreadsheet") {
+    return <Sheet className={`shrink-0 text-muted ${className}`} />;
+  }
+  return <ResourceTypeIcon type={resource?.type ?? "url"} className={className} />;
 }

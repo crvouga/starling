@@ -5,43 +5,17 @@ import { Spinner } from "@heroui/react";
 import { ChevronLeft, ChevronRight, Download } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-import { formatBytes, isUploadId, MAX_UPLOAD_BYTES } from "../../domain/uploads.ts";
-import type { ResourceAssociation } from "../../domain/resources.ts";
+import { formatBytes, MAX_UPLOAD_BYTES } from "../../domain/uploads.ts";
+import { uploadFormat, type UploadFormat } from "../../domain/views.ts";
 
 const SpreadsheetEditor = lazy(async () => ({ default: (await import("./SpreadsheetEditor.tsx")).SpreadsheetEditor }));
 const OfficeDocument = lazy(async () => ({ default: (await import("./OfficeDocument.tsx")).OfficeDocument }));
 
-export function uploadUrl(resource: ResourceAssociation) {
-  const key = resource.metadata.artifactKey;
-  if (resource.type !== "artifact" || !key?.startsWith("upload:")) return null;
-  const id = key.slice(7);
-  return isUploadId(id) ? `/api/uploads/${id}` : null;
-}
-
-export function previewKind(name: string, contentType: string) {
-  const mime = contentType.split(";")[0]!.trim().toLowerCase();
-  if (/\.docx$/i.test(name) || mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") return "docx";
-  if (/\.pptx$/i.test(name) || mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation") return "pptx";
-  if (/\.odt$/i.test(name) || mime === "application/vnd.oasis.opendocument.text") return "odt";
-  if (/\.odp$/i.test(name) || mime === "application/vnd.oasis.opendocument.presentation") return "odp";
-  if (/\.xlsx$/i.test(name) || mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") return "xlsx";
-  if (/\.tsv$/i.test(name) || mime === "text/tab-separated-values") return "tsv";
-  if (/\.csv$/i.test(name) || mime === "text/csv") return "csv";
-  if (/\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(name) || mime.startsWith("audio/")) return "audio";
-  if (/\.(webm|mp4|m4v|mov|ogv)$/i.test(name) || mime.startsWith("video/")) return "video";
-  if (/\.pdf$/i.test(name) || mime === "application/pdf") return "pdf";
-  if (/\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(name) || /^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(mime)) return "image";
-  if (/\.zip$/i.test(name) || mime === "application/zip") return "zip";
-  if (mime.startsWith("text/") || /json|xml|yaml|javascript|typescript|toml|x-sh/.test(mime) ||
-      /\.(txt|md|markdown|jsonl?|xml|ya?ml|log|html|css|[mc]?[jt]sx?|sql|toml|ini|cfg|py|sh|rs|go|java|c|cpp|h|rb|php|swift|r|tex|diff|patch|env|srt|vtt|ics|vcf)$/i.test(name)) return "text";
-  return "unknown";
-}
-
 const loading = <div className="grid flex-1 place-items-center"><Spinner size="sm" aria-label="Loading preview" /></div>;
 const unavailable = <p role="status" className="m-auto p-5 text-center text-sm text-muted">Preview unavailable. Download the file to open it.</p>;
 
-export function UploadPreview({ url, name, onSave = async () => { throw new Error("Saving is unavailable."); } }: {
-  url: string; name: string; onSave?: (file:File) => Promise<void>;
+export function UploadPreview({ url, name, format, onSave = async () => { throw new Error("Saving is unavailable."); } }: {
+  url: string; name: string; format: UploadFormat; onSave?: (file:File) => Promise<void>;
 }) {
   const [file, setFile] = useState<Blob | null>();
   useEffect(() => {
@@ -51,11 +25,11 @@ export function UploadPreview({ url, name, onSave = async () => { throw new Erro
         if (!response.ok || Number(response.headers.get("content-length")) > MAX_UPLOAD_BYTES) throw new Error();
         const blob = await response.blob();
         if (blob.size > MAX_UPLOAD_BYTES) throw new Error();
-        setFile(blob);
+        if (!controller.signal.aborted) setFile(blob);
       }).catch(() => { if (!controller.signal.aborted) setFile(null); });
     return () => controller.abort();
   }, [url]);
-  const kind = previewKind(name, file?.type ?? "");
+
   return (
     <section aria-label={name} className="absolute inset-0 flex flex-col overflow-hidden">
       <div className="flex items-center gap-3 border-b border-border px-3 py-2 text-xs">
@@ -67,17 +41,25 @@ export function UploadPreview({ url, name, onSave = async () => { throw new Erro
       </div>
       <Suspense fallback={loading}>
       {file === undefined ? loading : file === null ? <p role="alert" className="m-auto text-sm">Could not load this file.</p>
-        : kind === "image" || kind === "audio" || kind === "video" ? <MediaPreview file={file} name={name} kind={kind} />
-        : kind === "pdf" ? <PdfPreview file={file} />
-        : kind === "text" ? <TextDocument file={file} name={name} onSave={onSave} />
-        : kind === "zip" ? <ArchiveFiles file={file} onSave={onSave} />
-        : kind === "unknown" ? unavailable
-        : kind === "xlsx" || kind === "csv" || kind === "tsv"
-          ? <SpreadsheetEditor file={file} kind={kind} name={name} onSave={onSave} />
-          : <OfficeDocument file={file} kind={kind} name={name} onSave={onSave} />}
+        : <UploadContent file={file} name={name} onSave={onSave}
+            format={file.type && file.type !== "application/octet-stream" ? uploadFormat(name, file.type) : format} />}
       </Suspense>
     </section>
   );
+}
+
+function UploadContent({ file, name, format, onSave }: {
+  file: Blob; name: string; format: UploadFormat; onSave: (file: File) => Promise<void>;
+}) {
+  switch (format.kind) {
+    case "media": return <MediaPreview file={file} name={name} kind={format.format} />;
+    case "pdf": return <PdfPreview file={file} />;
+    case "text": return <TextDocument file={file} name={name} onSave={onSave} />;
+    case "zip": return <ArchiveFiles file={file} onSave={onSave} />;
+    case "spreadsheet": return <SpreadsheetEditor file={file} kind={format.format} name={name} onSave={onSave} />;
+    case "office": return <OfficeDocument file={file} kind={format.format} name={name} onSave={onSave} />;
+    case "unknown": return unavailable;
+  }
 }
 
 function MediaPreview({file, name, kind}: {file:Blob;name:string;kind:"image"|"audio"|"video"}) {

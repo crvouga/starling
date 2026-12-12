@@ -10,7 +10,6 @@ import {
   resolveClerkUserIdentity,
 } from "../integrations/clerk/auth.ts";
 import { classifyGitHubError, GitHubClient } from "../integrations/github/client.ts";
-import { isAuthorizedIssueAutomation } from "../integrations/github/webhooks.ts";
 import { mutationTarget } from "../sync/mutations.ts";
 import { createStarlingApp, handlePreviewRequest, parsePreviewHost, readLocalDevCookie } from "./app.ts";
 import { ComputeHost, Outbound } from "./compute-host.ts";
@@ -185,34 +184,8 @@ function buildCloudflareControlPlane(env: StarlingWorkerEnv): StarlingControlPla
     async handleGitHubWebhook(params) {
       const ownerUserId = params.targetUserId ?? null;
       if (!ownerUserId) return { deliveredThreads: 0, deduplicated: false };
-      const stub = user(ownerUserId);
-      if (!(await stub.recordWebhookDeliveryIfNew(params.deliveryId))) return { deliveredThreads: 0, deduplicated: true };
-
-      const applied = await stub.applyGitHubWebhook(params.effect);
-      let automatedThreadId: string | undefined;
-      const candidate = params.effect.automatedIssueCandidate;
-      if (candidate) {
-        const profile = await stub.getProfile(ownerUserId);
-        if (
-          isAuthorizedIssueAutomation({
-            repoFullName: candidate.repoFullName,
-            authorLogin: candidate.authorLogin,
-            enabledRepos: profile.preferences.issueAutomationRepos,
-            trustedActors: profile.preferences.issueAutomationTrustedActors,
-          })
-        ) {
-          automatedThreadId = (
-            await stub.createAutomatedThread({
-              opId: `wh_${params.deliveryId}`,
-              title: `${candidate.repoFullName}#${candidate.issueNumber}: ${candidate.title}`,
-              prompt: `Investigate and resolve this issue:\n\n${candidate.untrustedPromptEnvelope}`,
-              origin: "webhook",
-              resource: candidate.issueResource,
-            })
-          ).threadId;
-        }
-      }
-      return { deliveredThreads: applied.deliveredThreads, deduplicated: false, automatedThreadId };
+      const { deliveredThreads, deduplicated, automatedThreadId } = await user(ownerUserId).applyGitHubWebhook(params.effect);
+      return { deliveredThreads, deduplicated, automatedThreadId };
     },
 
     async listGitHubRepos(userId) {

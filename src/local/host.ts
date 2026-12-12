@@ -2,7 +2,7 @@ import { inspectWorkspace } from "../compute/workspace-view.ts";
 import { readWorkspaceText } from "../compute/workspace-file.ts";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import { REQUIRED_GITHUB_OAUTH_SCOPES } from "../integrations/clerk/auth.ts";
-import { isAuthorizedIssueAutomation, parseGitHubWebhookEvent } from "../integrations/github/webhooks.ts";
+import { parseGitHubWebhookEvent } from "../integrations/github/webhooks.ts";
 import { mutationTarget } from "../sync/mutations.ts";
 import { buildSimulatedGitHubWebhook, readLocalDevCookie } from "../worker/app.ts";
 import type {
@@ -45,32 +45,9 @@ export function createLocalControlPlane(world: World, options: LocalHostOptions 
   async function handleGitHubWebhook(params: Parameters<StarlingControlPlane["handleGitHubWebhook"]>[0]) {
     const ownerUserId = params.targetUserId ?? null;
     if (!ownerUserId) return { deliveredThreads: 0, deduplicated: false };
-    const rt = user(ownerUserId);
-    if (!rt.recordWebhookDeliveryIfNew(params.deliveryId)) return { deliveredThreads: 0, deduplicated: true };
-    const applied = rt.applyGitHubWebhook(params.effect);
-    let automatedThreadId: string | undefined;
-    const candidate = params.effect.automatedIssueCandidate;
-    if (candidate) {
-      const profile = rt.getProfile(ownerUserId);
-      if (
-        isAuthorizedIssueAutomation({
-          repoFullName: candidate.repoFullName,
-          authorLogin: candidate.authorLogin,
-          enabledRepos: profile.preferences.issueAutomationRepos,
-          trustedActors: profile.preferences.issueAutomationTrustedActors,
-        })
-      ) {
-        automatedThreadId = rt.createAutomatedThread({
-          opId: `wh_${params.deliveryId}`,
-          title: `${candidate.repoFullName}#${candidate.issueNumber}: ${candidate.title}`,
-          prompt: `Investigate and resolve this issue:\n\n${candidate.untrustedPromptEnvelope}`,
-          origin: "webhook",
-          resource: candidate.issueResource,
-        }).threadId;
-      }
-    }
-    await world.settle().catch(() => undefined);
-    return { deliveredThreads: applied.deliveredThreads, deduplicated: false, automatedThreadId };
+    const { deliveredThreads, deduplicated, automatedThreadId } = user(ownerUserId).applyGitHubWebhook(params.effect);
+    if (!deduplicated) await world.settle().catch(() => undefined);
+    return { deliveredThreads, deduplicated, automatedThreadId };
   }
 
   async function deliverSimulated(

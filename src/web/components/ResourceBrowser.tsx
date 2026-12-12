@@ -5,12 +5,12 @@ import type { ThreadSnapshot } from "../../domain/thread.ts";
 
 import { canGoBack, canGoForward, closeOtherTabs, closeTab, currentResourceId, goBack, goForward, reopenClosedTab, selectTab, showIndex, type ViewerTabs } from "../../domain/viewer-tabs.ts";
 import { useResourceOpener } from "../resource-opener.ts";
-import { ICON_BUTTON_CLASS, IconButton, ResourceTypeIcon } from "../ui/icons.tsx";
+import { ICON_BUTTON_CLASS, IconButton } from "../ui/icons.tsx";
 import type { ViewerPageLoad } from "../viewer-state.ts";
 import { useMenu, type MenuEntry } from "./ContextMenu.tsx";
 import { buildResourceMenu } from "./resource-menu.tsx";
 import { ResourceViewer } from "./ResourceViewer.tsx";
-import { ResourcesPane, type ResourcesPaneProps } from "./ResourcesPane.tsx";
+import { ResourcesPane, ResourceViewIcon, type ResourcesPaneProps } from "./ResourcesPane.tsx";
 
 /** Desktop keeps the conversation mounted beside the resource. Small screens use the same tabs one at a time. */
 export function ResourceBrowser(props: {
@@ -102,7 +102,7 @@ export function ResourceBrowser(props: {
               return (
                 <div key={tab.id} className="flex shrink-0 items-center" onContextMenu={(e) => menu.openFromEvent(e, tabMenu(tab.id), `Tab ${title}`)} onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); props.onChangeTabs((t) => closeTab(t, tab.id), false); } }}>
                   <button role="tab" id={`workspace-tab-${tab.id}`} aria-controls="workspace-resource-view" aria-selected={selected === tab.id} tabIndex={selected === tab.id ? 0 : -1} data-tab-id={tab.id} draggable={!!item} onDragStart={(e) => item && dragResource(e.dataTransfer, item)} title={title} onClick={() => select(tab.id)} className={`${tabClass(tab.id)} max-w-56`}>
-                    <ResourceTypeIcon type={item?.type ?? "url"} className="size-4" /><span className="truncate">{title}</span>
+                    <ResourceViewIcon resource={item} className="size-4" /><span className="truncate">{title}</span>
                   </button>
                   <button aria-label={`Close ${title}`} title={`Close ${title}`} onClick={() => props.onChangeTabs((t) => closeTab(t, tab.id), false)} className={`${ICON_BUTTON_CLASS} shrink-0`}><X /></button>
                 </div>

@@ -1,7 +1,8 @@
-import { ThreadManagementSchema, ResourceUpdateSchema } from "../../domain/thread-management.ts";
+import { ThreadManagementSchema } from "../../domain/thread-management.ts";
 import { ModelManagementSchema } from "../../domain/model-management.ts";
 import { z } from "zod";
-import type { ResourceType } from "../../domain/resources.ts";
+import { ResourceAssociateSchema, ResourceInspectSchema, ResourceRemoveSchema, ResourceUpdateSchema } from "../../domain/resource-actions.ts";
+export { ASSOCIABLE_RESOURCE_TYPES } from "../../domain/resource-actions.ts";
 import { assertTenantOwnsResource } from "../../domain/security.ts";
 
 /**
@@ -21,25 +22,6 @@ export type AgentToolCategory =
   | "github"
   | "mockingbird"
   | "emulator";
-
-export const ASSOCIABLE_RESOURCE_TYPES = [
-  "github_repo",
-  "github_branch",
-  "github_pr",
-  "github_issue",
-  "github_check",
-  "github_release",
-  "agent_session",
-  "sandbox",
-  "preview",
-  "mockingbird_fleet",
-  "folder",
-  "process",
-  "service",
-  "custom",
-  "artifact",
-  "url",
-] as const satisfies readonly ResourceType[];
 
 export interface AgentToolContext {
   readonly actorUserId: string;
@@ -206,34 +188,19 @@ export const AGENT_TOOL_DEFINITIONS = {
     name: "resource_associate",
     category: "resources",
     description: "Associate a typed, observable resource with the current thread or an owned targetThreadId. Use publish_file to deliver generated files. For folder, process or service use the workspace path, process name or service name as displayName. Use custom for other resources, with a descriptive subtitle and optional URL.",
-    inputSchema: z.object({
-      targetThreadId: z.string().min(1).max(128).optional(),
-      id: z.string().min(1),
-      type: z.enum(ASSOCIABLE_RESOURCE_TYPES),
-      displayName: z.string().min(1),
-      subtitle: z.string().default(""),
-      state: z.string().min(1),
-      role: z.enum(["blocking", "informational"]).default("informational"),
-      url: z.string().optional(),
-    }),
+    inputSchema: ResourceAssociateSchema,
   },
   resource_inspect: {
     name: "resource_inspect",
     category: "resources",
-    description: "List this thread's resources, or supply resourceId to inspect one resource's metadata, including artifactKey for uploads.",
-    inputSchema: z.object({
-      resourceId: z.string().min(1).optional(),
-      targetThreadId: z.string().min(1).optional(),
-    }),
+    description: "List attachments or inspect resourceId metadata, including upload artifactKey. Alternatively pass query with text, type, exact reference (including @ref:), depth 0–5, offset and limit. Find threads, models, agents, people, files, skills, memory and recent messages. Use targetThreadId to scope message history.",
+    inputSchema: ResourceInspectSchema,
   },
   resource_remove: {
     name: "resource_remove",
     category: "resources",
     description: "Detach a resource from this thread or an owned targetThreadId. The underlying file or service is preserved.",
-    inputSchema: z.object({
-      targetThreadId: z.string().min(1).max(128).optional(),
-      resourceId: z.string().min(1),
-    }),
+    inputSchema: ResourceRemoveSchema,
   },
 
   // --- GitHub ---

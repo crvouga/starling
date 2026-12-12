@@ -3,7 +3,7 @@ import { probeOpenSandbox } from "../compute/opensandbox.ts";
 import { ThreadToUserOpSchema, type ThreadToUserResult } from "../domain/ops.ts";
 import type { ResourceAssociation } from "../domain/resources.ts";
 import { createRandomIdGenerator, systemClock, type Clock } from "../domain/types.ts";
-import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
+import { authorizedGitHubActions, type ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
 import type { SyncMutationName } from "../sync/mutations.ts";
 import type { SyncServerMessage, SyncSnapshot } from "../sync/schema.ts";
 import {
@@ -145,6 +145,8 @@ export class UserRuntime {
     return { threadId };
   }
 
+  getWorkspaceResources(threadId:string, resourceId?:string) { return this.#store.getWorkspaceResources(threadId,resourceId); }
+
   getThreadResources(threadId: string): readonly ResourceAssociation[] {
     return this.#store.getThreadResources(threadId);
   }
@@ -157,11 +159,28 @@ export class UserRuntime {
     return this.#store.recordWebhookDeliveryIfNew(deliveryId);
   }
 
-  applyGitHubWebhook(effect: ParsedWebhookEffect): { deliveredThreads: number; threadIds: string[] } {
+  applyGitHubWebhook(effect: ParsedWebhookEffect): {
+    deliveredThreads: number;
+    threadIds: string[];
+    deduplicated: boolean;
+    automatedThreadId?: string;
+  } {
+    // Claim once per user before resolving either action, including on denied deliveries.
+    if (!this.#store.recordWebhookDeliveryIfNew(effect.deliveryId)) {
+      return { deliveredThreads: 0, threadIds: [], deduplicated: true };
+    }
     const threadIds = this.#store.findThreadsByResourceIds(effect.lookupResourceIds);
-    for (const id of threadIds) this.#store.applyWebhookEffect(id, effect);
+    const actions = authorizedGitHubActions(
+      effect,
+      threadIds,
+      effect.automatedIssueCandidate ? this.#store.getProfile().preferences : undefined,
+    );
+    for (const update of actions.updates) this.#store.applyWebhookEffect(update);
+    const automatedThreadId = actions.createThread
+      ? this.createAutomatedThread(actions.createThread).threadId
+      : undefined;
     void this.#arm();
-    return { deliveredThreads: threadIds.length, threadIds };
+    return { deliveredThreads: threadIds.length, threadIds, deduplicated: false, automatedThreadId };
   }
 
   // ---------------------------------------------------------------------------

@@ -1,6 +1,78 @@
+import { z } from "zod";
 import { formatReference } from "./mentions.ts";
 import { composeIntentInstruction } from "./intents.ts";
-import { isResourceTerminal, type ResourceAssociation } from "./resources.ts";
+import { ResourceQuerySchema } from "./resource-query.ts";
+import { canonicalizeAgentResource, isResourceTerminal, type ResourceAssociation, type ResourceType } from "./resources.ts";
+
+/** Both transports validate the same editable fields. Ownership comes from the caller. */
+const threadId = z.string().min(1).max(128);
+const resourceId = z.string().min(1);
+const role = z.enum(["blocking", "informational"]);
+const displayName = z.string().trim().min(1).max(256);
+const subtitle = z.string().max(512);
+const targetThreadId = threadId.optional();
+
+export const ASSOCIABLE_RESOURCE_TYPES = [
+  "github_repo", "github_branch", "github_pr", "github_issue", "github_check", "github_release",
+  "agent_session", "sandbox", "preview", "mockingbird_fleet", "folder", "process", "service",
+  "custom", "artifact", "url",
+] as const satisfies readonly ResourceType[];
+
+/** Internal deliveries include observations and metadata unavailable to editable tool input. */
+export const ResourceAssociationSchema: z.ZodType<ResourceAssociation> = z.object({
+  id: resourceId,
+  type: z.enum(ASSOCIABLE_RESOURCE_TYPES),
+  displayName: z.string(),
+  subtitle: z.string(),
+  role,
+  state: z.string(),
+  resolution: z.enum(["unresolved", "in_progress", "resolved", "failed", "unknown", "stale"]),
+  source: z.enum(["user", "agent_tool", "webhook", "system"]),
+  url: z.string().optional(),
+  availableActions: z.array(z.looseObject({ kind: z.string(), label: z.string() })),
+  metadata: z.looseObject({}),
+  version: z.number(),
+  lastSyncedAtMs: z.number(),
+  staleAfterMs: z.number().nullable(),
+  lastDeliveryId: z.string().optional(),
+});
+
+export const ResourceAssociateSchema = z.object({
+  targetThreadId, id: resourceId, type: z.enum(ASSOCIABLE_RESOURCE_TYPES), displayName,
+  subtitle: subtitle.default(""), state: z.string().min(1), role: role.default("informational"),
+  url: z.string().optional(),
+});
+export const ResourceInspectSchema = z.object({
+  targetThreadId, resourceId: resourceId.optional(), query: ResourceQuerySchema.optional(),
+});
+export const ResourceRemoveSchema = z.object({ targetThreadId, resourceId });
+const edits = { displayName: displayName.optional(), subtitle: subtitle.optional(), role: role.optional() };
+const update = z.strictObject({ resourceId, ...edits });
+type Update = z.infer<typeof update>;
+const hasEdit = (input: Update) => input.displayName !== undefined || input.subtitle !== undefined || input.role !== undefined;
+const editRequired = "Provide a display name, subtitle or role";
+export const ResourceUpdateSchema = update.extend({ targetThreadId }).refine(hasEdit, editRequired);
+
+export const AttachResourceInput = z.object({ threadId, reference: z.string().trim().min(1).max(4096) });
+export const UpdateResourceInput = update.extend({ threadId }).refine(hasEdit, editRequired);
+export const SetResourceRoleInput = z.object({ threadId, resourceId, role });
+export const RemoveResourceInput = z.object({ threadId, resourceId });
+
+/** Normalized writes after resolving a reference or a tool description to an association. */
+export type ResourceMutation =
+  | { kind: "associate"; resource: ResourceAssociation }
+  | ({ kind: "update" } & Update)
+  | { kind: "remove"; resourceId: string };
+
+export function agentResourceAssociation(input: z.infer<typeof ResourceAssociateSchema>, nowMs: number): ResourceAssociation {
+  const { id, metadata } = canonicalizeAgentResource(input);
+  return {
+    id, metadata, type: input.type, displayName: input.displayName, subtitle: input.subtitle,
+    state: input.state, role: input.role, url: input.url, resolution: "resolved", source: "agent_tool",
+    availableActions: [{ kind: "open_external", label: "Open in new tab" }],
+    lastSyncedAtMs: nowMs, staleAfterMs: null, version: nowMs,
+  };
+}
 
 /**
  * Quick actions: what you can do with a resource, by its type and state. One list feeds every surface
@@ -295,4 +367,31 @@ function manageActions(resource: ResourceAssociation): ResourceQuickAction[] {
 /** Every quick action for a resource, the ones that do its work first. */
 export function resourceQuickActions(resource: ResourceAssociation): ResourceQuickAction[] {
   return [...workActions(resource), ...manageActions(resource)];
+}
+
+export type ResourceAction = ResourceQuickAction | {
+  readonly id: "inspect" | "update";
+  readonly label: string;
+  readonly description: string;
+  readonly group: "manage";
+  readonly danger?: boolean;
+  readonly effect: { readonly kind: "inspect" | "update" };
+};
+
+/** Discovery always uses the current association. Provider hints are historical wire data. */
+export function resourceActions(resource: ResourceAssociation): readonly ResourceAction[] {
+  return [
+    { id: "inspect", label: "Inspect", description: "Read this resource and its metadata", group: "manage", effect: { kind: "inspect" } },
+    { id: "update", label: "Update", description: "Change the name, subtitle or settlement role", group: "manage", effect: { kind: "update" } },
+    ...resourceQuickActions(resource),
+  ];
+}
+
+/** Rebuild instructions from current state so a stale action cannot authorize work. */
+export function resolveResourceAction(resource: ResourceAssociation, id: ResourceQuickActionId): ResourceQuickAction;
+export function resolveResourceAction(resource: ResourceAssociation, id: ResourceAction["id"]): ResourceAction;
+export function resolveResourceAction(resource: ResourceAssociation, id: ResourceAction["id"]): ResourceAction {
+  const action = resourceActions(resource).find(candidate => candidate.id === id);
+  if (!action) throw new Error("Action unavailable for this resource");
+  return action;
 }
