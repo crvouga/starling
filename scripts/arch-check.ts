@@ -8,7 +8,9 @@
  *  2. Pure `src/domain/` boundary (no worker/web/sync/integrations/cloudflare/node:fs/child_process/HTTP clients)
  *  3. Zero raw hex (#xxx) or rgb()/rgba()/hsl()/hsla() colors in `src/web/` outside `src/web/styles/theme.css`
  *  4. Zero competing DB, infra, frontend state/query, external AI SDK, or legacy GitHub OAuth dependencies
- *  5. Cloudflare Workers AI exclusive — zero external AI coding agent runtimes or BYOK API-key settings in `src/`
+ *  5. Cloudflare Workers AI built in — zero external AI SDKs or coding-agent runtimes in `src/`; users' own
+ *     OpenAI-compatible endpoints are reached only through `src/integrations/model-endpoint/`, and their keys
+ *     stay in the User DO's private table, outside sync and agent tool inputs
  *  6. Clerk exclusive authentication & zero integrated viewers in `src/`
  *  7. SQLite replication boundary enforcement (`src/sync/schema.ts`, `primitives.ts`, `react.tsx`)
  *  8. Canonical product vocabulary & glossary integrity (`docs/GLOSSARY.md`, `ThreadSection`, `ThreadsPane.tsx`)
@@ -486,8 +488,31 @@ function checkWorkersAiExclusive(srcFiles: readonly string[]): CheckResult {
     }
   }
 
+  // User-supplied endpoints: one client module talks to them, one store method reads their sealed keys,
+  // and neither the replicated sync layer nor the agent's tools ever see a key.
+  const endpointClientDir = "src/integrations/model-endpoint/";
+  for (const file of srcFiles) {
+    const relative = rel(file);
+    const cleaned = stripComments(readFileSync(file, "utf8"));
+    if (
+      cleaned.includes("/chat/completions") &&
+      !relative.startsWith(endpointClientDir) &&
+      relative !== "src/integrations/workers-ai/agent.ts" &&
+      !relative.startsWith("src/web/")
+    ) {
+      violations.push(`${relative}: chat-completions calls belong in ${endpointClientDir} (or the Workers AI REST adapter)`);
+    }
+    if (cleaned.includes("private_model_endpoint_keys") && relative !== "src/worker/user-store.ts" && relative !== "src/sync/schema.ts") {
+      violations.push(`${relative}: sealed model endpoint keys are read only by the User store`);
+    }
+    if ((relative.startsWith("src/sync/") || relative.startsWith("src/integrations/agent/") || relative.startsWith("src/web/")) &&
+        /\b(?:resolveModelEndpoint|getModelEndpointSealedKey|sealSecret|openSecret)\b/.test(cleaned)) {
+      violations.push(`${relative}: model endpoint keys must never reach sync, the browser or agent tool inputs`);
+    }
+  }
+
   return {
-    name: "Cloudflare Workers AI exclusive — zero external AI coding agent runtimes",
+    name: "Workers AI built in; user model endpoints only via model-endpoint client, keys server-side",
     violations,
   };
 }

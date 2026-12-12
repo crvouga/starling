@@ -29,6 +29,7 @@ import { useQuery, useSyncStatus } from "../../sync/react.tsx";
 import type { UserProfile } from "../../worker/user-store.ts";
 import { api, type AutomationCredentialSummary, type MachineEnrollment } from "../api.ts";
 import { IconButton } from "../ui/icons.tsx";
+import { ModelEndpointsPanel } from "./ModelEndpointsPanel.tsx";
 import { UsageOverview } from "./UsageOverview.tsx";
 
 const NO_PARAMS: Record<string, never> = {};
@@ -420,9 +421,9 @@ function AutomationPanel() {
   );
 }
 
-export type SettingsTab = "account" | "preferences" | "compute" | "automation" | "usage";
+export type SettingsTab = "account" | "preferences" | "models" | "compute" | "automation" | "usage";
 
-const SETTINGS_TABS: readonly SettingsTab[] = ["account", "preferences", "compute", "automation", "usage"];
+const SETTINGS_TABS: readonly SettingsTab[] = ["account", "preferences", "models", "compute", "automation", "usage"];
 
 interface SettingsModalProps {
   readonly isOpen: boolean;
@@ -523,13 +524,17 @@ export function SettingsModal(props: SettingsModalProps) {
                 }}
               >
                 <Tabs.ListContainer>
-                  <Tabs.List aria-label="Settings tabs" className="w-full">
+                  <Tabs.List aria-label="Settings tabs" className="w-full overflow-x-auto">
                     <Tabs.Tab id="account" className="min-h-11 flex-1 px-2 text-sm md:min-h-9">
                       Account
                       <Tabs.Indicator />
                     </Tabs.Tab>
                     <Tabs.Tab id="preferences" className="min-h-11 flex-1 px-2 text-sm md:min-h-9">
                       Preferences
+                      <Tabs.Indicator />
+                    </Tabs.Tab>
+                    <Tabs.Tab id="models" className="min-h-11 flex-1 px-2 text-sm md:min-h-9">
+                      Models
                       <Tabs.Indicator />
                     </Tabs.Tab>
                     <Tabs.Tab id="compute" className="min-h-11 flex-1 px-2 text-sm md:min-h-9">
@@ -689,6 +694,10 @@ export function SettingsModal(props: SettingsModalProps) {
                   >
                     Save
                   </Button>
+                </Tabs.Panel>
+
+                <Tabs.Panel id="models" className="pt-4">
+                  <ModelEndpointsPanel />
                 </Tabs.Panel>
 
                 <Tabs.Panel id="compute" className="pt-4">

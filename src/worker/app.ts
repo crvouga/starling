@@ -360,6 +360,52 @@ export function createStarlingApp(cp: StarlingControlPlane) {
     });
   });
 
+  // ---------- Model endpoints (Settings → Models) ----------
+  // API keys are accepted here and never returned. Failures carry the endpoint's own explanation.
+
+  const endpointReply = (c: Context, out: { ok: boolean; status?: number; error?: string; code?: string }) =>
+    out.ok
+      ? c.json(out)
+      : c.json({ error: out.error, code: out.code }, (out.status ?? 500) as 400 | 404 | 422 | 503);
+  const jsonBody = async (c: Context): Promise<unknown> => {
+    try {
+      return await c.req.json();
+    } catch {
+      return undefined;
+    }
+  };
+
+  app.get("/api/model-endpoints", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return c.json({ endpoints: await cp.listModelEndpoints(auth.userId) });
+  });
+  app.post("/api/model-endpoints/discover", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return endpointReply(c, await cp.discoverModelEndpointModels(auth.userId, await jsonBody(c)));
+  });
+  app.post("/api/model-endpoints", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return endpointReply(c, await cp.createModelEndpoint(auth.userId, await jsonBody(c)));
+  });
+  app.patch("/api/model-endpoints/:id", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return endpointReply(c, await cp.updateModelEndpoint(auth.userId, c.req.param("id"), await jsonBody(c)));
+  });
+  app.post("/api/model-endpoints/:id/test", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return endpointReply(c, await cp.testModelEndpoint(auth.userId, c.req.param("id"), await jsonBody(c)));
+  });
+  app.delete("/api/model-endpoints/:id", async (c) => {
+    const auth = await authed(c);
+    if (!auth) return c.json({ error: "Unauthorized" }, 401);
+    return endpointReply(c, await cp.deleteModelEndpoint(auth.userId, c.req.param("id")));
+  });
+
   // ---------- External automation ----------
 
   app.get("/api/automation/credentials", async (c) => {

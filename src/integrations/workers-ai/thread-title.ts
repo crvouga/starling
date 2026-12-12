@@ -3,7 +3,7 @@
  * reads as a list of tasks rather than a list of first messages ("hello", "can you look at…").
  */
 import { z } from "zod";
-import { runWorkersAiStructuredOutput, type WorkersAiBinding } from "./agent.ts";
+import { consumeWorkersAiResponse, runWorkersAiStructuredOutput, type WorkersAiBinding } from "./agent.ts";
 
 /** The structured-output schema name; the local simulation recognises title requests by it. */
 export const THREAD_TITLE_SCHEMA_NAME = "thread_title";
@@ -53,9 +53,32 @@ export async function generateThreadTitle(params: {
   conversation: readonly { role: string; content: string }[];
   threadId?: string;
   retryDelaysMs?: readonly number[];
+  /**
+   * Ask for the title as plain text on exactly `model`, with no structured output and no fallback
+   * models: a user's own endpoint may not support JSON schemas, and titles stay on that endpoint.
+   */
+  plainText?: boolean;
+  signal?: AbortSignal;
 }): Promise<string | null> {
   const excerpt = titleExcerpt(params.conversation);
   if (!excerpt) return null;
+  if (params.plainText) {
+    if (!params.model) throw new Error("A plain-text title needs a model.");
+    const raw = await params.ai.run(
+      params.model,
+      {
+        messages: [
+          { role: "system", content: `${SYSTEM_PROMPT} Reply with the title only.` },
+          { role: "user", content: `Title this thread.\n\n${excerpt}` },
+        ],
+        stream: false,
+        max_tokens: 1_024,
+      },
+      params.signal ? { signal: params.signal } : undefined,
+    );
+    const { text } = await consumeWorkersAiResponse(raw);
+    return cleanThreadTitle(text);
+  }
   const { data } = await runWorkersAiStructuredOutput({
     ai: params.ai,
     model: params.model,

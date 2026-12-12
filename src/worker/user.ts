@@ -30,6 +30,10 @@ export class User extends DurableObject<StarlingWorkerEnv> {
     this.#rt = new UserRuntime({
       store,
       sheets: { vaultKey: env.STARLING_VAULT_KEY },
+      modelEndpoints: {
+        vaultKey: env.STARLING_VAULT_KEY,
+        allowLoopback: env.MODEL_ENDPOINTS_ALLOW_LOOPBACK === "true",
+      },
       threads: (userId, threadId) => env.THREADS.getByName(threadObjectName(userId, threadId)),
       broadcast: (m) => this.#broadcast(m),
       setAlarm: async (atMs) => {
@@ -66,6 +70,13 @@ export class User extends DurableObject<StarlingWorkerEnv> {
 
   inspectSheet(threadId:string,credentialId:string) { return this.#rt.inspectSheet(threadId,credentialId); }
   sheetAction(request: Parameters<UserRuntime["sheetAction"]>[0]) { return this.#rt.sheetAction(request); }
+  listModelEndpoints() { return this.#rt.listModelEndpoints(); }
+  discoverModelEndpointModels(input: unknown) { return this.#rt.discoverModelEndpointModels(input); }
+  createModelEndpoint(input: unknown) { return this.#rt.createModelEndpoint(input); }
+  updateModelEndpoint(id: string, input: unknown) { return this.#rt.updateModelEndpoint(id, input); }
+  testModelEndpoint(id: string, input: unknown) { return this.#rt.testModelEndpoint(id, input); }
+  deleteModelEndpoint(id: string) { return this.#rt.deleteModelEndpoint(id); }
+  resolveModelEndpoint(id: string) { return this.#rt.resolveModelEndpoint(id); }
   ensureProfile(...a: Parameters<UserRuntime["ensureProfile"]>) { return this.#rt.ensureProfile(...a); }
   getProfile(...a: Parameters<UserRuntime["getProfile"]>) { return this.#rt.getProfile(...a); }
   getUsageReport() { return this.#rt.getUsageReport(); }

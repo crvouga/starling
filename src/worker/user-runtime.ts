@@ -2,6 +2,26 @@ import type { SheetRequest, SheetResult } from "../domain/sheets.ts";
 import { sheetAction, type SheetConfig } from "./sheets.ts";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import { probeOpenSandbox } from "../compute/opensandbox.ts";
+import {
+  DEFAULT_ENDPOINT_CONTEXT_WINDOW_TOKENS,
+  endpointHost,
+  MAX_MODEL_ENDPOINTS,
+  ModelEndpointCreateSchema,
+  ModelEndpointDiscoverSchema,
+  ModelEndpointIdSchema,
+  ModelEndpointTestSchema,
+  ModelEndpointUpdateSchema,
+  normalizeModelEndpointBaseUrl,
+  type ModelEndpointCheckStatus,
+  type ModelEndpointView,
+} from "../domain/model-endpoints.ts";
+import {
+  checkModelEndpointModel,
+  listModelEndpointModels,
+  ModelEndpointError,
+  type ModelEndpointConnection,
+} from "../integrations/model-endpoint/client.ts";
+import { openSecret, sealSecret, VaultUnavailableError, vaultConfigured } from "./vault.ts";
 import { ThreadToUserOpSchema, type ThreadToUserResult } from "../domain/ops.ts";
 import type { ResourceAssociation } from "../domain/resources.ts";
 import { createRandomIdGenerator, systemClock, type Clock } from "../domain/types.ts";
@@ -22,9 +42,50 @@ import type { UserProfile, UserStore, UserUsageReport } from "./user-store.ts";
 
 const AUTOMATION_SECRET_PREFIX = "sta_";
 
+/**
+ * Outcome of a Settings → Models request. Failures are values, not exceptions, so the exact
+ * message and HTTP status survive Durable Object RPC: 400 invalid input, 404 unknown endpoint,
+ * 422 the endpoint itself refused or failed, 503 this deployment cannot store keys.
+ */
+export type ModelEndpointResult<T> =
+  | ({ readonly ok: true } & T)
+  | { readonly ok: false; readonly status: 400 | 404 | 422 | 503; readonly error: string; readonly code?: string };
+
+/** What a Thread DO needs to call an endpoint for one run: the decrypted key stays in memory there. */
+export interface ResolvedModelEndpoint {
+  readonly id: string;
+  readonly name: string;
+  readonly baseUrl: string;
+  readonly apiKey: string | null;
+  readonly models: readonly string[];
+  readonly contextWindowTokens: number;
+}
+
+function endpointFailure(err: unknown): { ok: false; status: 400 | 404 | 422 | 503; error: string; code?: string } {
+  if (err instanceof VaultUnavailableError) return { ok: false, status: 503, error: err.message, code: "VAULT_UNAVAILABLE" };
+  if (err instanceof ModelEndpointError) return { ok: false, status: 422, error: err.message, code: err.code };
+  if (err && typeof err === "object" && "issues" in err && Array.isArray((err as { issues: unknown[] }).issues)) {
+    const issue = (err as { issues: { message?: string; path?: unknown[] }[] }).issues[0];
+    const field = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+    return { ok: false, status: 400, error: `${field}${issue?.message ?? "Invalid input"}`, code: "INVALID_INPUT" };
+  }
+  throw err;
+}
+
+class EndpointInputError extends Error {}
+
 export interface UserRuntimePorts {
   readonly store: UserStore;
   readonly sheets?: SheetConfig;
+  /** User-supplied OpenAI-compatible model endpoints (Settings → Models). */
+  readonly modelEndpoints?: {
+    /** `STARLING_VAULT_KEY`: seals API keys at rest. Without it endpoints that need a key cannot be saved. */
+    readonly vaultKey?: string;
+    /** Replaces `fetch` for endpoint calls (tests). */
+    readonly fetch?: typeof fetch;
+    /** Local development only: allow http(s) endpoints on loopback. */
+    readonly allowLoopback?: boolean;
+  };
   /** A Thread DO's command endpoint (durable outbox delivery target). */
   readonly threads: (userId: string, threadId: string) => { applyCommand(p: { userId: string; command: unknown }): Promise<unknown> };
   readonly broadcast: (message: SyncServerMessage) => void;
@@ -305,6 +366,215 @@ export class UserRuntime {
 
   sheetAction(request: SheetRequest): Promise<SheetResult> {
     return sheetAction(this.#store, this.#p.sheets ?? {}, request);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Model endpoints (Settings → Models)
+  // ---------------------------------------------------------------------------
+
+  listModelEndpoints(): ModelEndpointView[] {
+    return this.#store.listModelEndpoints();
+  }
+
+  #endpointBaseUrl(raw: string): string {
+    const normalized = normalizeModelEndpointBaseUrl(raw, { allowLoopback: this.#p.modelEndpoints?.allowLoopback });
+    if (!normalized.ok) throw new EndpointInputError(normalized.reason);
+    return normalized.baseUrl;
+  }
+
+  #sealContext(endpointId: string): string[] {
+    return ["model-endpoint", this.#store.getProfile().userId, endpointId, "api_key"];
+  }
+
+  async #storedKey(endpointId: string): Promise<string | null> {
+    const sealed = this.#store.getModelEndpointSealedKey(endpointId);
+    if (sealed === null) return null;
+    return openSecret(this.#p.modelEndpoints?.vaultKey, this.#sealContext(endpointId), sealed);
+  }
+
+  /**
+   * The key for a request: the one entered, none (null), or the stored one (undefined). A stored
+   * key is only reused for the same host, so editing the URL can never send it somewhere new.
+   */
+  async #keyFor(apiKey: string | null | undefined, endpointId: string | undefined, baseUrl: string): Promise<string | null> {
+    if (apiKey !== undefined) return apiKey;
+    if (!endpointId) return null;
+    const existing = this.#store.getModelEndpoint(endpointId);
+    if (!existing) throw new EndpointInputError("Unknown model endpoint.");
+    if (!existing.hasApiKey) return null;
+    if (endpointHost(existing.baseUrl) !== endpointHost(baseUrl)) {
+      throw new EndpointInputError("The endpoint's address changed. Enter the API key again so it is only sent to the new address you chose.");
+    }
+    return this.#storedKey(endpointId);
+  }
+
+  #connection(baseUrl: string, apiKey: string | null): ModelEndpointConnection {
+    return { baseUrl, apiKey, fetch: this.#p.modelEndpoints?.fetch };
+  }
+
+  async #run<T>(fn: () => Promise<ModelEndpointResult<T>>): Promise<ModelEndpointResult<T>> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof EndpointInputError) return { ok: false, status: 400, error: err.message, code: "INVALID_INPUT" };
+      return endpointFailure(err);
+    }
+  }
+
+  /** Lists the models an endpoint offers, so Settings can offer them. Nothing is stored. */
+  discoverModelEndpointModels(input: unknown): Promise<ModelEndpointResult<{ baseUrl: string; models: string[]; listed: boolean; message?: string }>> {
+    return this.#run<{ baseUrl: string; models: string[]; listed: boolean; message?: string }>(async () => {
+      const req = ModelEndpointDiscoverSchema.parse(input);
+      const baseUrl = this.#endpointBaseUrl(req.baseUrl);
+      const apiKey = await this.#keyFor(req.apiKey, req.endpointId, baseUrl);
+      try {
+        const models = await listModelEndpointModels(this.#connection(baseUrl, apiKey));
+        return { ok: true, baseUrl, models, listed: true };
+      } catch (err) {
+        if (err instanceof ModelEndpointError && err.code === "NOT_FOUND") {
+          return {
+            ok: true,
+            baseUrl,
+            models: [],
+            listed: false,
+            message: `${endpointHost(baseUrl)} does not list its models. Type the model names it serves.`,
+          };
+        }
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * Checks the endpoint with a real streamed tool call on one model, the way runs use it. A failure
+   * rejects the save with the endpoint's own explanation; a model that answers without calling the
+   * tool is saved with a warning.
+   */
+  async #verify(conn: ModelEndpointConnection, model: string): Promise<{ status: ModelEndpointCheckStatus; message: string }> {
+    const check = await checkModelEndpointModel(conn, model);
+    return { status: check.status, message: check.message };
+  }
+
+  createModelEndpoint(input: unknown): Promise<ModelEndpointResult<{ endpoint: ModelEndpointView }>> {
+    return this.#run<{ endpoint: ModelEndpointView }>(async () => {
+      const req = ModelEndpointCreateSchema.parse(input);
+      if (this.#store.listModelEndpoints().length >= MAX_MODEL_ENDPOINTS) {
+        throw new EndpointInputError(`You can add at most ${MAX_MODEL_ENDPOINTS} model endpoints. Remove one first.`);
+      }
+      const baseUrl = this.#endpointBaseUrl(req.baseUrl);
+      const apiKey = req.apiKey ?? null;
+      if (apiKey !== null && !vaultConfigured(this.#p.modelEndpoints?.vaultKey)) throw new VaultUnavailableError();
+      const id = this.#ids.next("mep");
+      const check = await this.#verify(this.#connection(baseUrl, apiKey), req.models[0]!);
+      const sealedKey = apiKey === null ? null : await sealSecret(this.#p.modelEndpoints?.vaultKey, this.#sealContext(id), apiKey);
+      const endpoint = this.#store.saveModelEndpoint({
+        id,
+        name: req.name,
+        baseUrl,
+        models: req.models,
+        contextWindowTokens: req.contextWindowTokens ?? DEFAULT_ENDPOINT_CONTEXT_WINDOW_TOKENS,
+        sealedKey,
+        check,
+      });
+      return { ok: true, endpoint };
+    });
+  }
+
+  updateModelEndpoint(endpointId: string, input: unknown): Promise<ModelEndpointResult<{ endpoint: ModelEndpointView }>> {
+    return this.#run<{ endpoint: ModelEndpointView }>(async () => {
+      const id = ModelEndpointIdSchema.parse(endpointId);
+      const existing = this.#store.getModelEndpoint(id);
+      if (!existing) return { ok: false, status: 404, error: "Unknown model endpoint.", code: "NOT_FOUND" };
+      const req = ModelEndpointUpdateSchema.parse(input);
+      const baseUrl = req.baseUrl === undefined ? existing.baseUrl : this.#endpointBaseUrl(req.baseUrl);
+      const apiKey = await this.#keyFor(req.apiKey, id, baseUrl);
+      if (req.apiKey && !vaultConfigured(this.#p.modelEndpoints?.vaultKey)) throw new VaultUnavailableError();
+      const models = req.models ?? [...existing.models];
+      // Re-check whenever what a run would call changed; a rename alone needs no network call.
+      const addedModel = models.find((m) => !existing.models.includes(m));
+      const changed = baseUrl !== existing.baseUrl || req.apiKey !== undefined || addedModel !== undefined;
+      const check = changed ? await this.#verify(this.#connection(baseUrl, apiKey), addedModel ?? models[0]!) : null;
+      const sealedKey =
+        req.apiKey === undefined
+          ? undefined
+          : req.apiKey === null
+            ? null
+            : await sealSecret(this.#p.modelEndpoints?.vaultKey, this.#sealContext(id), req.apiKey);
+      const endpoint = this.#store.saveModelEndpoint({
+        id,
+        name: req.name ?? existing.name,
+        baseUrl,
+        models,
+        contextWindowTokens: req.contextWindowTokens ?? existing.contextWindowTokens,
+        sealedKey,
+        check,
+      });
+      return { ok: true, endpoint };
+    });
+  }
+
+  /** Runs the connection check on one enabled model and records the result (pass or fail). */
+  testModelEndpoint(
+    endpointId: string,
+    input: unknown,
+  ): Promise<ModelEndpointResult<{ check: { status: ModelEndpointCheckStatus; message: string } }>> {
+    return this.#run<{ check: { status: ModelEndpointCheckStatus; message: string } }>(async () => {
+      const id = ModelEndpointIdSchema.parse(endpointId);
+      const existing = this.#store.getModelEndpoint(id);
+      if (!existing) return { ok: false, status: 404, error: "Unknown model endpoint.", code: "NOT_FOUND" };
+      const { model } = ModelEndpointTestSchema.parse(input);
+      let check: { status: ModelEndpointCheckStatus; message: string };
+      try {
+        check = await this.#verify(this.#connection(existing.baseUrl, await this.#storedKey(id)), model);
+      } catch (err) {
+        if (!(err instanceof ModelEndpointError)) throw err;
+        check = { status: "failed", message: err.message };
+      }
+      this.#store.recordModelEndpointCheck(id, check);
+      return { ok: true, check };
+    });
+  }
+
+  deleteModelEndpoint(endpointId: string): ModelEndpointResult<{ deleted: true }> {
+    const id = ModelEndpointIdSchema.safeParse(endpointId);
+    if (!id.success || !this.#store.deleteModelEndpoint(id.data)) {
+      return { ok: false, status: 404, error: "Unknown model endpoint.", code: "NOT_FOUND" };
+    }
+    return { ok: true, deleted: true };
+  }
+
+  /** For the owner's Thread DO, at the start of a run on one of this user's endpoints. */
+  async resolveModelEndpoint(endpointId: string): Promise<ModelEndpointResult<{ endpoint: ResolvedModelEndpoint }>> {
+    const existing = this.#store.getModelEndpoint(endpointId);
+    if (!existing) {
+      return {
+        ok: false,
+        status: 404,
+        code: "MODEL_ENDPOINT_NOT_FOUND",
+        error: "This thread's model endpoint was removed. Choose another model in the composer, or add the endpoint again in Settings → Models.",
+      };
+    }
+    try {
+      const apiKey = await this.#storedKey(endpointId);
+      return {
+        ok: true,
+        endpoint: {
+          id: existing.id,
+          name: existing.name,
+          baseUrl: existing.baseUrl,
+          apiKey,
+          models: existing.models,
+          contextWindowTokens: existing.contextWindowTokens,
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 503,
+        code: "MODEL_ENDPOINT_KEY_UNAVAILABLE",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   // Automation credentials (external systems trigger threads through the existing API)

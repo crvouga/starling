@@ -100,7 +100,7 @@ export async function startLocalServer(options: LocalServerOptions): Promise<Loc
   const appOrigin = `http://${host}:${options.port}`;
   const previewDomain = "preview.localhost";
   const previewOrigin = `http://${previewDomain}:${options.previewPort}`;
-  const world = options.world ?? new World({ realTimers: true, appOrigin, clock: systemClock, ids: createRandomIdGenerator, github: async () => createFakeGitHub() });
+  const world = options.world ?? new World({ realTimers: true, appOrigin, clock: systemClock, ids: createRandomIdGenerator, github: async () => createFakeGitHub(), allowLoopbackModelEndpoints: true });
   const cp = createLocalControlPlane(world, {
     appOrigin,
     additionalOrigins: loopbackAliases(host, options.port),
