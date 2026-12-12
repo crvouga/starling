@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  compactionTriggerTokens,
   DEFAULT_WORKERS_AI_MODEL,
   mapReasoningEffortToWorkersAi,
   WORKERS_AI_RUN_LIMITS,
@@ -282,13 +283,144 @@ describe("Workers AI deterministic context compaction (compactConversationMessag
     expect(first.messages[1]?.role).toBe("system");
     const summaryContent = first.messages[1]?.content ?? "";
     expect(summaryContent).toContain("Compacted summary of 42 earlier conversation entries");
-    expect(summaryContent).toContain("[tools: fs_read]");
-    expect(summaryContent.length).toBeLessThanOrEqual(4_000);
+    expect(summaryContent).toContain("[tools: fs_read(");
+    expect(summaryContent.length).toBeLessThanOrEqual(12_000);
+    // Every user request survives compaction.
+    for (let i = 1; i <= 14; i++) expect(summaryContent).toContain(`Step ${i}: inspect module_${i}.ts`);
     // Exact 6 most recent non-system messages preserved in order
     expect(first.messages.slice(2)).toEqual(messages.slice(-6));
     expect(first.estimatedTokens).toBeLessThan(
       compactConversationMessages(messages, { triggerTokens: 1_000_000 }).estimatedTokens,
     );
+  });
+});
+
+describe("compaction keeps what the agent needs to make progress", () => {
+  const longHistory = (steps: number): WorkersAiChatMessage[] => {
+    const messages: WorkersAiChatMessage[] = [{ role: "system", content: AGENT_SYSTEM_PROMPT }];
+    messages.push({ role: "user", content: "Fix the flaky sidebar test and open a PR" });
+    for (let i = 1; i <= steps; i++) {
+      messages.push({
+        role: "assistant",
+        content: `Reading file ${i}`,
+        tool_calls: [{ id: `c${i}`, type: "function", function: { name: "fs_read", arguments: JSON.stringify({ path: `f${i}.ts` }) } }],
+      });
+      messages.push({ role: "tool", tool_call_id: `c${i}`, name: "fs_read", content: `contents of f${i} ${"x".repeat(2_000)}` });
+    }
+    return messages;
+  };
+
+  it("keeps the user's request and the newest steps when the summary is over budget", () => {
+    const result = compactConversationMessages(longHistory(200), { triggerTokens: 2_000, keepRecentMessages: 4 });
+    const summary = result.messages[1]!.content ?? "";
+    expect(summary).toContain("Fix the flaky sidebar test and open a PR");
+    expect(summary).toContain("older steps omitted");
+    expect(summary).toContain("f195.ts");
+    expect(summary).not.toContain('"f2.ts"');
+    expect(summary.length).toBeLessThanOrEqual(12_000);
+  });
+
+  it("never starts the kept window on an orphaned tool result", () => {
+    for (const keep of [1, 2, 3, 4, 5]) {
+      const result = compactConversationMessages(longHistory(10), { triggerTokens: 500, keepRecentMessages: keep });
+      const firstKept = result.messages[2]!;
+      expect(firstKept.role).not.toBe("tool");
+    }
+  });
+
+  it("waits until context is actually scarce for large-context models", () => {
+    expect(compactionTriggerTokens("@cf/deepseek-ai/deepseek-v4.1-flash-1017")).toBe(96_000);
+    expect(compactionTriggerTokens("@cf/openai/gpt-oss-120b")).toBe(64_000);
+    expect(compactionTriggerTokens("@cf/qwen/qwen3-30b-a3b-fp8")).toBe(24_000);
+  });
+});
+
+describe("long runs stay productive and always answer", () => {
+  /** A model that reads the same file forever, but answers in prose when tools are switched off. */
+  const loopingAi = (seen: WorkersAiRunInput[]): WorkersAiBinding => ({
+    async run(_model, input) {
+      seen.push(input);
+      if (input.tool_choice === "none") {
+        return { choices: [{ finish_reason: "stop", message: { content: "Read index.ts. Not done: the fix. Reply continue." } }] };
+      }
+      return {
+        choices: [{
+          finish_reason: "tool_calls",
+          message: {
+            content: null,
+            tool_calls: [{ id: `c${seen.length}`, type: "function", function: { name: "fs_read", arguments: JSON.stringify({ path: "index.ts" }) } }],
+          },
+        }],
+        usage: { prompt_tokens: 100, completion_tokens: 10 },
+      };
+    },
+  });
+
+  it("refuses the third identical call and reports progress when the step limit is reached", async () => {
+    let reads = 0;
+    const registry = new AgentToolRegistry({ async fs_read() { reads += 1; return { content: "ok" }; } });
+    const seen: WorkersAiRunInput[] = [];
+    const events: AgentTurnStepEvent[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ai: loopingAi(seen),
+      threadId: "thr_loop",
+      effort: "medium",
+      history: [{ role: "user", content: "Fix index.ts" }],
+      toolRegistry: registry,
+      toolContext: makeToolContext(),
+      checkQuota: () => ({ allowed: true }),
+      maxSteps: 5,
+      onStepEvent: (e) => events.push(e),
+    });
+    expect(reads).toBe(2);
+    const refused = events.filter((e) => e.kind === "tool_end" && e.ok === false);
+    expect(refused).toHaveLength(3);
+    expect(refused[0]?.output).toContain("Repeated call not run");
+
+    expect(result.status).toBe("quota_exceeded");
+    expect(result.errorCode).toBe("MAX_STEPS_EXCEEDED");
+    expect(result.wrappedUp).toBe(true);
+    expect(result.finalText).toContain("Reply continue");
+    const wrap = seen.at(-1)!;
+    expect(wrap.tool_choice).toBe("none");
+    expect(String(wrap.messages.at(-1)?.content)).toContain("step limit");
+  });
+
+  it("lets an identical read run again after a write may have changed its result", async () => {
+    let reads = 0;
+    const registry = new AgentToolRegistry({
+      async fs_read() { reads += 1; return { content: String(reads) }; },
+      async fs_write() { return { written: "index.ts" }; },
+    });
+    const script = ["fs_read", "fs_read", "fs_write", "fs_read"];
+    let i = 0;
+    const ai: WorkersAiBinding = {
+      async run() {
+        const name = script[i++];
+        if (!name) return { choices: [{ finish_reason: "stop", message: { content: "done" } }] };
+        return { choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [
+          { id: `c${i}`, type: "function", function: { name, arguments: JSON.stringify({ path: "index.ts" }) } },
+        ] } }] };
+      },
+    };
+    const result = await runWorkersAiAgentTurn({
+      ai, threadId: "thr_rw", effort: "medium", history: [{ role: "user", content: "edit" }],
+      toolRegistry: registry, toolContext: makeToolContext(), checkQuota: () => ({ allowed: true }),
+    });
+    expect(result.status).toBe("completed");
+    expect(reads).toBe(3);
+  });
+
+  it("does not spend a wrap-up call when the monthly budget is the reason to stop", async () => {
+    const seen: WorkersAiRunInput[] = [];
+    const result = await runWorkersAiAgentTurn({
+      ai: loopingAi(seen), threadId: "thr_budget", effort: "medium", history: [{ role: "user", content: "go" }],
+      toolRegistry: new AgentToolRegistry({ async fs_read() { return { content: "ok" }; } }),
+      toolContext: makeToolContext(),
+      checkQuota: () => ({ allowed: false, code: "MONTHLY_BUDGET_EXCEEDED", message: "cap" }),
+    });
+    expect(seen).toHaveLength(0);
+    expect(result.wrappedUp).toBeFalsy();
   });
 });
 

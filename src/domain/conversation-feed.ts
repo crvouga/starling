@@ -25,6 +25,8 @@ export type FeedEntry =
 export type FeedSource = Omit<EventSource, "id" | "userId"> & Partial<Pick<EventSource, "id" | "userId">>;
 
 const BUDGET_CODES = new Set(["MONTHLY_BUDGET_EXCEEDED", "RUN_TOKEN_BUDGET_EXCEEDED"]);
+/** Codes with their own title; a step limit is not a usage (spend) limit. */
+const KNOWN_ERROR_CODES = new Set([...BUDGET_CODES, "MAX_STEPS_EXCEEDED", "RUN_INTERRUPTED", "CONTROL_PLANE_UNAVAILABLE"]);
 
 function errorTitle(code: string): string {
   switch (code) {
@@ -85,6 +87,7 @@ export function buildConversationFeed(thread: FeedSource, dismissed: ReadonlySet
         if (event.recovered || dismissed.has(key)) break;
         feed.push({ kind: "error", key, atMs, code: event.code, message: event.message,
           title: event.source === "execution" ? "Execution interrupted"
+            : KNOWN_ERROR_CODES.has(event.code) ? errorTitle(event.code)
             : event.quota ? "Usage limit reached" : "Model provider issue",
           budget: event.quota || BUDGET_CODES.has(event.code) });
         group = undefined;

@@ -382,6 +382,24 @@ describe("Concurrency cap, monthly spending cap & Workers AI inference quota enf
     expect(world.user(USER).getUsageReport().reservedUsd).toBe(0);
   });
 
+  it("a run that hits its step limit replies with a progress report instead of failing silently", async () => {
+    const ai = createScriptedAi((input, i) =>
+      input.tool_choice === "none"
+        ? { text: "Cloned the repo and found the bug in ThreadsPane.tsx. Not done: the fix. Reply continue." }
+        : { text: i === 0 ? "Looking around." : "", toolCalls: [{ name: "thread_status", args: { threadId: `thr_${i}` } }] },
+    );
+    world = new World({ ai, config: { maxAgentSteps: 3 } });
+    await world.mutate(USER, "createThread", { threadId: "thr_steps" });
+    await world.send(USER, "thr_steps", "fix the sidebar");
+    await world.settle();
+
+    expect(ai.calls.at(-1)?.tool_choice).toBe("none");
+    const snap = (await world.threadSnapshot(USER, "thr_steps")) as never;
+    const reply = rows(snap, "messages").find((m) => m.role === "assistant");
+    expect(String(reply?.text ?? reply?.content)).toContain("Reply continue");
+    expect(rows(snap, "runs").at(-1)?.status).toBe("completed");
+  });
+
   it("a thread whose run is refused for budget moves to Attention without any inference", async () => {
     const ai = createScriptedAi(() => ({ text: "must not run" }));
     world = new World({ ai });

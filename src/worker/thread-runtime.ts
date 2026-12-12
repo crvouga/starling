@@ -779,7 +779,28 @@ export class ThreadRuntime {
         next = this.#finishNow(run.runId, { status: "completed" });
       } else if (result.status === "cancelled") {
         this.#store.finishRun({ runId: run.runId, status: "cancelled" });
+      } else if (result.status === "quota_exceeded" && result.wrappedUp) {
+        // A run paused at its step/token limit that reported its progress is a reply, not a failure:
+        // the report says what was done and that "continue" resumes.
+        this.#store.appendAssistantMessage({
+          runId: run.runId,
+          messageId: assistantMessageId,
+          text: result.finalText,
+          resourceIds: [...published],
+        });
+        next = this.#finishNow(run.runId, { status: "completed" });
       } else {
+        // What the agent said in steps that finished (and what it published) stays visible next to
+        // the error. Text from a stream that broke mid-answer is not kept: it would read as a reply.
+        const said = result.finalText.trim();
+        if (said || published.size > 0) {
+          this.#store.appendAssistantMessage({
+            runId: run.runId,
+            messageId: assistantMessageId,
+            text: said || "Published files before the run stopped.",
+            resourceIds: [...published],
+          });
+        }
         next = this.#finishNow(run.runId, {
           status: "failed",
           errorCode: result.errorCode ?? (result.status === "quota_exceeded" ? "RUN_TOKEN_BUDGET_EXCEEDED" : (provider?.errorCode ?? "WORKERS_AI_ERROR")),
