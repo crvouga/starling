@@ -10,6 +10,7 @@ import { useRovingTabindex, usePaneKeyHandler } from "../keyboard/list-navigatio
 import { IconButton, SectionIcon } from "../ui/icons.tsx";
 import {
   AnimatedCount,
+  Collapse,
   DisclosureChevron,
   Swap,
 } from "../ui/motion.tsx";
@@ -35,6 +36,42 @@ interface ThreadsPaneProps {
   readonly footer?: ReactNode;
 }
 
+/** Quiet groups folded away at the bottom of the list, like T3 Code's sidebar. */
+type DockGroup = "snoozed" | "settled";
+const DOCK_GROUPS: readonly { readonly key: DockGroup; readonly label: string }[] = [
+  { key: "snoozed", label: "Snoozed" },
+  { key: "settled", label: "Settled" },
+];
+const DOCK_STORAGE_KEY = "starling.threads.dockOpen";
+
+function readDockOpen(): Record<DockGroup, boolean> {
+  try {
+    const saved = JSON.parse(localStorage.getItem(DOCK_STORAGE_KEY) ?? "{}") as Partial<Record<DockGroup, boolean>>;
+    return { snoozed: saved.snoozed === true, settled: saved.settled === true };
+  } catch {
+    return { snoozed: false, settled: false };
+  }
+}
+
+/** A root and its sub-threads stay together: the branch is active while any row in it still needs work. */
+function groupRows(tree: readonly ThreadTreeRow[]) {
+  const groups: Record<"active" | DockGroup, ThreadTreeRow[]> = { active: [], snoozed: [], settled: [] };
+  let branch: ThreadTreeRow[] = [];
+  const flush = () => {
+    if (!branch.length) return;
+    const root = branch[0]!.thread.section;
+    const active = branch.some(({ thread }) => thread.section === "attention" || thread.section === "working");
+    groups[active ? "active" : root === "snoozed" ? "snoozed" : "settled"].push(...branch);
+    branch = [];
+  };
+  for (const row of tree) {
+    if (row.depth === 0) flush();
+    branch.push(row);
+  }
+  flush();
+  return groups;
+}
+
 export function ThreadsPane(props: ThreadsPaneProps) {
   const asideRef = useRef<HTMLElement | null>(null);
   const menu = useMenu();
@@ -55,6 +92,15 @@ export function ThreadsPane(props: ThreadsPaneProps) {
   const term = query.trim().toLowerCase();
   const { visible, matches } = visibleThreadTree(tree, folded, props.selectedThreadId, term);
   const firstMatch = visible.find((row) => matches.has(row.thread.id));
+  const groups = groupRows(tree);
+  const [dockOpen, setDockOpen] = useState(readDockOpen);
+  const toggleDock = (key: DockGroup) => setDockOpen((previous) => {
+    const next = { ...previous, [key]: !previous[key] };
+    try { localStorage.setItem(DOCK_STORAGE_KEY, JSON.stringify(next)); } catch { /* per-browser convenience only */ }
+    return next;
+  });
+  const groupVisible = (rows: readonly ThreadTreeRow[]) =>
+    visibleThreadTree(rows, folded, props.selectedThreadId, "").visible;
   // Reveal a search result after returning to the normal list, or on a palette jump.
   useEffect(() => {
     if (props.revealSeq) setQuery("");
@@ -202,7 +248,37 @@ export function ThreadsPane(props: ThreadsPaneProps) {
       <nav aria-label="Threads" className="flex min-h-0 flex-1 flex-col">
         <ScrollShadow role={term ? "region" : undefined} aria-label={term ? "Thread matches" : undefined} className="min-h-0 flex-1 overflow-y-auto p-2">
           {term && !matches.size && <p className="px-3 py-2 text-sm text-muted">No matching threads.</p>}
-          {visible.map(renderTreeRow)}
+          {term ? visible.map(renderTreeRow) : <>
+            {groupVisible(groups.active).map(renderTreeRow)}
+            {DOCK_GROUPS.map(({ key, label }) => {
+              const rows = groups[key];
+              if (!rows.length) return null;
+              const open = dockOpen[key];
+              const shown = groupVisible(rows);
+              // A collapsed group still shows the open thread (and its ancestors) so the selection never disappears.
+              const pinned = open ? [] : shown.filter(({ thread }) =>
+                thread.id === props.selectedThreadId || isAncestorOf(rows, thread.id, props.selectedThreadId));
+              const pinnedIds = new Set(pinned.map(({ thread }) => thread.id));
+              return (
+                <section key={key} aria-label={label} className="mt-2 border-t border-border/60 pt-2">
+                  <button type="button" data-kb-item="" data-section={key} aria-expanded={open}
+                    onClick={() => toggleDock(key)}
+                    className="flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-3 text-left text-muted transition-colors hover:bg-default/60 hover:text-foreground md:min-h-9">
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <SectionIcon section={key} className="size-4 shrink-0" />
+                      <span className="truncate text-sm font-medium">{label}</span>
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-2 tabular-nums">
+                      <AnimatedCount value={rows.filter((row) => row.depth === 0).length} className="text-xs" />
+                      <DisclosureChevron open={open} className="size-4" />
+                    </span>
+                  </button>
+                  <Collapse open={open}>{shown.filter(({ thread }) => !pinnedIds.has(thread.id)).map(renderTreeRow)}</Collapse>
+                  {pinned.map(renderTreeRow)}
+                </section>
+              );
+            })}
+          </>}
         </ScrollShadow>
           {props.footer && (
             <div className="safe-bottom flex shrink-0 flex-wrap items-center gap-0.5 border-t border-border/60 px-2 py-1.5">
@@ -290,6 +366,14 @@ function ThreadRow(props: {
       {props.progress && <div className="mt-1 text-xs tabular-nums text-muted">{props.progress}</div>}
     </button>
   );
+}
+
+function isAncestorOf(rows: readonly ThreadTreeRow[], id: string, descendantId: string | null): boolean {
+  const parents = new Map(rows.map((row) => [row.thread.id, row.parentId]));
+  for (let cursor = descendantId ? parents.get(descendantId) ?? null : null; cursor; cursor = parents.get(cursor) ?? null) {
+    if (cursor === id) return true;
+  }
+  return false;
 }
 
 function formatRelativeTime(timestampMs: number): string {
