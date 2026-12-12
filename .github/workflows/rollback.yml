@@ -41,11 +41,7 @@ jobs:
       REASON: ${{ github.event.inputs.reason }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci --ignore-scripts
+      - uses: ./.github/actions/setup
       - name: Roll back
         run: |
           ARGS=(--yes --message "rollback: ${REASON}")

@@ -22,38 +22,73 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: starling-deploy-${{ github.event.inputs.target_environment || 'production' }}
-  cancel-in-progress: false
-
+# Fast path: `verify` and `images` run in parallel; `deploy` starts as soon as both pass.
+# Concurrency is on the deploy job only, so a newer commit verifies while an older one deploys,
+# and a deploy whose commit is no longer the tip of main is skipped (the newer run ships it).
 jobs:
   verify:
     uses: ./.github/workflows/pr.yml
     secrets: inherit
 
-  # Multi-arch signed runtime image. The deploy job consumes only the immutable digest.
-  runtime-image:
-    needs: verify
+  # The sandbox image is content-addressed: its tag is a hash of every file the Dockerfile reads.
+  # When that hash already exists it is reused as-is (no build, no push, no Cloudflare image
+  # preparation), which is what keeps most deploys fast. One build feeds both backends:
+  #  - GHCR multi-arch, cosign-signed, pinned by digest -> RUNTIME_IMAGE_REF (user machines)
+  #  - its linux/amd64 variant pushed to registry.cloudflare.com -> Cloudflare Containers
+  images:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: ${{ github.event.inputs.target_environment || 'production' }}
     permissions:
       contents: read
       packages: write
       id-token: write # cosign keyless signing (GitHub OIDC)
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      CF_REPO: starling-sandbox
     outputs:
-      ref: ${{ steps.ref.outputs.ref }}
+      runtime_ref: ${{ steps.ghcr.outputs.ref }}
+      sandbox_image: ${{ steps.cf.outputs.image }}
     steps:
       - uses: actions/checkout@v4
-      - id: name
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/runtime" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+
+      - name: Content hash of the image inputs
+        id: hash
+        run: |
+          set -euo pipefail
+          # Everything under container/, .dockerignore, and every local path a COPY reads.
+          mapfile -t srcs < <(awk 'toupper($1)=="COPY" && $0 !~ /--from/ { for (i = 2; i < NF; i++) if ($i !~ /^--/) print $i }' container/Dockerfile)
+          mapfile -t files < <(find container .dockerignore "${srcs[@]}" -type f | LC_ALL=C sort -u)
+          printf 'input: %s\n' "${files[@]}"
+          hash="$(sha256sum "${files[@]}" | sha256sum | cut -c1-16)"
+          echo "hash=$hash" | tee -a "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/runtime" >> "$GITHUB_OUTPUT"
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - id: build
+
+      - name: Look up existing runtime image
+        id: existing
+        env:
+          TAG: ${{ steps.hash.outputs.image }}:content-${{ steps.hash.outputs.hash }}
+        run: |
+          if digest="$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest}}' 2>/dev/null | jq -er .digest)"; then
+            echo "Reusing $TAG ($digest)"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo "$TAG not found; building."
+          fi
+
+      - if: steps.existing.outputs.digest == ''
+        uses: docker/setup-qemu-action@v3
+      - if: steps.existing.outputs.digest == ''
+        uses: docker/setup-buildx-action@v3
+      - if: steps.existing.outputs.digest == ''
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -61,26 +96,72 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ${{ steps.name.outputs.image }}:sha-${{ github.sha }}
+            ${{ steps.hash.outputs.image }}:content-${{ steps.hash.outputs.hash }}
+            ${{ steps.hash.outputs.image }}:sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
       - uses: sigstore/cosign-installer@v3
-      - name: Sign image by digest (keyless)
+      - name: Ensure the image is signed (keyless, by digest)
+        id: ghcr
         env:
-          REF: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "$REF"
-      - id: ref
-        env:
-          REF: ${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}
+          REF: ${{ steps.hash.outputs.image }}@${{ steps.existing.outputs.digest || steps.build.outputs.digest }}
+          IDENTITY: ^https://github\.com/${{ github.repository }}/\.github/workflows/main\.yml@
         run: |
-          case "$REF" in *@sha256:*) ;; *) echo "build did not yield a digest" >&2; exit 1 ;; esac
+          case "$REF" in *@sha256:*) ;; *) echo "::error::no runtime image digest" >&2; exit 1 ;; esac
+          if cosign verify "$REF" --certificate-identity-regexp "$IDENTITY" \
+               --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null 2>&1; then
+            echo "already signed"
+          else
+            cosign sign --yes "$REF"
+          fi
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
+      - name: Require Cloudflare credentials
+        run: |
+          [ -n "${CLOUDFLARE_API_TOKEN:-}" ] && [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] \
+            || { echo "::error::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID missing (see docs/DEPLOYMENT.md)."; exit 1; }
+      - uses: ./.github/actions/setup
+
+      - name: Publish the amd64 variant to the Cloudflare registry
+        id: cf
+        env:
+          RUNTIME_REF: ${{ steps.ghcr.outputs.ref }}
+          HASH: ${{ steps.hash.outputs.hash }}
+        run: |
+          set -euo pipefail
+          registry=registry.cloudflare.com
+          repo="${registry}/${CLOUDFLARE_ACCOUNT_ID}/${CF_REPO}"
+          creds="$RUNNER_TEMP/cf-registry-creds.json"
+          npx wrangler containers registries credentials "$registry" --pull --push --json > "$creds"
+          field() {
+            node -e 'const b = require("node:fs").readFileSync(process.argv[1], "utf8");
+              process.stdout.write(JSON.parse(b.slice(b.indexOf("{")))[process.argv[2]]);' "$creds" "$1"
+          }
+          user="$(field username)"
+          field password | docker login --username "$user" --password-stdin "$registry"
+          rm -f "$creds"
+          lookup() { docker buildx imagetools inspect "${repo}:${HASH}" --format '{{json .Manifest}}' 2>/dev/null | jq -er .digest; }
+          if digest="$(lookup)"; then
+            echo "Reusing ${CF_REPO}:${HASH} (${digest}) in the Cloudflare registry"
+          else
+            docker pull --quiet --platform linux/amd64 "$RUNTIME_REF"
+            docker tag "$RUNTIME_REF" "${CF_REPO}:${HASH}"
+            npx wrangler containers push "${CF_REPO}:${HASH}"
+            digest="$(lookup)"
+          fi
+          case "$digest" in sha256:*) ;; *) echo "::error::could not resolve the Cloudflare registry digest" >&2; exit 1 ;; esac
+          # The account id is a secret, and job outputs containing secrets are dropped; deploy re-adds it.
+          echo "image=${CF_REPO}@${digest}" >> "$GITHUB_OUTPUT"
+
   deploy:
-    needs: [verify, runtime-image]
+    needs: [verify, images]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: ${{ github.event.inputs.target_environment || 'production' }}
+    concurrency:
+      group: starling-deploy-${{ github.event.inputs.target_environment || 'production' }}
+      cancel-in-progress: false
     permissions:
       contents: read
     env:
@@ -88,13 +169,25 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
     steps:
+      # Runs that finish out of order must not roll production back to an older commit.
+      - name: Skip if a newer commit is already on main
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
+          if [ -n "$head" ] && [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::notice::main is at ${head::12}; its own run deploys it. Skipping ${GITHUB_SHA::12}."
+            echo "STALE=true" >> "$GITHUB_ENV"
+          fi
+
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
+        if: env.STALE != 'true'
+      - uses: ./.github/actions/setup
+        if: env.STALE != 'true'
 
       - name: Require deploy credentials
+        if: env.STALE != 'true'
         env:
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
@@ -109,6 +202,7 @@ jobs:
           fi
 
       - name: Resolve target
+        if: env.STALE != 'true'
         id: target
         run: |
           if [ "$TARGET_ENV" = "staging" ]; then
@@ -120,6 +214,7 @@ jobs:
           fi
 
       - name: Require digest-pinned machine images
+        if: env.STALE != 'true'
         env:
           OPENSANDBOX_IMAGE_REF: ${{ vars.OPENSANDBOX_IMAGE_REF }}
           OPENSANDBOX_EXECD_IMAGE_REF: ${{ vars.OPENSANDBOX_EXECD_IMAGE_REF }}
@@ -133,17 +228,20 @@ jobs:
             fi
           done
 
-      - name: Install and build
-        run: npm ci && npm run build
+      - name: Build
+        if: env.STALE != 'true'
+        run: npm run build
         env:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
 
       - name: Provision Cloudflare resources (idempotent)
+        if: env.STALE != 'true'
         env:
           ROTATE_ACCESS_TOKEN: ${{ github.event.inputs.rotate_access_token == 'true' && '1' || '' }}
         run: npm run provision
 
       - name: Sync Worker secrets
+        if: env.STALE != 'true'
         env:
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
           CLERK_JWT_KEY: ${{ secrets.CLERK_JWT_KEY }}
@@ -168,9 +266,11 @@ jobs:
           '
 
       - name: Deploy Worker
+        if: env.STALE != 'true'
         env:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ vars.VITE_CLERK_PUBLISHABLE_KEY || secrets.VITE_CLERK_PUBLISHABLE_KEY }}
-          RUNTIME_IMAGE_REF: ${{ needs.runtime-image.outputs.ref }}
+          RUNTIME_IMAGE_REF: ${{ needs.images.outputs.runtime_ref }}
+          SANDBOX_IMAGE: ${{ needs.images.outputs.sandbox_image }}
           OPENSANDBOX_IMAGE_REF: ${{ vars.OPENSANDBOX_IMAGE_REF }}
           OPENSANDBOX_EXECD_IMAGE_REF: ${{ vars.OPENSANDBOX_EXECD_IMAGE_REF }}
           CLOUDFLARED_IMAGE_REF: ${{ vars.CLOUDFLARED_IMAGE_REF }}
@@ -178,7 +278,27 @@ jobs:
           MACHINES_CF_API_TOKEN_SET: ${{ secrets.MACHINES_CF_API_TOKEN != '' && '1' || '' }}
           WRANGLER_ENV_FLAG: ${{ steps.target.outputs.wrangler_env }}
         run: |
-          ARGS=(--tag "sha-${GITHUB_SHA::12}" --message "main ${GITHUB_SHA}")
+          # Deploy with the prebuilt sandbox image instead of letting Wrangler rebuild the Dockerfile.
+          # wrangler.jsonc keeps the Dockerfile form so local `npm run deploy` still works.
+          node -e '
+            const fs = require("node:fs");
+            const config = JSON.parse(fs.readFileSync("wrangler.jsonc", "utf8"));
+            const patch = (c) => {
+              for (const container of c.containers ?? []) {
+                for (const name of Object.keys(container.images ?? {})) {
+                  if (name !== "sandbox") throw new Error(`no prebuilt image for container image "${name}"`);
+                  container.images[name] = {
+                    image: `registry.cloudflare.com/${process.env.CLOUDFLARE_ACCOUNT_ID}/${process.env.SANDBOX_IMAGE}`,
+                  };
+                }
+              }
+            };
+            patch(config);
+            for (const env of Object.values(config.env ?? {})) patch(env);
+            fs.writeFileSync("wrangler.deploy.json", JSON.stringify(config, null, 2));
+          '
+          [ -n "${SANDBOX_IMAGE:-}" ] || { echo "::error::no sandbox image from the images job"; exit 1; }
+          ARGS=(--config wrangler.deploy.json --tag "sha-${GITHUB_SHA::12}" --message "main ${GITHUB_SHA}")
           # shellcheck disable=SC2206
           ARGS+=($WRANGLER_ENV_FLAG)
           ARGS+=(--var "RUNTIME_IMAGE_REF:${RUNTIME_IMAGE_REF}")
@@ -201,11 +321,13 @@ jobs:
           npx wrangler deploy "${ARGS[@]}"
 
       - name: Ensure Cloudflare zone, DNS records and registrar delegation
+        if: env.STALE != 'true'
         env:
           CLERK_SECRET_KEY: ${{ secrets.CLERK_SECRET_KEY }}
         run: node scripts/ensure-dns.ts
 
       - name: Smoke test
+        if: env.STALE != 'true'
         id: smoke
         env:
           ORIGIN: ${{ steps.target.outputs.origin }}
@@ -231,7 +353,7 @@ jobs:
       # `wrangler rollback` without a version id reverts to the previous deployment, so no version
       # id has to be captured before deploying. Durable Object migrations are NOT reverted.
       - name: Roll back on smoke failure
-        if: failure() && steps.smoke.outcome == 'failure'
+        if: env.STALE != 'true' && (failure() && steps.smoke.outcome == 'failure')
         env:
           WRANGLER_ENV_FLAG: ${{ steps.target.outputs.wrangler_env }}
         run: |
