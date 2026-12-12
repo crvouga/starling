@@ -128,13 +128,30 @@ export function resolveWorkersAiModelSpec(modelId?: string | null): WorkersAiMod
  * token cap, is what normally ends a long run. The monthly USD budget remains the real spend guard.
  */
 export const WORKERS_AI_RUN_LIMITS = {
-  maxStepsPerRun: 40,
+  maxStepsPerRun: 100,
   maxOutputTokensPerStep: 4_096,
   maxTotalTokensPerRun: 1_000_000,
+  /** Floor for small-context models; see `compactionTriggerTokens` for the per-model trigger. */
   compactionTriggerTokens: 24_000,
-  compactionKeepRecentMessages: 8,
-  maxToolOutputChars: 8_000,
+  /** Upper bound however large the context window: every step re-sends the context. */
+  maxCompactionTriggerTokens: 96_000,
+  compactionKeepRecentMessages: 24,
+  maxToolOutputChars: 12_000,
 } as const;
+
+/**
+ * When a run starts compacting its history for `modelId`: half its context window, between the
+ * floor and the cap. Compacting early makes the agent forget files it already read and re-read them,
+ * and rewrites the prompt prefix (defeating prefix caching), so it waits until context is actually
+ * scarce.
+ */
+export function compactionTriggerTokens(modelId: string): number {
+  const window = resolveWorkersAiModelSpec(modelId).contextWindowTokens;
+  return Math.max(
+    WORKERS_AI_RUN_LIMITS.compactionTriggerTokens,
+    Math.min(WORKERS_AI_RUN_LIMITS.maxCompactionTriggerTokens, Math.floor(window / 2)),
+  );
+}
 
 export function mapReasoningEffortToWorkersAi(
   effort: ReasoningEffort,
