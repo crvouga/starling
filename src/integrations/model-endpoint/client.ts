@@ -371,22 +371,29 @@ export function validateChatStream(
 
   const readWithIdleTimeout = async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const idle = new Promise<never>((_, reject) => {
+    let onAbort: (() => void) | undefined;
+    const signal = options.signal;
+    const stop = new Promise<never>((_, reject) => {
       timer = setTimeout(
         () => reject(new ModelEndpointError("TIMEOUT", `${host(conn)} stopped sending data for ${Math.round(idleMs / 1000)}s.`, { transient: true })),
         idleMs,
       );
+      // A cancelled run must not wait for the provider's next byte.
+      onAbort = () => reject(new DOMException("Model endpoint request cancelled", "AbortError"));
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
     try {
-      return await Promise.race([reader.read(), idle]);
+      return await Promise.race([reader.read(), stop]);
     } finally {
       clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   };
 
   const fail = async (controller: ReadableStreamDefaultController<Uint8Array>, err: unknown) => {
-    await reader.cancel().catch(() => undefined);
     controller.error(err);
+    // Release the upstream connection; don't wait on a provider that has gone silent.
+    void reader.cancel().catch(() => undefined);
   };
 
   return new ReadableStream<Uint8Array>({
@@ -400,7 +407,7 @@ export function validateChatStream(
         try {
           read = await readWithIdleTimeout();
         } catch (err) {
-          if (err instanceof ModelEndpointError) throw err;
+          if (err instanceof ModelEndpointError || isAbort(err)) throw err;
           if (options.signal?.aborted) throw new DOMException("Model endpoint request cancelled", "AbortError");
           throw new ModelEndpointError(
             "UNREACHABLE",

@@ -95,7 +95,11 @@ Secrets: `CLERK_SECRET_KEY`, `CLERK_JWT_KEY`, `GITHUB_WEBHOOK_SECRET`, `PREVIEW_
 
 Vars: `APP_ORIGIN`, `PREVIEW_DOMAIN`, `MACHINES_DOMAIN`, `MACHINES_CF_ACCOUNT_ID`, `MACHINES_CF_ZONE_ID`, `RUNTIME_IMAGE_REF`, `OPENSANDBOX_IMAGE_REF`, `OPENSANDBOX_EXECD_IMAGE_REF`, `CLOUDFLARED_IMAGE_REF`, `CLERK_APPLICATION_ID`, `CLERK_PUBLISHABLE_KEY`, `WORKERS_AI_MODEL`, `GITHUB_API_URL`, `DEFAULT_*`, `MAX_AGENT_STEPS`, `MAX_RUN_TOKENS`. The four image refs are empty in `wrangler.jsonc` and overridden by CI; an empty or unpinned ref makes machine enrollment fail closed.
 
-For Google Sheets, set the environment secret `STARLING_VAULT_KEY` once using 32 random bytes encoded as base64. The deploy workflow syncs it to the Worker. Keep it stable across releases. Replacing the key makes existing grants unreadable and users must revoke and reconnect them. Without a key the broker rejects connections, reads and writes.
+Google Sheets and user model endpoints need the environment secret `STARLING_VAULT_KEY`. Set it once using 32 random bytes encoded as base64. The deploy workflow syncs it to the Worker.
+- Keep the key stable across releases. Replacing it makes existing Sheets grants and saved endpoint API keys unreadable. Users then have to reconnect Sheets and enter their endpoint keys again; the error tells them where.
+- Without a key, the Sheets broker rejects connections, reads and writes, and saving an endpoint with an API key fails with 503.
+
+`MODEL_ENDPOINTS_ALLOW_LOOPBACK=true` lets users add `http://localhost` endpoints. It is for local development only; never set it in a deployed environment.
 
 Local dev login stays disabled unless `ALLOW_LOCAL_DEV_LOGIN` is set (never in deployed environments).
 

@@ -9,9 +9,10 @@ This document states the threat model and separates controls **verifiable in thi
 1. **User identity and sessions**: Clerk session JWTs that grant access to a user's `User` and `Thread` Durable Objects and sandboxes.
 2. **GitHub OAuth tokens**: held by Clerk and fetched server-side on demand. They are never given to browsers, replicas, prompts, sandboxes or user machines.
 3. **Tenant state**: per-user `User` SQLite, per-thread `Thread` SQLite, the browser replica, and tenant-prefixed R2 checkpoints.
-4. **Spend**: Workers AI usage, managed-cloud compute time, concurrency. Limits are enforced by the `User` Durable Object, outside the agent.
-5. **User machines**: a connected machine must never run another user's workload and never holds broad credentials.
-6. **Cloudflare account**: the Worker holds a Tunnel+DNS-scoped token only for machine lifecycle; machines hold none.
+4. **User model endpoint keys**: API keys a user saves for their own OpenAI-compatible endpoints.
+5. **Spend**: Workers AI usage, managed-cloud compute time, concurrency. Limits are enforced by the `User` Durable Object, outside the agent.
+6. **User machines**: a connected machine must never run another user's workload and never holds broad credentials.
+7. **Cloudflare account**: the Worker holds a Tunnel+DNS-scoped token only for machine lifecycle; machines hold none.
 
 ## Adversaries and untrusted inputs
 
@@ -49,6 +50,24 @@ This document states the threat model and separates controls **verifiable in thi
 - `/auth/local` dev login is refused unless `ALLOW_LOCAL_DEV_LOGIN` is set, which is never set in deployed environments.
 - Signing out wipes the OPFS replica and notifies all tabs.
 - GitHub token failure modes (missing scopes, revoked/expired token, org SAML/SSO restriction, shared Clerk dev credentials) are detected and surfaced rather than falling back to unauthenticated calls.
+
+### User model endpoints
+
+How keys are stored and used:
+- **Encrypted at rest.** A key is sealed with AES-GCM under `STARLING_VAULT_KEY`, with additional data `("model-endpoint", userId, endpointId, "api_key")`. A sealed key copied to another row or another user will not decrypt.
+- **Never replicated.** The key lives in `private_model_endpoint_keys`, which is never replicated. Browsers only see `has_api_key`, and no API returns the key.
+- **Decrypted only for a call.** The key is decrypted in the `User` DO only to check the endpoint or to hand it to the owning `Thread` DO for one run. It goes only in the `Authorization` header to the saved base URL.
+- **Bound to one host.** If the base URL's host changes, the key must be entered again, so a saved key cannot be redirected to a host the user did not type it for.
+
+How the endpoint itself is restricted:
+- **Address checks (SSRF).** Base URLs must use HTTPS and may not contain credentials or a query. IPv4 private, loopback, link-local, CGNAT, benchmark and multicast ranges are refused, as are non-global IPv6 addresses, single-label hosts and local suffixes. `MODEL_ENDPOINTS_ALLOW_LOOPBACK` relaxes this for loopback only, for local development. The checks look at the URL, not at DNS answers, so a public name that resolves to a private address is not caught here. Cloudflare Workers' `fetch` cannot reach private networks anyway, so this rests on the platform.
+- **No redirects.** Redirects are refused (`redirect: "manual"`), so the key is never forwarded.
+- **Limits.** Headers must arrive within 120 s, a stream may be silent for at most 300 s, and response bodies are size-bounded.
+- **Error messages.** Provider error text is shortened and the key is removed from it before it reaches the thread or a log.
+
+How spend and terms are handled:
+- **Spend.** Endpoint runs still take a concurrency slot through `reserve_run`, but they cost $0 against Starling's budget. The provider bills the user.
+- **Terms.** The UI tells users to use only keys the provider allows for this use. Starling ships no presets for subscription-reselling proxies.
 
 ### Automation credentials
 
