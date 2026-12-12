@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Checkbox, EmptyState, Modal, Separator } from "@heroui/react";
 import {
+  AlarmClock,
+  AlarmClockOff,
+  CheckCheck,
   MoreHorizontal,
   Copy,
   CornerLeftUp,
@@ -11,7 +14,8 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { formatCompactTokens, formatUsd } from "../../domain/cost.ts";
-import type { ThreadSection } from "../../domain/lifecycle.ts";
+import { snoozeEntries } from "./thread-menu.tsx";
+import type { SnoozeRuleInput, ThreadSection } from "../../domain/lifecycle.ts";
 import type { ThreadSnapshot, ThreadSummary } from "../../domain/thread.ts";
 import type { GitHubRepoSummary } from "../../integrations/github/client.ts";
 import { useThreadSubscription } from "../../sync/react.tsx";
@@ -36,6 +40,8 @@ interface ThreadPaneProps {
   readonly onSendMessage: (mode?: "send" | "queue" | "steer") => void;
   readonly onInterrupt: () => void;
   readonly onResolveApproval: (approvalId: string, decision: "approved" | "denied") => void;
+  readonly onSnooze: (rule: SnoozeRuleInput) => void;
+  readonly onWake: () => void;
   readonly onSettle: (acknowledgedObligations: readonly string[]) => void;
   readonly onReactivate: () => void;
   readonly threadsPaneOpen: boolean;
@@ -163,14 +169,26 @@ export function ThreadPane(props: ThreadPaneProps) {
           </h1>
         </div>
         <div className="flex shrink-0 items-center">
+          {thread && (threadSection === "settled" ? (
+            <IconButton label="Reopen" shortcutId="thread.reopen" icon={RotateCcw} onPress={props.onReactivate} />
+          ) : (
+            <>
+              {threadSection === "snoozed" ? (
+                <IconButton label="Wake thread" shortcutId="thread.wake" icon={AlarmClockOff} onPress={props.onWake} />
+              ) : (
+                <button type="button" aria-label="Snooze" title="Snooze" aria-haspopup="menu"
+                  data-shortcut="thread.snooze" className={ICON_BUTTON_CLASS}
+                  onClick={(event) => menu.openAtElement(event.currentTarget, snoozeEntries(props.onSnooze), "Snooze", "end")}>
+                  <AlarmClock />
+                </button>
+              )}
+              <IconButton label="Settle thread" shortcutId="thread.settle" icon={CheckCheck} onPress={handleOpenSettle} />
+            </>
+          ))}
           {thread && props.contextMenuItems && <button type="button" aria-label="Thread actions" aria-haspopup="menu"
             className={ICON_BUTTON_CLASS} onClick={(event) => menu.openAtElement(event.currentTarget, threadActions, "Thread actions", "end")}>
             <MoreHorizontal />
           </button>}
-
-          {thread && threadSection === "settled" ? (
-            <IconButton label="Reopen" shortcutId="thread.reopen" icon={RotateCcw} onPress={props.onReactivate} />
-          ) : null}
 
           {props.onToggleResourcesPane && <IconButton
             label="Toggle resources pane"

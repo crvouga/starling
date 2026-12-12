@@ -205,7 +205,7 @@ export function ThreadsPane(props: ThreadsPaneProps) {
           {visible.map(renderTreeRow)}
         </ScrollShadow>
           {props.footer && (
-            <div className="safe-bottom flex shrink-0 items-center gap-0.5 border-t border-border/60 px-2 py-1.5">
+            <div className="safe-bottom flex shrink-0 flex-wrap items-center gap-0.5 border-t border-border/60 px-2 py-1.5">
               {props.footer}
             </div>
           )}
@@ -227,7 +227,8 @@ function ThreadRow(props: {
   progress?: string;
 }) {
   const { thread, selected, colored } = props;
-  const secondaryText = thread.reasonCode === "awaiting_user_feedback" ? "" : thread.statusLabel;
+  const secondaryText = thread.section === "settled" ? "Settled"
+    : thread.reasonCode === "awaiting_user_feedback" ? "" : thread.statusLabel;
 
   return (
     <button
@@ -276,7 +277,9 @@ function ThreadRow(props: {
         <Swap value={secondaryText} className="min-w-0 truncate text-sm text-muted md:text-xs">
           {secondaryText}
         </Swap>
-        {colored && thread.hasPendingApproval ? (
+        {thread.section === "settled" || thread.section === "snoozed" ? (
+          <SectionIcon section={thread.section} className="size-4 shrink-0" />
+        ) : colored && thread.hasPendingApproval ? (
           <Chip size="sm" variant="soft" color="accent" className="h-5 shrink-0 px-2 text-xs font-medium">
             Approve
           </Chip>
