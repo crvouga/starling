@@ -1,4 +1,3 @@
-import { DelegationSchema } from "../domain/delegation.ts";
 import { z } from "zod";
 import { DEFAULT_WORKERS_AI_MODEL } from "../domain/ai-config.ts";
 import { MAX_MONTHLY_BUDGET_USD, MIN_MONTHLY_BUDGET_USD } from "../domain/cost.ts";
@@ -746,16 +745,7 @@ export const updatePreferencesMutation = defineMutation({
   },
 });
 
-// The User DO allocates child IDs and enqueues all instructions in the same transaction.
-export const delegateMutation = defineMutation({
-  name: "delegate",
-  source: "user",
-  tables: ["threads"],
-  inputSchema: DelegationSchema,
-});
-
 export const MUTATION_REGISTRY = {
-  delegate: delegateMutation,
   createThread: createThreadMutation,
   sendMessage: sendMessageMutation,
   interruptRun: interruptRunMutation,

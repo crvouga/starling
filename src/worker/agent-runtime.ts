@@ -265,17 +265,6 @@ export function createThreadToolRegistry(d: AgentRuntimeDeps): AgentToolRegistry
       if (result.status !== "ok") throw new Error(result.status === "denied" ? result.message : "Unexpected model response");
       return result.value;
     },
-    swarm_create: async (assignment) => {
-      const result = await d.callUser({
-        kind: "create_swarm",
-        opId: d.newId("swarm"),
-        parentThreadId: d.threadId,
-        assignment,
-      });
-      if (result.status === "denied") throw new Error(result.message);
-      if (result.status !== "ok" || !result.value) throw new Error("Missing swarm launch result");
-      return result.value;
-    },
     thread_create_child: async (input) => {
       const childThreadId = d.newId("thr");
       const result = await d.callUser({

@@ -15,13 +15,16 @@ A workspace for working with agents on documents, data, software and other tasks
 ### Working across threads
 
 - Drag a thread, resource or model into the composer. Review the labels before sending, or remove one with its × button. Use `@` to search by name from the keyboard. Select a thread reference in a sent message to open it.
-- Choose **Sub-agent** to delegate one task or **Swarm** to assign two to eight independent tasks. Give each agent a self-contained brief. Follow work in the left sidebar and open any child to steer it directly. Results return to the parent.
+- In **Thread actions**, choose **New child thread** to start a related conversation. Ask the agent to split independent work across child threads to run it in parallel. Open a child on the left to steer it. Results return to the parent.
 - Ask the agent to read a referenced thread, organize threads under a parent, rename a resource or change its blocking role. Only idle threads without children can go to trash. Ask for the trash list to find and restore one. Removing a resource detaches it from the thread.
 - Ask for available models, save a named model and effort preset, or apply a preset to a thread. Presets are personal. Changing a preset leaves previous thread selections unchanged.
 
 ### Working with files and services
 
-- Ask the agent to analyze a workbook, verify the totals, and return a new file. It can publish a download that survives sandbox shutdown. The viewer shows worksheet values, CSV and TSV tables, PDF pages, text and raster images. Download the original for full formatting or larger tables.
+- In an existing thread, choose **Add resource → New file** and enter a name ending in .xlsx, .csv, .tsv, .md, .txt or .json. Save edits as a separate resource and drag the copy into chat. The original stays available.
+- Paste ranges, select cells for totals, sort or filter the view, and edit formulas in Excel workbooks. Arithmetic, percentages, SUM, COUNT, MIN, MAX, AVERAGE, PRODUCT, MEDIAN, ROUND, ABS, INT and SQRT recalculate locally on the current sheet. Other formulas may show cached values. CSV and TSV formulas are text. Partial sheets are read-only. The grid displays up to 500 rows and 64 columns, with up to 1,024 characters per cell.
+- Edit text in DOCX, PPTX, ODT and ODP files. The text view omits graphics and page layout. Open Markdown, zoom images and PDFs, play audio or video, or extract individual ZIP entries into Resources.
+- Ask the agent to analyze a larger workbook, verify totals, and publish a download that survives sandbox shutdown.
 - Attach workspace folders, files, processes, repositories, pull requests, issues and links. The **Other resource** option saves a named reference. Use the search fields to find threads and resources.
 - Service references such as `@service:postgres` and `@service:stripe` report the local emulator fleet. They do not authorize access to live accounts. Folder contents and process logs require an awake workspace.
 - Inline references also work, including `@pr:owner/repo#42`, `@folder:"Weekly reports"`, `@file:notes.md` and `@process:dev`.

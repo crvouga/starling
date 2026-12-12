@@ -67,8 +67,6 @@ interface UserProfileRow {
 interface ThreadRow {
   id: string;
   parent_thread_id: string | null;
-  swarm_id: string | null;
-  swarm_name: string | null;
   user_id: string;
   title: string;
   model: string;
@@ -469,8 +467,6 @@ export const getThreads = defineQuery<
       grouped[section].push({
         id: row.id,
         parentThreadId: row.parent_thread_id,
-        swarmId: row.swarm_id,
-        swarmName: row.swarm_name,
         title: row.title,
         section,
         reasonCode: row.reason_code,
@@ -671,8 +667,6 @@ export const getThreadSnapshot = defineQuery<
     return {
       id: row.id,
       parentThreadId: row.parent_thread_id,
-      swarmId: row.swarm_id,
-      swarmName: row.swarm_name,
       userId: row.user_id,
       title: row.title,
       createdAtMs: row.created_at_ms,

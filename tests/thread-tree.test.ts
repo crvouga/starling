@@ -61,19 +61,6 @@ describe("thread tree", () => {
     ]);
   });
 
-  it("groups named batches across statuses and moves the heading to the first visible match", () => {
-    const swarm = { swarmId: "s1", swarmName: "Migration" };
-    const rows = buildThreadTree([
-      thread("lead"), { ...thread("schema", "lead"), ...swarm },
-      thread("other", "lead"), { ...thread("api", "lead", "settled"), ...swarm },
-    ]);
-    expect(rows.map((row) => row.thread.id)).toEqual(["lead", "schema", "api", "other"]);
-    const result = visibleThreadTree(rows, folded, null, "migration");
-    expect(result.visible.map((row) => row.thread.id)).toEqual(["lead", "schema", "api"]);
-    expect([...result.headers]).toEqual([["schema", { name: "Migration", total: 2, settled: 1 }]]);
-    expect([...visibleThreadTree(rows, folded, null, "api").headers.keys()]).toEqual(["api"]);
-  });
-
   it("handles a deep chain without recursive traversal", () => {
     const rows = buildThreadTree(Array.from({ length: 12000 }, (_, i) => thread(String(i), String(i + 1))));
     expect(rows[0]?.descendants).toBe(11999);

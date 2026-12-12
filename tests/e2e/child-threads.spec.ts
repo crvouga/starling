@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 
-test("swarm tasks open as children of their parent", async ({ browser, baseURL, isMobile }) => {
+test("ordinary child threads use the same composer and report back", async ({ browser, baseURL, isMobile }) => {
   test.skip(isMobile, "Desktop drag gestures");
   const proof = process.env.STARLING_PROOF_DIR;
   const viewport = { width: 1440, height: 900 };
@@ -8,7 +8,7 @@ test("swarm tasks open as children of their parent", async ({ browser, baseURL, 
   const page = await context.newPage();
   const pause = async () => { if (proof) await page.waitForTimeout(850); };
   try {
-    await page.request.post("/auth/local", { data: { login: "swarm-" + Date.now() } });
+    await page.request.post("/auth/local", { data: { login: "family-" + Date.now() } });
     await page.goto("/");
     const input = page.getByLabel("Message composer");
     const send = async (title: string) => {
@@ -17,32 +17,34 @@ test("swarm tasks open as children of their parent", async ({ browser, baseURL, 
       await expect(page.getByRole("log")).toContainText("Simulated reply: " + title);
     };
     await send("Prepare the quarterly review");
-    await page.getByRole("button", { name: "Swarm", exact: true }).click();
-    await page.getByLabel("Swarm name").fill("Board review");
-    await page.getByLabel("Task 1 title").fill("Revenue outlook");
-    await page.getByLabel("Task 1 instruction").fill("Summarize the revenue assumptions for the board.");
-    await page.getByLabel("Task 2 title").fill("Hiring plan");
-    await page.getByLabel("Task 2 instruction").fill("Draft questions about headcount and hiring dates.");
-    await pause();
-    if (proof) await page.screenshot({ path: proof + "/assign.png" });
-    await page.getByRole("button", { name: /Launch swarm/ }).click();
-    const child = page.getByLabel("Delegation", {exact:true}).getByRole("button", { name: /Hiring plan/ });
+    const sidebar = page.getByRole("complementary", { name: "Threads" });
+    for (const title of ["Review revenue assumptions", "Check hiring dates"]) {
+      await page.getByRole("button", {name:"Thread actions", exact:true}).click();
+      await pause();
+      await page.getByRole("menuitem", {name:"New child thread"}).click();
+      await expect(page.getByTitle("Open parent thread")).toBeVisible();
+      await send(title);
+      await pause();
+      await page.getByTitle("Open parent thread").click();
+      await expect(page.getByRole("heading", {name:"Prepare the quarterly review"})).toBeVisible();
+    }
+    const child = sidebar.getByRole("button",{name:/Check hiring dates/});
     await expect(child).toBeVisible();
-    await pause();
     await page.getByLabel(/Collapse children of/).click();
     await pause();
+    await expect(child).toBeHidden();
     await page.getByLabel(/Expand children of/).click();
     await pause();
     await child.click();
-    await expect(page.getByRole("log")).toContainText("Simulated reply: Draft questions");
+    await expect(page.getByRole("log")).toContainText("Simulated reply: Check hiring dates");
     await pause();
     if (proof) await page.screenshot({ path: proof + "/child.png" });
     await page.getByTitle("Open parent thread").click();
     await expect(child).toBeVisible();
     await pause();
-    if (proof) await page.screenshot({ path: proof + "/family.png" });
+    if (proof) await page.screenshot({ path: proof + "/simplified.png" });
   } finally {
     await context.close();
-    if (proof) await page.video()?.saveAs(proof + "/swarm.webm");
+    if (proof) await page.video()?.saveAs(proof + "/simplified.webm");
   }
 });

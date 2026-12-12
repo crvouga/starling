@@ -32,10 +32,10 @@ function views(page: Page) {
   const workspace = page.getByRole("region", { name: "Workspace", exact: true });
   return {
     sidebar, workspace,
-    tabs: workspace.getByRole("tablist", { name: "Workspace tabs" }).getByRole("tab"),
+    tabs: sidebar.getByRole("tablist", { name: "Resource tabs" }).getByRole("tab"),
     link: (name: RegExp) => sidebar.getByRole("link", { name }).first(),
     showing: (name: string | RegExp) => expect(workspace.getByRole("tab", { selected: true })).toHaveAccessibleName(name),
-    thread: () => workspace.getByRole("tab", { name: "Thread", exact: true }).click(),
+    thread: () => page.getByRole("button", {name:"Back to chat"}).click(),
   };
 }
 
@@ -47,7 +47,8 @@ test("resources open beside the thread on desktop and fill the workspace on mobi
 
   await link(/Workspace/).click();
   await showing("Workspace");
-  await expect(tabs).toHaveCount(3); // Thread, resource index, Workspace
+  await expect(tabs).toHaveCount(2);
+  await expect(page.getByRole("main").getByRole("tablist")).toHaveCount(0);
   const main = page.getByRole("main", { name: "Thread" });
   if (isMobile) await expect(main).toBeHidden();
   else {
@@ -62,51 +63,49 @@ test("resources open beside the thread on desktop and fill the workspace on mobi
   const frame = page.frameLocator('iframe[title="Workspace"]');
   await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
   await expect(page.locator('iframe[title="Workspace"]')).toHaveAttribute("sandbox", /allow-same-origin/);
-  if (isMobile) await expect(sidebar).toBeHidden();
-
+  await expect(sidebar).toBeVisible();
   await expect(page).toHaveURL(/resource=/);
   const resourceUrl = page.url();
   await page.screenshot({ path: testInfo.outputPath("workspace-view.png") });
-  if (isMobile) {
-    await page.getByRole("button", { name: "Toggle resources pane" }).click();
-    await expect(sidebar).toBeVisible();
-    await sidebar.getByRole("button", { name: "Close resources pane" }).click();
-  }
   await page.reload();
   await showing("Workspace");
   await expect(frame.getByText("Recent commands", { exact: false })).toBeVisible();
-  await thread();
+  if (isMobile) await thread();
+  else await workspace.getByRole("tab", { name: "Resources", exact: true }).click();
   await expect(page.getByLabel("Message composer")).toBeVisible();
   await expect(page).not.toHaveURL(/resource=/);
   await page.goBack();
   await expect(page).toHaveURL(resourceUrl);
   await showing("Workspace");
   await page.goForward();
-  await showing("Thread");
-
-  await workspace.getByRole("tab", { name: "Resources", exact: true }).click();
+  if (isMobile) {
+    await expect(page.getByLabel("Message composer")).toBeVisible();
+    await page.goBack();
+    await workspace.getByRole("tab", { name: "Resources", exact: true }).click();
+  }
+  await showing("Resources");
   const index = workspace.getByRole("region", { name: "All resources" });
   await index.getByRole("searchbox", { name: "Find a resource" }).fill("octo/app");
   await expect(index.getByRole("link")).toHaveCount(1);
   await index.getByRole("link", { name: /octo\/app#7/ }).click({ modifiers: ["ControlOrMeta"] });
   await showing("Resources");
-  await expect(tabs).toHaveCount(4);
+  await expect(tabs).toHaveCount(3);
   expect(context.pages()).toHaveLength(1);
   await workspace.getByRole("tab", { name: PR, exact: true }).click();
   await showing(PR);
   await expect(workspace.getByRole("heading", { name: PR })).toBeVisible();
   await workspace.getByRole("button", { name: `Close ${PR}`, exact: true }).click();
-  await expect(tabs).toHaveCount(3);
+  await expect(tabs).toHaveCount(2);
   if (!isMobile) {
     await page.keyboard.press("Alt+Shift+t");
     await showing(PR);
-    await expect(tabs).toHaveCount(4);
-    await page.keyboard.press("Alt+w");
     await expect(tabs).toHaveCount(3);
+    await page.keyboard.press("Alt+w");
+    await expect(tabs).toHaveCount(2);
   }
-  await thread();
   await workspace.getByRole("button", { name: "Close Workspace", exact: true }).click();
-  await showing("Thread");
+  if (isMobile) await thread();
+  await expect(page.getByRole("tab", {name:"Thread", exact:true})).toHaveCount(0);
   await expect(page.getByLabel("Message composer")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
@@ -126,9 +125,10 @@ test("resource actions send work into the conversation and views have visible na
     await route.continue();
   });
   await quick.getByRole("button", { name: "Babysit", exact: true }).click();
-  await showing("Thread");
+  if (!isMobile) await showing(PR);
   await expect(page.getByRole("main", { name: "Thread" }).getByText(/until it is merged/).first()).toBeVisible();
   await expect(page.getByRole("status").filter({ hasText: "waiting to sync" })).toBeVisible();
+  if (isMobile) await page.goBack();
   const prTab = workspace.getByRole("tab", { name: PR, exact: true });
   await prTab.hover();
   const beforeAck = (await prTab.boundingBox())!;
@@ -142,18 +142,18 @@ test("resource actions send work into the conversation and views have visible na
   await expect(page.getByLabel("Message composer")).toHaveValue(/^Stack a new pull request/);
   await expect(page.getByLabel("Message composer")).toBeFocused();
   await page.getByLabel("Message composer").fill("");
-  // Navigating a resource link in the current tab adds a real back/forward history.
-  if (isMobile) await page.getByRole("button", { name: "Toggle resources pane" }).click();
+  if (isMobile) await page.goBack();
+  await workspace.getByRole("button", {name:"Actions for " + PR}).click();
+  await expect(page.getByRole("menuitem", { name: /Reload view/ })).toBeEnabled();
+  await expect(page.getByRole("menuitem", { name: /Open in browser tab/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await workspace.getByRole("tab", {name:"Resources", exact:true}).click();
   await link(/Workspace/).click();
   await showing("Workspace");
-  const toolbar = workspace.getByRole("toolbar", { name: "View navigation" });
-  await toolbar.getByRole("button", { name: "Back", exact: true }).click();
+  await workspace.getByRole("tab", {name:PR, exact:true}).click();
   await showing(PR);
-  await toolbar.getByRole("button", { name: "Forward", exact: true }).click();
-  await showing("Workspace");
-  await expect(toolbar.getByRole("button", { name: "Reload view" })).toBeEnabled();
-  await expect(toolbar.getByRole("button", { name: "Open in browser tab" })).toBeVisible();
-  await thread();
+  if (isMobile) await thread();
+  else await workspace.getByRole("tab", {name:"Resources", exact:true}).click();
   if (!isMobile) {
     await sidebar.getByRole("button", { name: "Actions for octo/app#7", exact: true }).click();
     await expect(page.getByRole("menuitem", { name: /^Resolve/ })).toBeVisible();

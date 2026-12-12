@@ -6,7 +6,7 @@ import { dedupeResourcesForDisplay, describeResource, groupResourcesBySection, r
 import type { ThreadSnapshot } from "../../domain/thread.ts";
 import { useMutation } from "../../sync/react.tsx";
 import { attachResourceMutation } from "../../sync/mutations.ts";
-import { formatUploadRef } from "../../domain/uploads.ts";
+import { useFileResources } from "../file-resources.ts";
 import { formatReference } from "../../domain/mentions.ts";
 import { api, type SimulateWebhookParams } from "../api.ts";
 import { usePaneKeyHandler, useRovingTabindex } from "../keyboard/list-navigation.ts";
@@ -27,6 +27,7 @@ export interface ResourcesPaneProps {
 }
 
 const referenceTypes = [
+  ["new", "New file", "artifact", "Budget.xlsx or Notes.md", "n"],
   ["folder", "Workspace folder", "folder", "reports", "d"],
   ["file", "Workspace file", "artifact", "reports/summary.md", "f"],
   ["url", "Link", "url", "https://…", "u"],
@@ -44,6 +45,7 @@ const NO_RESOURCES: readonly ResourceAssociation[] = [];
 /** A quiet list of links and their actions. Views open in the workspace's browser tabs. */
 export function ResourcesPane(props: ResourcesPaneProps) {
   const threadId = props.thread?.id ?? null;
+  const save = useFileResources();
   const attach = useMutation(attachResourceMutation);
   const [adding, setAdding] = useState<ReferenceType | null>(null);
   const [value, setValue] = useState("");
@@ -138,8 +140,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     const errors: string[] = [];
     for (const file of files) {
       try {
-        const record = await api.uploadFile(file);
-        await attach.mutate({ threadId, reference: "@upload:" + formatUploadRef(record.id, record.name) });
+        await save(threadId, file);
       } catch (error) {
         errors.push(file.name + " — " + (error instanceof Error ? error.message : "Could not attach"));
       }
@@ -153,6 +154,23 @@ export function ResourcesPane(props: ResourcesPaneProps) {
     if (!adding) return;
     const kind = adding[0];
     let name = value.trim();
+    if (kind === "new") {
+      if (!threadId || busy) return;
+      setBusy(true);
+      try {
+        const { blankFile } = await import("../blank-file.ts");
+        const file = blankFile(name);
+        if (resources.some(r => r.displayName.toLowerCase() === file.name.toLowerCase())) throw new Error("Choose a different file name.");
+        const created = await save(threadId, file);
+        setAdding(null);
+        setQuery("");
+        setNotice(null);
+        opener.open(created, threadId, "new");
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "Could not create this file.");
+      } finally { setBusy(false); }
+      return;
+    }
     const github = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)(?:\/(pull|issues)\/(\d+))?\/?(?:[?#].*)?$/i.exec(name);
     if (github && ((kind === "pr" && github[2] !== "pull") || (kind === "issue" && github[2] !== "issues"))) {
       setNotice("Choose the matching GitHub resource type.");
@@ -192,7 +210,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         }
       },
     },
-    ...referenceTypes.map((entry) => ({
+    ...referenceTypes.filter(entry => threadId || entry[0] !== "new").map((entry) => ({
       id: "mention:" + entry[0], label: entry[1], hotkey: entry[4], icon: <ResourceTypeIcon type={entry[2]} />,
       onSelect: () => { setValue(""); setNotice(null); setAdding(entry); },
     })),
@@ -342,10 +360,10 @@ export function ResourcesPane(props: ResourcesPaneProps) {
   return (
     <Root ref={asideRef} aria-label={props.embedded ? "All resources" : "Resources"} data-zone="resources" onKeyDown={onPaneKeyDown}
       className="safe-top flex h-full w-full flex-col bg-surface text-foreground">
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/60 px-3 md:h-12">
+      {!props.embedded && <header className="flex h-14 shrink-0 items-center gap-2 border-b border-border/60 px-3 md:h-12">
         <h2 data-shortcut="pane.focusResources" className="flex-1 text-sm font-semibold">Resources <span className="ml-1 text-xs font-normal text-muted">{resources.length}</span></h2>
         {!props.embedded && <IconButton label="Close resources pane" icon={ChevronRight} onPress={props.onClose} />}
-      </header>
+      </header>}
       {(props.embedded || resources.length > 5 || !!query) && <input aria-label="Find a resource" type="search" placeholder="Find a resource…" value={query} onChange={(e) => setQuery(e.target.value)} className="m-3 rounded-lg border border-border bg-background px-3 py-2 text-sm outline-none focus:border-accent" />}
       {threadId && <input ref={picker} hidden type="file" multiple aria-label="Upload to resources"
         onChange={(e) => { void attachFiles(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ""; }} />}
@@ -362,7 +380,7 @@ export function ResourcesPane(props: ResourcesPaneProps) {
         </div>}
         <div className="flex justify-end gap-2">
           <button type="button" className="px-2 text-muted" onClick={() => setAdding(null)}>Cancel</button>
-          <button type="submit" disabled={!value.trim() || attach.pending} className="rounded-lg bg-accent px-3 py-2 text-accent-foreground disabled:opacity-50">{threadId ? "Attach" : "Add to message"}</button>
+          <button type="submit" disabled={!value.trim() || attach.pending || busy} className="rounded-lg bg-accent px-3 py-2 text-accent-foreground disabled:opacity-50">{adding[0] === "new" ? "Create" : threadId ? "Attach" : "Add to message"}</button>
         </div>
       </form>}
       {notice && <p role="status" className="border-b border-border/60 px-3 py-2 text-sm text-muted">{notice}</p>}

@@ -61,7 +61,6 @@ import {
   type UserProfile,
 } from "../domain/types.ts";
 import type { ParsedWebhookEffect } from "../integrations/github/webhooks.ts";
-import type { Delegation } from "../domain/delegation.ts";
 import {
   MUTATION_REGISTRY,
   recomputeThreadLifecycleInSql,
@@ -331,8 +330,6 @@ export class UserStore {
     };
     addColumns("user_profile", { compute_preference: "TEXT NOT NULL DEFAULT 'automatic'" });
     addColumns("threads", {
-      swarm_id: "TEXT",
-      swarm_name: "TEXT",
       deleted_at_ms: "INTEGER",
       agent_run_id: "TEXT",
       agent_run_status: "TEXT",
@@ -629,15 +626,18 @@ export class UserStore {
     const nowMs = this.#clock.now();
 
     const { patch } = this.#commit({ ackedMutationId: params.mutationId, emitEmptyForAck: true }, () => {
+      if (params.name === "createThread") {
+        const { parentThreadId, threadId } = parsedInput as { parentThreadId?: string; threadId: string };
+        if (parentThreadId != null && (parentThreadId === threadId || !this.#threadExists(parentThreadId))) {
+          throw new Error("Unknown parent thread");
+        }
+      }
       def.optimistic?.(this.#sql, parsedInput as never, {
         mutationId: params.mutationId,
         userId: profile.userId,
         nowMs,
         defaultModel: this.#defaultModel,
       });
-      if (params.name === "delegate") {
-        this.#launchDelegation(parsedInput as Delegation, nowMs);
-      }
       if (params.name === "createThread") {
         const threadId = (parsedInput as { threadId: string }).threadId;
         this.#sql.exec(
@@ -1328,30 +1328,6 @@ export class UserStore {
     return result;
   }
 
-  #launchDelegation({ parentThreadId, assignment }: Delegation, nowMs: number) {
-    if (!this.#threadExists(parentThreadId)) throw new Error("Unknown parent thread");
-    const swarmId = "tasks" in assignment ? this.#ids.next("swarm") : null;
-    const name = "tasks" in assignment ? assignment.name : null;
-    const tasks = "tasks" in assignment ? assignment.tasks : [assignment];
-    const children = tasks.map(({ title, instruction }) => {
-      const threadId = this.#ids.next("thr");
-      const result = this.#dispatchOp({
-        kind: "create_child_thread",
-        opId: `child:${threadId}`,
-        parentThreadId,
-        childThreadId: threadId,
-        title,
-        prompt: instruction,
-      }, nowMs);
-      if (result.status === "denied") throw new Error(result.message);
-      if (swarmId) {
-        this.#sql.exec("UPDATE threads SET swarm_id = ?, swarm_name = ? WHERE id = ?", swarmId, name, threadId);
-      }
-      return { threadId, title };
-    });
-    return { swarmId, name, children };
-  }
-
   #dispatchOp(op: ThreadToUserOp, nowMs: number): ThreadToUserResult {
     switch (op.kind) {
       case "thread_manage":
@@ -1445,10 +1421,6 @@ export class UserStore {
         this.recordUsage({ doRequests: 1, doSqliteRowsWritten: 1, doSqliteRowsRead: 2 });
         return { status: "ok" };
       }
-      case "create_swarm": {
-        if (!this.#threadExists(op.parentThreadId)) return deny("THREAD_NOT_FOUND", "Unknown parent thread");
-        return { status: "ok", value: this.#launchDelegation(op, nowMs) };
-      }
       case "create_child_thread": {
         const parent = this.getThreadMeta(op.parentThreadId);
         if (!parent) return deny("THREAD_NOT_FOUND", "Unknown parent thread");
@@ -1513,7 +1485,7 @@ export class UserStore {
     const { action, targetThreadId: id, parentThreadId, title, offset } = op.request;
     if (action === "list" || action === "trash") {
       const rows = this.#sql.exec(
-        `SELECT id, title, parent_thread_id AS parentThreadId, swarm_name AS swarmName, status_label AS status, model
+        `SELECT id, title, parent_thread_id AS parentThreadId, status_label AS status, model
          FROM threads WHERE user_id = ? AND deleted_at_ms IS ${action === "list" ? "" : "NOT"} NULL
          ORDER BY updated_at_ms DESC, id LIMIT 50 OFFSET ?`, source.userId, offset ?? 0,
       ).toArray();
@@ -1543,7 +1515,7 @@ export class UserStore {
           if (parent?.userId !== source.userId) return missing;
           cursor = parent.parentThreadId;
         }
-        this.#sql.exec("UPDATE threads SET parent_thread_id = ?, swarm_id = NULL, swarm_name = NULL, updated_at_ms = ? WHERE id = ?", parentThreadId ?? null, nowMs, id);
+        this.#sql.exec("UPDATE threads SET parent_thread_id = ?, updated_at_ms = ? WHERE id = ?", parentThreadId ?? null, nowMs, id);
       } else if (action === "delete") {
         if (id === op.threadId || this.#sql.exec(
           `SELECT 1 FROM threads WHERE id = ? AND (has_active_agent OR has_pending_approval OR queued_count OR

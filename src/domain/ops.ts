@@ -1,6 +1,5 @@
 import { ThreadManagementSchema, ResourceUpdateSchema } from "./thread-management.ts";
 import { ModelManagementSchema } from "./model-management.ts";
-import { SwarmSchema } from "./delegation.ts";
 import { z } from "zod";
 import type { ExecutionTarget, MachineAccess } from "./compute.ts";
 import type { ResourceAssociation } from "./resources.ts";
@@ -107,12 +106,6 @@ export const ThreadToUserOpSchema = z.discriminatedUnion("kind", [
     resource: z.custom<ResourceAssociation>((v) => typeof v === "object" && v !== null),
   }),
   z.object({ kind: z.literal("remove_resource"), opId, threadId: z.string(), resourceId: z.string() }),
-  z.object({
-    kind: z.literal("create_swarm"),
-    opId,
-    parentThreadId: z.string(),
-    assignment: SwarmSchema,
-  }),
   z.object({
     kind: z.literal("create_child_thread"),
     opId,

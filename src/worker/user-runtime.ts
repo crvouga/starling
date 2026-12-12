@@ -112,7 +112,6 @@ export class UserRuntime {
     input: unknown;
   }) {
     const out = this.#store.executeClientMutation(params);
-    if (params.name === "delegate") this.#p.keepAlive(this.#deliverCommands());
     void this.#arm();
     return out;
   }

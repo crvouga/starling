@@ -129,8 +129,6 @@ export const REPLICATED_TABLE_SCHEMAS: Record<ReplicatedTable, TableSchemaMeta> 
     columns: [
       "id",
       "parent_thread_id",
-      "swarm_id",
-      "swarm_name",
       "deleted_at_ms",
       "user_id",
       "title",
@@ -373,8 +371,6 @@ const REPLICATED_DDL_ALL = `
   CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY,
     parent_thread_id TEXT,
-    swarm_id TEXT,
-    swarm_name TEXT,
     deleted_at_ms INTEGER,
     user_id TEXT NOT NULL,
     title TEXT NOT NULL,

@@ -212,26 +212,15 @@ function MessageRow(props: ConversationFeedProps & { readonly message: ThreadMes
     .map((s) => (s.kind === "markdown" ? s.text : ""))
     .filter((s) => s.length > 0)
     .join("\n\n");
-  const surfaces = segments.filter((s) => s.kind === "a2ui");
   const hasText = text.trim().length > 0;
   return (
     <article className="w-full min-w-0" data-message-id={msg.id} title={timestamp} onContextMenu={onContextMenu}>
       <div aria-busy={msg.streaming || undefined}>
-        {hasText ? (
-          <MessageMarkdown text={text} />
-        ) : msg.streaming ? (
-          <span className="text-sm text-muted motion-safe:animate-pulse">Thinking…</span>
-        ) : null}
-        {surfaces.map((s, i) =>
-          s.kind === "a2ui" ? (
-            <A2uiBlock
-              key={i}
-              source={s.source}
-              complete={s.complete && !msg.streaming}
-              onAction={(action) => props.onSendText(formatUserActionMessage(action))}
-            />
-          ) : null,
-        )}
+        {!segments.length && msg.streaming && <span className="text-sm text-muted motion-safe:animate-pulse">Thinking…</span>}
+        {segments.map((segment, index) => segment.kind === "markdown"
+          ? <MessageMarkdown key={index} text={segment.text} />
+          : <A2uiBlock key={index} source={segment.source} complete={segment.complete && !msg.streaming}
+              onAction={(action) => props.onSendText(formatUserActionMessage(action))} />)}
       </div>
       <ResourceSources resources={inlineResources} threadId={thread.id} />
       {!msg.streaming && hasText && <CopyMessage text={text} />}

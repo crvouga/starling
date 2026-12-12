@@ -1,13 +1,6 @@
 import type { ThreadSummary } from "./thread.ts";
 
-interface Swarm {
-  readonly name: string;
-  readonly total: number;
-  readonly settled: number;
-}
-
 export interface ThreadTreeRow {
-  readonly swarm?: Swarm;
   readonly thread: ThreadSummary;
   readonly parentId: string | null;
   readonly depth: number;
@@ -40,36 +33,14 @@ export function buildThreadTree(threads: readonly ThreadSummary[]): ThreadTreeRo
     if (cursor !== undefined && path.has(cursor)) parents.delete(cursor);
   }
 
-  // Keep named batches together at their first sibling's position, even across statuses.
-  const children = new Map<string | null, Map<string, string[]>>();
-  for (const [id, thread] of byId) {
+  const children = new Map<string | null, string[]>();
+  for (const id of byId.keys()) {
     const parent = parents.get(id) ?? null;
-    const siblings = children.get(parent) ?? new Map<string, string[]>();
-    const key = thread.swarmId ? "swarm:" + thread.swarmId : "thread:" + id;
-    const batch = siblings.get(key) ?? [];
-    batch.push(id);
-    siblings.set(key, batch);
+    const siblings = children.get(parent) ?? [];
+    siblings.push(id);
     children.set(parent, siblings);
   }
-  const swarms = new Map<string, Swarm>();
-  function childIds(parent: string | null): string[] {
-    const batches = children.get(parent);
-    if (!batches) return [];
-    const ids: string[] = [];
-    for (const batch of batches.values()) {
-      const first = byId.get(batch[0]!)!;
-      if (first.swarmId) {
-        const swarm = {
-          name: first.swarmName || "Swarm",
-          total: batch.length,
-          settled: batch.filter((id) => byId.get(id)!.section === "settled").length,
-        };
-        for (const id of batch) swarms.set(id, swarm);
-      }
-      for (const id of batch) ids.push(id);
-    }
-    return ids;
-  }
+  const childIds = (parent: string | null) => children.get(parent) ?? [];
 
   const rows = new Map<string, { -readonly [K in keyof ThreadTreeRow]: ThreadTreeRow[K] }>();
   const stack = childIds(null).reverse();
@@ -77,7 +48,7 @@ export function buildThreadTree(threads: readonly ThreadSummary[]): ThreadTreeRo
     const id = stack.pop()!;
     const parentId = parents.get(id) ?? null;
     const depth = parentId === null ? 0 : rows.get(parentId)!.depth + 1;
-    rows.set(id, { swarm: swarms.get(id), thread: byId.get(id)!, parentId, depth, descendants: 0, settled: 0, attention: 0 });
+    rows.set(id, { thread: byId.get(id)!, parentId, depth, descendants: 0, settled: 0, attention: 0 });
     const branch = childIds(id);
     for (let i = branch.length - 1; i >= 0; i--) stack.push(branch[i]!);
   }
@@ -105,7 +76,7 @@ export function visibleThreadTree(
   const path = new Set<string>();
   for (let i = rows.length - 1; i >= 0; i--) {
     const { thread, parentId } = rows[i]!;
-    if (term && [thread.title, thread.statusLabel, thread.swarmName ?? "", ...thread.resourceBadges]
+    if (term && [thread.title, thread.statusLabel, ...thread.resourceBadges]
       .some((value) => value.toLowerCase().includes(term))) matches.add(thread.id);
     if (term ? matches.has(thread.id) : thread.id === selectedId) path.add(thread.id);
     if (parentId !== null && path.has(thread.id)) path.add(parentId);
@@ -118,13 +89,5 @@ export function visibleThreadTree(
     if (folded.has(thread.id)) hiddenBelow = depth;
     return true;
   });
-  // The first member may be filtered out by search or by selection peeking through a fold.
-  const seen = new Set<Swarm>();
-  const headers = new Map<string, Swarm>();
-  for (const { thread, swarm } of visible) {
-    if (!swarm || seen.has(swarm)) continue;
-    headers.set(thread.id, swarm);
-    seen.add(swarm);
-  }
-  return { visible, matches, headers };
+  return { visible, matches };
 }

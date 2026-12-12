@@ -5,7 +5,7 @@ import remarkGfm from "remark-gfm";
 const plugins = [remarkGfm, remarkBreaks];
 
 /** Partial and complete replies share the same parser and default URL sanitization. */
-export function MessageMarkdown({ text }: { readonly text: string }) {
+export function MessageMarkdown({ text, localFile }: { readonly text: string; readonly localFile?: boolean }) {
   return (
     <div
       className="min-w-0 text-sm leading-relaxed [overflow-wrap:anywhere] [&>*+*]:mt-3
@@ -17,7 +17,11 @@ export function MessageMarkdown({ text }: { readonly text: string }) {
         [&_code]:text-[0.9em] [&_:not(pre)>code]:rounded [&_:not(pre)>code]:bg-default [&_:not(pre)>code]:px-1
         [&_table]:block [&_table]:overflow-x-auto [&_:is(td,th)]:border [&_:is(td,th)]:border-default [&_:is(td,th)]:p-2"
     >
-      <Markdown skipHtml remarkPlugins={plugins}>{text}</Markdown>
+      <Markdown components={localFile ? {
+        img: ({alt}) => <span>{alt}</span>,
+        a: ({href, children}) => href && /^https?:\/\//i.test(href)
+          ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>,
+      } : undefined} skipHtml remarkPlugins={plugins}>{text}</Markdown>
     </div>
   );
 }

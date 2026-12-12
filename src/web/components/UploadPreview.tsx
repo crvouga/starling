@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { ArchiveFiles } from "./ArchiveFiles.tsx";
+import { TextDocument } from "./TextDocument.tsx";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Spinner } from "@heroui/react";
 import { ChevronLeft, ChevronRight, Download } from "lucide-react";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { formatBytes, isUploadId, MAX_UPLOAD_BYTES } from "../../domain/uploads.ts";
 import type { ResourceAssociation } from "../../domain/resources.ts";
-import type { Sheet } from "./upload-table.ts";
+
+const SpreadsheetEditor = lazy(async () => ({ default: (await import("./SpreadsheetEditor.tsx")).SpreadsheetEditor }));
+const OfficeDocument = lazy(async () => ({ default: (await import("./OfficeDocument.tsx")).OfficeDocument }));
 
 export function uploadUrl(resource: ResourceAssociation) {
   const key = resource.metadata.artifactKey;
@@ -16,20 +20,29 @@ export function uploadUrl(resource: ResourceAssociation) {
 
 export function previewKind(name: string, contentType: string) {
   const mime = contentType.split(";")[0]!.trim().toLowerCase();
+  if (/\.docx$/i.test(name) || mime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") return "docx";
+  if (/\.pptx$/i.test(name) || mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation") return "pptx";
+  if (/\.odt$/i.test(name) || mime === "application/vnd.oasis.opendocument.text") return "odt";
+  if (/\.odp$/i.test(name) || mime === "application/vnd.oasis.opendocument.presentation") return "odp";
   if (/\.xlsx$/i.test(name) || mime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") return "xlsx";
   if (/\.tsv$/i.test(name) || mime === "text/tab-separated-values") return "tsv";
   if (/\.csv$/i.test(name) || mime === "text/csv") return "csv";
+  if (/\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(name) || mime.startsWith("audio/")) return "audio";
+  if (/\.(webm|mp4|m4v|mov|ogv)$/i.test(name) || mime.startsWith("video/")) return "video";
   if (/\.pdf$/i.test(name) || mime === "application/pdf") return "pdf";
   if (/\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(name) || /^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(mime)) return "image";
+  if (/\.zip$/i.test(name) || mime === "application/zip") return "zip";
   if (mime.startsWith("text/") || /json|xml|yaml|javascript|typescript|toml|x-sh/.test(mime) ||
-      /\.(txt|md|json|xml|ya?ml|log|html|css|js|ts)$/i.test(name)) return "text";
+      /\.(txt|md|markdown|jsonl?|xml|ya?ml|log|html|css|[mc]?[jt]sx?|sql|toml|ini|cfg|py|sh|rs|go|java|c|cpp|h|rb|php|swift|r|tex|diff|patch|env|srt|vtt|ics|vcf)$/i.test(name)) return "text";
   return "unknown";
 }
 
 const loading = <div className="grid flex-1 place-items-center"><Spinner size="sm" aria-label="Loading preview" /></div>;
 const unavailable = <p role="status" className="m-auto p-5 text-center text-sm text-muted">Preview unavailable. Download the file to open it.</p>;
 
-export function UploadPreview({ url, name }: { url: string; name: string }) {
+export function UploadPreview({ url, name, onSave = async () => { throw new Error("Saving is unavailable."); } }: {
+  url: string; name: string; onSave?: (file:File) => Promise<void>;
+}) {
   const [file, setFile] = useState<Blob | null>();
   useEffect(() => {
     const controller = new AbortController();
@@ -37,7 +50,7 @@ export function UploadPreview({ url, name }: { url: string; name: string }) {
       .then(async response => {
         if (!response.ok || Number(response.headers.get("content-length")) > MAX_UPLOAD_BYTES) throw new Error();
         const blob = await response.blob();
-        if (!blob.size || blob.size > MAX_UPLOAD_BYTES) throw new Error();
+        if (blob.size > MAX_UPLOAD_BYTES) throw new Error();
         setFile(blob);
       }).catch(() => { if (!controller.signal.aborted) setFile(null); });
     return () => controller.abort();
@@ -52,23 +65,23 @@ export function UploadPreview({ url, name }: { url: string; name: string }) {
           <Download className="size-4" /> Download
         </a>
       </div>
+      <Suspense fallback={loading}>
       {file === undefined ? loading : file === null ? <p role="alert" className="m-auto text-sm">Could not load this file.</p>
-        : kind === "image" ? <ImagePreview file={file} name={name} />
+        : kind === "image" || kind === "audio" || kind === "video" ? <MediaPreview file={file} name={name} kind={kind} />
         : kind === "pdf" ? <PdfPreview file={file} />
-        : kind === "text" ? <TextPreview file={file} />
-        : kind === "unknown" ? unavailable : <TablePreview file={file} kind={kind} />}
+        : kind === "text" ? <TextDocument file={file} name={name} onSave={onSave} />
+        : kind === "zip" ? <ArchiveFiles file={file} onSave={onSave} />
+        : kind === "unknown" ? unavailable
+        : kind === "xlsx" || kind === "csv" || kind === "tsv"
+          ? <SpreadsheetEditor file={file} kind={kind} name={name} onSave={onSave} />
+          : <OfficeDocument file={file} kind={kind} name={name} onSave={onSave} />}
+      </Suspense>
     </section>
   );
 }
 
-function TextPreview({ file }: { file: Blob }) {
-  const [text, setText] = useState<string>();
-  const limit = 256 * 1024;
-  useEffect(() => { void file.slice(0, limit).text().then(setText).catch(() => setText("Preview unavailable.")); }, [file]);
-  return text === undefined ? loading : <pre className="overflow-auto p-4 text-xs whitespace-pre-wrap">{text}{file.size > limit && "\n[Showing the first 256 KiB]"}</pre>;
-}
-
-function ImagePreview({ file, name }: { file: Blob; name: string }) {
+function MediaPreview({file, name, kind}: {file:Blob;name:string;kind:"image"|"audio"|"video"}) {
+  const [zoom, setZoom] = useState(1);
   const [src, setSrc] = useState("");
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -77,12 +90,32 @@ function ImagePreview({ file, name }: { file: Blob; name: string }) {
     setSrc(url);
     return () => URL.revokeObjectURL(url);
   }, [file]);
-  return failed ? unavailable : src ? <img className="min-h-0 w-full flex-1 object-contain p-3" src={src} alt={name} onError={() => setFailed(true)} /> : loading;
+  if (failed) return unavailable;
+  if (!src) return loading;
+  if (kind === "video") return <video controls preload="metadata" aria-label={name} src={src} className="m-auto max-h-full min-h-0 w-full" onError={() => setFailed(true)} />;
+  if (kind === "audio") return <audio controls preload="metadata" aria-label={name} src={src} className="m-auto w-full p-3" onError={() => setFailed(true)} />;
+  return <>
+    <div className="min-h-0 flex-1 overflow-auto">
+      <img style={{width: zoom * 100 + "%", height: zoom * 100 + "%"}} className="max-w-none object-contain" src={src} alt={name} onError={() => setFailed(true)} />
+    </div>
+    <Zoom value={zoom} onChange={setZoom} />
+  </>;
+}
+
+function Zoom({value, onChange}: {value:number; onChange:(next:number) => void}) {
+  return <div className="flex items-center justify-center gap-2 text-xs">
+    <button className="p-2" aria-label="Zoom out" disabled={value <= 0.5} onClick={() => onChange(value - 0.25)}>−</button>
+    <button aria-label="Fit to view" onClick={() => onChange(1)}>{Math.round(value * 100)}%</button>
+    <button className="p-2" aria-label="Zoom in" disabled={value >= 4} onClick={() => onChange(value + 0.25)}>+</button>
+  </div>;
 }
 
 function PdfPreview({ file }: { file: Blob }) {
   const [pdf, setPdf] = useState<PDFDocumentProxy>();
   const [page, setPage] = useState(1);
+  const [zoom, setZoom] = useState(1);
+  const [text, setText] = useState("");
+  const [read, setRead] = useState(false);
   const [failed, setFailed] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
@@ -102,6 +135,7 @@ function PdfPreview({ file }: { file: Blob }) {
     if (!pdf) return;
     let stopped = false;
     let render: import("pdfjs-dist").RenderTask | undefined;
+    setText("");
     void pdf.getPage(page).then(async p => {
       if (!canvas.current || stopped) return;
       const { width, height } = p.getViewport({ scale: 1 });
@@ -110,6 +144,8 @@ function PdfPreview({ file }: { file: Blob }) {
       canvas.current.height = viewport.height;
       render = p.render({ canvas: canvas.current, viewport });
       await render.promise;
+      const content = await p.getTextContent();
+      if (!stopped) setText(content.items.map(i => "str" in i ? i.str + (i.hasEOL ? "\n" : " ") : "").join(""));
       p.cleanup();
     }).catch(() => { if (!stopped) setFailed(true); });
     return () => { stopped = true; render?.cancel(); };
@@ -119,76 +155,21 @@ function PdfPreview({ file }: { file: Blob }) {
   return <>
     <div className="flex items-center justify-center gap-3 py-1 text-xs">
       <button aria-label="Previous page" className="p-2 disabled:opacity-30" disabled={page === 1} onClick={() => setPage(page - 1)}><ChevronLeft size={16} /></button>
-      Page {page} of {pdf.numPages}
+      <input type="number" key={page} aria-label="Page number" min={1} max={pdf.numPages} defaultValue={page}
+        className="w-14 rounded border border-border bg-background p-1 text-center"
+        onKeyDown={e => {if (e.key === "Enter") e.currentTarget.blur();}}
+        onBlur={e => {
+          const next = e.currentTarget.valueAsNumber;
+          if (Number.isInteger(next) && next >= 1 && next <= pdf.numPages) setPage(next);
+          else e.currentTarget.value = String(page);
+        }} /> of {pdf.numPages}
       <button aria-label="Next page" className="p-2 disabled:opacity-30" disabled={page === pdf.numPages} onClick={() => setPage(page + 1)}><ChevronRight size={16} /></button>
+      <button disabled={!text.trim()} className="p-1 disabled:opacity-40" onClick={() => setRead(!read)}>{read ? "Page" : "Text"}</button>
     </div>
-    <div className="flex-1 overflow-auto bg-default p-3">
-      <canvas key={page} ref={canvas} aria-label={`Page ${page}`} className="mx-auto w-full max-w-4xl bg-white shadow-sm" />
+    <div key={page} className="flex-1 overflow-auto bg-default p-3">
+      {read && <pre className="whitespace-pre-wrap break-words text-sm">{text || "No text on this page"}</pre>}
+      <canvas hidden={read} style={{width: zoom * 100 + "%"}} key={page} ref={canvas} aria-label={`Page ${page}`} className="mx-auto max-w-none bg-white shadow-sm" />
     </div>
-  </>;
-}
-
-interface TableResult { names: string[]; index: number; sheet: Sheet }
-
-function TablePreview({ file, kind }: { file: Blob; kind: string }) {
-  const [result, setResult] = useState<TableResult | null>();
-  const select = useRef<(index: number) => void>(() => {});
-  useEffect(() => {
-    const reader = new Worker(new URL("./upload-table.worker.ts", import.meta.url), { type: "module" });
-    let stopped = false;
-    let timeout: number;
-    const stop = () => {
-      stopped = true;
-      window.clearTimeout(timeout);
-      reader.terminate();
-    };
-    const fail = () => {
-      if (!stopped) setResult(null);
-      stop();
-    };
-    const armTimeout = () => {
-      window.clearTimeout(timeout);
-      timeout = window.setTimeout(fail, 15_000);
-    };
-    select.current = index => {
-      armTimeout();
-      reader.postMessage({ index });
-    };
-    reader.onmessage = event => {
-      window.clearTimeout(timeout);
-      if (!event.data) fail();
-      else setResult(event.data);
-    };
-    reader.onerror = fail;
-    armTimeout();
-    void file.arrayBuffer().then(buffer => {
-      if (!stopped) reader.postMessage({ bytes: new Uint8Array(buffer), kind, index: 0 }, [buffer]);
-    }).catch(fail);
-    return stop;
-  }, [file, kind]);
-  if (result === undefined) return loading;
-  if (!result) return unavailable;
-  const { names, index, sheet } = result;
-  const columns = Array.from({ length: sheet.columns }, (_, i) => i);
-  return <>
-    <div key={index} className="flex-1 overflow-auto">
-      {sheet.rows.length === 0 ? <p className="p-4 text-sm text-muted">Empty sheet</p> :
-        <table className="border-separate border-spacing-0 text-xs whitespace-nowrap">
-          <thead className="sticky top-0 z-10 bg-default"><tr><th aria-label="Row" />
-            {columns.map(i => <th className="min-w-24 border-r border-b border-border py-1.5" key={i}>
-              {i >= 26 && String.fromCharCode(64 + Math.floor(i / 26))}{String.fromCharCode(65 + i % 26)}
-            </th>)}
-          </tr></thead>
-          <tbody>{sheet.rows.map((row, r) => <tr key={r} className="hover:bg-default/50">
-            <th scope="row" className="sticky left-0 border-r border-b border-border bg-default px-3 text-muted">{r + 1}</th>
-            {columns.map(c => <td className="max-w-80 truncate border-r border-b border-border px-3 py-1.5" key={c} title={row[c]}>{row[c]}</td>)}
-          </tr>)}</tbody>
-        </table>}
-    </div>
-    {sheet.truncated && <p className="px-3 py-1 text-xs text-muted">Partial preview. Download for all data.</p>}
-    {names.length > 0 && <div role="group" aria-label="Worksheets" className="flex shrink-0 overflow-x-auto border-t border-border">
-      {names.map((name, i) => <button key={i} aria-pressed={index === i} className="shrink-0 border-b-2 border-transparent px-4 py-2 text-xs hover:bg-default aria-pressed:border-accent aria-pressed:font-semibold"
-        onClick={() => select.current(i)}>{name}</button>)}
-    </div>}
+    {!read && <Zoom value={zoom} onChange={setZoom} />}
   </>;
 }

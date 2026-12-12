@@ -57,6 +57,7 @@ export interface ThreadMenuOptions {
   readonly title: string;
   readonly section: ThreadSection;
   /** Present for list rows ("Open thread"); omitted for the already-open active thread. */
+  readonly onChild?: () => void;
   readonly onOpen?: () => void;
   readonly onSettle: () => void;
   readonly onReopen: () => void;
@@ -79,6 +80,10 @@ export function buildThreadMenu(options: ThreadMenuOptions): MenuEntry[] {
       onSelect: options.onOpen,
     });
   }
+
+  if (options.onChild) entries.push({
+    id: "child", label: "New child thread", icon: <SquarePen className="size-3.5" />, onSelect: options.onChild,
+  });
 
   if (options.section === "settled") {
     entries.push({

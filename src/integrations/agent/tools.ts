@@ -1,6 +1,5 @@
 import { ThreadManagementSchema, ResourceUpdateSchema } from "../../domain/thread-management.ts";
 import { ModelManagementSchema } from "../../domain/model-management.ts";
-import { SwarmSchema } from "../../domain/delegation.ts";
 import { z } from "zod";
 import type { ResourceType } from "../../domain/resources.ts";
 import { assertTenantOwnsResource } from "../../domain/security.ts";
@@ -157,7 +156,7 @@ export const AGENT_TOOL_DEFINITIONS = {
   thread_manage: {
     name: "thread_manage",
     category: "threads",
-    description: "List threads or trash (50 per page, offset). Create a standalone thread with title, then use thread_send to start work. Supply targetThreadId to rename with title, move under parentThreadId (null for root, leaves swarm), delete an idle leaf to trash or restore it.",
+    description: "List threads or trash (50 per page, offset). Create a standalone thread with title, then use thread_send to start work. Supply targetThreadId to rename with title, move under parentThreadId (null for root), delete an idle leaf to trash or restore it.",
     inputSchema: ThreadManagementSchema,
   },
   resource_update: {
@@ -171,13 +170,6 @@ export const AGENT_TOOL_DEFINITIONS = {
     category: "threads",
     description: "List Workers AI models, user presets and current selection. Create a preset with name, model ID and optional effort (default medium), update by name, or delete by name. Select by preset name or model ID with optional effort for future runs in this thread or targetThreadId. Selection copies settings, so editing or deleting a preset leaves threads unchanged.",
     inputSchema: ModelManagementSchema,
-  },
-  swarm_create: {
-    name: "swarm_create",
-    category: "threads",
-    description:
-      "Launch a named swarm of 2–8 independent child threads. Give each task a title and self-contained instruction. Returns the swarm ID and child thread IDs immediately. Each child reports its result back separately.",
-    inputSchema: SwarmSchema,
   },
   thread_create_child: {
     name: "thread_create_child",

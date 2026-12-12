@@ -39,6 +39,7 @@
     "@react-aria/utils": "3.34.1",
     "@react-stately/utils": "3.12.1",
     "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
+    "@xmldom/xmldom": "0.9.12",
     "fflate": "0.8.4",
     "hono": "4.13.22",
     "lucide-react": "1.81.0",

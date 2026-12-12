@@ -37,7 +37,6 @@ const DIRECT_OPS = new Set<ThreadToUserOp["kind"]>([
   "resource_update",
   "send_to_thread",
   "create_child_thread",
-  "create_swarm",
 ]);
 
 const STREAM_BATCH_MS = 50;

@@ -686,29 +686,10 @@ function checkCanonicalVocabulary(): CheckResult {
     }
   }
 
-  // 8c. UI sidebar sections in ThreadsPane.tsx must be strictly Attention, Working, Snoozed, Settled.
-  const threadsPanePath = path.join(SRC_DIR, "web", "components", "ThreadsPane.tsx");
-  if (!existsSync(threadsPanePath)) {
-    violations.push("src/web/components/ThreadsPane.tsx is missing");
-  } else {
-    const paneText = readFileSync(threadsPanePath, "utf8");
-    const sectionsBlock = paneText.match(/const\s+SECTIONS[\s\S]*?=\s*\[([\s\S]*?)\];/);
-    if (!sectionsBlock?.[1]) {
-      violations.push("src/web/components/ThreadsPane.tsx: missing SECTIONS constant");
-    } else {
-      const labels = Array.from(sectionsBlock[1].matchAll(/label:\s*["']([^"']+)["']/g)).map(
-        (m) => m[1],
-      );
-      const expectedLabels = ["Attention", "Working", "Snoozed", "Settled"];
-      if (
-        labels.length !== expectedLabels.length ||
-        expectedLabels.some((lbl, idx) => labels[idx] !== lbl)
-      ) {
-        violations.push(
-          `src/web/components/ThreadsPane.tsx: sidebar sections must be strictly [${expectedLabels.join(", ")}], found [${labels.join(", ")}]`,
-        );
-      }
-    }
+  // Every lifecycle status belongs in the same navigable thread tree.
+  const pane = readFileSync(path.join(SRC_DIR, "web", "components", "ThreadsPane.tsx"), "utf8");
+  for (const section of ["attention", "working", "snoozed", "settled"]) {
+    if (!pane.includes("props.threads." + section)) violations.push("Thread tree omits " + section);
   }
 
   return { name: "Canonical product vocabulary & glossary", violations };

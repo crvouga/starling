@@ -1,18 +1,28 @@
+import { mayDiscardEdits } from "./file-edits.ts";
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import { readWorkspaceLocation, workspaceUrl, type WorkspaceLocation } from "../domain/workspace-location.ts";
 
 export function useWorkspaceLocation() {
   const [location, setLocation] = useState(() => readWorkspaceLocation(new URL(window.location.href)));
   const navigate = useCallback((next: WorkspaceLocation, replace = false) => {
+    const current = readWorkspaceLocation(new URL(window.location.href));
+    if (next.threadId !== current.threadId && !mayDiscardEdits()) return;
     const url = workspaceUrl(window.location.href, next);
     if (url !== window.location.href) window.history[replace ? "replaceState" : "pushState"](null, "", url);
     setLocation(next);
   }, []);
   useEffect(() => {
-    const onPop = () => setLocation(readWorkspaceLocation(new URL(window.location.href)));
+    const onPop = () => {
+      const next = readWorkspaceLocation(new URL(window.location.href));
+      if (location.threadId !== next.threadId && !mayDiscardEdits()) {
+        window.history.pushState(null, "", workspaceUrl(window.location.href, location));
+        return;
+      }
+      setLocation(next);
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [location]);
   return { location, navigate };
 }
 
