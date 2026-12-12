@@ -234,6 +234,10 @@ test.describe("Keyboard-first workspace (desktop)", () => {
     await expect(menu.getByRole("menuitem", { name: /Settle thread/ })).toBeVisible();
     await expect(menu.getByRole("menuitem", { name: /Snooze/ })).toBeVisible();
 
+    // Auto-follow during streaming scrolls the conversation behind the context menu.
+    await page.getByRole("log", { name: "Conversation" }).dispatchEvent("scroll");
+    await expect(menu).toBeVisible();
+
     // Arrow navigation + Escape returns focus to the row.
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Escape");

@@ -16,7 +16,9 @@ async function openUsage(page: Page) {
     await page.locator('main[aria-label="Thread"] > header').getByRole("button", { name: "Toggle threads sidebar" }).click();
     await expect(threadsAside).toBeVisible();
   }
-  await threadsAside.getByTestId("usage-button").click();
+  const usage = threadsAside.getByTestId("usage-button");
+  await expect(usage).toContainText(/This month.*\$[\d.]+ \/ \$[\d.]+/);
+  await usage.click();
   const settings = page.getByRole("dialog", { name: "Settings" });
   await expect(settings).toBeVisible();
   await expect(settings.getByRole("tab", { name: /Usage/ })).toHaveAttribute("aria-selected", "true");
@@ -121,5 +123,8 @@ test.describe("Usage, Cost Metering & $10 Budget Enforcement", () => {
 
     await drawer.getByRole("button", { name: "Close settings" }).click();
     await expect(drawer).toBeHidden();
+    if (testInfo.project.name === "desktop-chromium") {
+      await expect(page.getByTestId("usage-button")).toContainText("/ $5.00");
+    }
   });
 });

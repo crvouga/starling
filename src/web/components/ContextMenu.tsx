@@ -212,20 +212,15 @@ function MenuSurface(props: {
     else menu.focus({ preventScroll: true });
   }, [state.levels.length, state.focusFirst, positioned]);
 
-  // ---- Dismiss on viewport changes ----
+  // Conversation auto-follow and list updates can scroll behind the fixed backdrop.
+  // Keep the menu and its current submenu in place through those updates.
   useEffect(() => {
     const dismiss = () => close();
-    const dismissOnOutsideScroll = (e: Event) => {
-      if (menuRef.current?.contains(e.target as Node)) return;
-      close();
-    };
     window.addEventListener("resize", dismiss);
     window.addEventListener("blur", dismiss);
-    window.addEventListener("scroll", dismissOnOutsideScroll, true);
     return () => {
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("blur", dismiss);
-      window.removeEventListener("scroll", dismissOnOutsideScroll, true);
     };
   }, [close]);
 

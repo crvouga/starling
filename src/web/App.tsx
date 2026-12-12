@@ -1525,34 +1525,47 @@ function WorkspaceShell(props: WorkspaceProps) {
   // Bottom-left corner of the Threads pane: account, usage, settings, theme. No top bar, no status bar.
   const workspaceControls = signedOut ? null : (
     <>
-      {props.renderAccountControl ? (
-        <div className="flex size-10 items-center justify-center">{props.renderAccountControl()}</div>
-      ) : (
-        <IconButton label="Account" icon={UserRound} tooltip="Account" onPress={() => openSettings("account")} />
-      )}
-      <IconButton
-        label="Usage and budget"
-        testId="usage-button"
-        icon={Gauge}
-        shortcutId="app.usage"
-        tooltip={`${formatUsd(spentUsd, { compact: true })} of ${formatUsd(capUsd, { decimals: 2 })} this month (${usagePct}%)`}
-        className={usageTone}
-        onPress={() => openSettings("usage")}
-      />
-      <IconButton
-        label="Settings"
-        tooltip={`Settings (${settingsShortcut})`}
-        icon={Settings}
-        shortcutId="app.settings"
-        onPress={() => openSettings("account")}
-      />
-      <IconButton
-        label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-        tooltip={resolvedTheme === "dark" ? "Light mode" : "Dark mode"}
-        icon={resolvedTheme === "dark" ? Sun : Moon}
-        shortcutId="view.theme"
-        onPress={handleToggleTheme}
-      />
+      <button
+        type="button"
+        data-testid="usage-button"
+        data-shortcut="app.usage"
+        aria-label="Usage and budget"
+        aria-describedby="monthly-usage"
+        title={usageSummary ? `${usagePct}% of monthly budget used` : "Usage and budget"}
+        className={`flex flex-1 flex-col gap-1 rounded-lg px-2 py-1.5 text-xs text-muted hover:bg-default hover:text-foreground ${usageTone}`}
+        onClick={() => openSettings("usage")}
+      >
+        <span id="monthly-usage" className="flex w-full flex-col items-start gap-0.5 whitespace-nowrap">
+          <span className="inline-flex items-center gap-1"><Gauge className="size-4" /> This month</span>
+          <span className="font-medium tabular-nums">
+            {usageSummary ? `${formatUsd(spentUsd, { compact: true })} / ${formatUsd(capUsd, { decimals: 2 })}` : "…"}
+          </span>
+        </span>
+        <span aria-hidden="true" className="h-1 w-full overflow-hidden rounded-full bg-default">
+          <span className="block h-full rounded-full bg-current" style={{ width: `${usagePct}%` }} />
+        </span>
+      </button>
+      <div className="flex items-center gap-0.5">
+        {props.renderAccountControl ? (
+          <div className="flex size-10 items-center justify-center">{props.renderAccountControl()}</div>
+        ) : (
+          <IconButton label="Account" icon={UserRound} tooltip="Account" onPress={() => openSettings("account")} />
+        )}
+        <IconButton
+          label="Settings"
+          tooltip={`Settings (${settingsShortcut})`}
+          icon={Settings}
+          shortcutId="app.settings"
+          onPress={() => openSettings("account")}
+        />
+        <IconButton
+          label={resolvedTheme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          tooltip={resolvedTheme === "dark" ? "Light mode" : "Dark mode"}
+          icon={resolvedTheme === "dark" ? Sun : Moon}
+          shortcutId="view.theme"
+          onPress={handleToggleTheme}
+        />
+      </div>
     </>
   );
 
@@ -1765,6 +1778,8 @@ function WorkspaceShell(props: WorkspaceProps) {
                 acknowledgedObligations: [...acknowledgedObligations],
               });
             }}
+            onSnooze={(rule) => { if (paneThread) snoozeThread(paneThread.id, rule); }}
+            onWake={() => { if (paneThread) void unsnoozeMut.mutate({ threadId: paneThread.id }); }}
             onReactivate={() => {
               if (!selectedThreadId) return;
               void reactivateMut.mutate({ threadId: selectedThreadId });
