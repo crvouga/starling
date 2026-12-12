@@ -790,8 +790,9 @@ export class ThreadRuntime {
         });
         next = this.#finishNow(run.runId, { status: "completed" });
       } else {
-        // Whatever the agent already said (and published) stays visible next to the error.
-        const said = (result.finalText || accumulated).trim();
+        // What the agent said in steps that finished (and what it published) stays visible next to
+        // the error. Text from a stream that broke mid-answer is not kept: it would read as a reply.
+        const said = result.finalText.trim();
         if (said || published.size > 0) {
           this.#store.appendAssistantMessage({
             runId: run.runId,
