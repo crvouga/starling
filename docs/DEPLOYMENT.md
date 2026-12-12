@@ -5,11 +5,13 @@ Everything except the one-time external bootstrap below is automated by GitHub A
 | Workflow | Trigger | Does |
 | --- | --- | --- |
 | [`pr.yml`](../.github/workflows/pr.yml) | pull request | Parallel `typecheck`, `test` (arch check + vitest), `build`, and desktop/mobile Playwright checks. |
-| [`main.yml`](../.github/workflows/main.yml) | push to `main`, manual | verify -> multi-arch runtime image to GHCR (cosign keyless-signed, by digest) -> provision -> sync secrets -> `wrangler deploy` -> `/healthz` smoke test -> automatic rollback on smoke failure. |
+| [`main.yml`](../.github/workflows/main.yml) | push to `main`, manual | verify **in parallel with** the content-addressed sandbox image (multi-arch GHCR, cosign keyless-signed, by digest; its amd64 variant mirrored to `registry.cloudflare.com`; both skipped when the image inputs are unchanged) -> provision -> sync secrets -> `wrangler deploy` with the prebuilt image -> `/healthz` smoke test -> automatic rollback on smoke failure. A deploy whose commit is no longer the tip of `main` is skipped. |
 | [`rollback.yml`](../.github/workflows/rollback.yml) | manual | `wrangler rollback` (previous deployment, or a given version id) + smoke test. |
 | [`nightly.yml`](../.github/workflows/nightly.yml) | cron, manual | High-iteration property/simulation tests, Playwright e2e, benchmarks (artifact), and an optional real-Cloudflare tunnel/DNS lifecycle check (skipped when credentials are absent). |
 
-Target budgets: PR checks 1-2 minutes, `main` (verify + image + deploy) 5-10 minutes, nightly 45-60 minutes. Property tests run with `FAST_CHECK_NUM_RUNS` = 50 by default and 5000 nightly (`npm run test:nightly` reproduces it locally); expensive properties cap their nightly runs and scale their timeouts with the run count (`tests/helpers/property-budget.ts`). These are targets, not measurements: no workflow has been run yet.
+Target budgets: PR checks under 1 minute, `main` merge-to-live about 1-2 minutes when `container/` is unchanged, nightly 45-60 minutes.
+
+**Why deploys are fast.** `node_modules` is cached by lockfile hash (`.github/actions/setup`), tests are sharded, and the sandbox image is content-addressed: its tag is a hash of every file the Dockerfile reads (`container/**`, `.dockerignore`, local `COPY` sources). An unchanged hash means no Docker build, no push, and no Cloudflare image preparation. `wrangler deploy` runs against a generated `wrangler.deploy.json` that points the container at that prebuilt, digest-pinned image. `wrangler.jsonc` keeps the Dockerfile form, so a local `npm run deploy` still builds it. Apt and npm packages inside the image are refreshed only when those inputs change; to pick up upstream updates, bump `org.opencontainers.image.version` in `container/Dockerfile`. Property tests run with `FAST_CHECK_NUM_RUNS` = 50 by default and 5000 nightly (`npm run test:nightly` reproduces it locally); expensive properties cap their nightly runs and scale their timeouts with the run count (`tests/helpers/property-budget.ts`). These are targets, not measurements: no workflow has been run yet.
 
 ---
 
