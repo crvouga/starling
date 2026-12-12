@@ -1,0 +1,33 @@
+# Installers that update themselves from GitHub Releases (published by .github/workflows/desktop.yml).
+# Every target here must be one electron-updater can update: AppImage, deb, NSIS, and dmg+zip.
+# Linux ships deb for Ubuntu 24.04+ (it installs an AppArmor profile; without one, Ubuntu blocks Chromium's
+# sandbox and an AppImage cannot start) and AppImage for other distributions.
+appId: codes.starling.desktop
+productName: Starling
+# The download page (src/web/desktop-download.ts) picks installers by these names.
+artifactName: Starling-${version}-${os}-${arch}.${ext}
+directories:
+  output: dist
+  buildResources: build
+files:
+  - src/**
+  - package.json
+publish:
+  provider: github
+  owner: crvouga
+  repo: starling
+  releaseType: release
+linux:
+  syncDesktopName: true
+  target: [deb, AppImage]
+  category: Development
+  maintainer: Starling <noreply@starling.codes>
+  synopsis: The Starling workspace, with every keyboard shortcut
+mac:
+  target: [dmg, zip]
+  category: public.app-category.developer-tools
+win:
+  target: [nsis]
+nsis:
+  oneClick: true
+  perMachine: false

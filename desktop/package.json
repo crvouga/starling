@@ -1,0 +1,25 @@
+{
+  "name": "starling-desktop",
+  "productName": "Starling",
+  "desktopName": "starling-desktop.desktop",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Starling desktop app: the live Starling workspace in its own window, with every keyboard shortcut.",
+  "author": "Starling",
+  "homepage": "https://starling.codes",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:local": "STARLING_URL=http://127.0.0.1:5173 electron .",
+    "test": "node --test test/",
+    "dist": "electron-builder --publish never"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
+  }
+}

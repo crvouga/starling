@@ -69,9 +69,15 @@ Not available locally: GitHub webhooks (GitHub cannot reach localhost, so PR/CI 
 
 ---
 
+## Desktop app
+
+Open [starling.codes](https://starling.codes) in a desktop browser and it offers the installer for your system (or [pick one from the latest release](https://github.com/crvouga/starling/releases/latest): `.deb` for Ubuntu and Debian, `.AppImage` for other Linux, `.exe` for Windows, `.dmg` for macOS). *Continue in the browser instead* keeps the workspace in the tab; phones and tablets always get it there. It is the live Starling workspace in its own window, with no browser keys in the way: `⌘N`, `⌘T`, `⌘W`, `⌘R` and `Ctrl+Tab` all reach Starling.
+
+It is always in sync with `main` with nothing to install by hand: the window loads the live deploy (an open window moves to a new deploy the next time it is in the background or idle), and the shell around it updates itself from the release published on every `main` change to [`desktop/`](desktop/). Details in [docs/DESKTOP.md](docs/DESKTOP.md).
+
 ## Keyboard shortcuts
 
-Every workspace action is reachable without a mouse, with the shortcuts you already know from desktop IDEs (VS Code, Cursor, Zed; Slack for switching conversations). They take precedence over the browser's use of the same keys. A few keys never reach a web page in a browser tab (`⌘N`, `⌘T`, `⌘W`, `Ctrl+Tab`; VS Code for the Web has the same limits). Actions on those keys also get an alternate, and that's what hints and menus show in a tab. Single keys and `G` sequences are extra aliases that only fire when you are not typing.
+Every workspace action is reachable without a mouse, with the shortcuts you already know from desktop IDEs (VS Code, Cursor, Zed; Slack for switching conversations). They take precedence over the browser's use of the same keys. A few keys never reach a web page in a browser tab (`⌘N`, `⌘T`, `⌘W`, `Ctrl+Tab`; VS Code for the Web has the same limits). Actions on those keys also get an alternate, and that's what hints and menus show in a tab. The [desktop app](#desktop-app) gets every key. Single keys and `G` sequences are extra aliases that only fire when you are not typing.
 
 - **Hold `⌘` (macOS) / `Ctrl` (Windows, Linux) or `Alt` for ~⅓ s**: shortcut badges appear on top of every control. Release (or press any key) to hide them. Run *Always show shortcut hints* from `⌘K` to pin them on permanently.
 - **`⌘/` or `?`**: full cheat sheet, generated from the same catalog ([`src/web/keyboard/catalog.ts`](src/web/keyboard/catalog.ts)) that drives the key dispatcher, so it cannot drift.
@@ -152,6 +158,7 @@ npm run provision     # Idempotent Cloudflare provisioning (used by CI; see docs
 - [System Architecture](docs/ARCHITECTURE.md)
 - [Security Model & Threat Boundaries](docs/SECURITY.md)
 - [Deployment, Clerk Setup, Secrets & Rollback](docs/DEPLOYMENT.md)
+- [Desktop app: updates, releases & signing](docs/DESKTOP.md)
 - [Connecting your own machines](docs/MACHINES.md)
 
 The [workspace audit](docs/WORKSPACE_AUDIT.md) records the implemented workflow gaps, test coverage, and remaining live-deployment validation.
